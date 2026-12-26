@@ -1,0 +1,4 @@
+build_time: 2026-12-27 07:43:11 Asia/Shanghai
+package: awm-free-prototype-20261227-0743.zip
+note: 联调前核对本文件时间与 zip 文件名一致,防拿旧包;manifest 应含 tabs 权限
+note: 《开源与付费边界.md》暂不公开,本包已排除(本地保留)

@@ -1,0 +1,24 @@
+# AI Workspace Manager 原型打包配置(核心标准库零依赖;档案加密为可选依赖)
+# 正式安装:pip install .  后即可直接运行 awm <命令>
+# 原型阶段免安装:./awm <命令> 或 python3 awm.py <命令>
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-workspace-manager"
+version = "0.1.0"
+description = "本地文件管家:统一工作区按项目分,自动归档/索引/查重/敏感保险箱,零模型零 token"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+# 内区/外区档案加密(AES-256-GCM+scrypt):pip install "ai-workspace-manager[crypto]"
+# 不装也能用全部其他功能;加密命令缺库时明确报错,绝不自创算法。
+crypto = ["cryptography>=42"]
+
+[project.scripts]
+awm = "awm:main"
+
+[tool.setuptools]
+py-modules = ["awm", "awm_ext", "awm_mcp", "awm_tools", "gui"]

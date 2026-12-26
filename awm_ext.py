@@ -1,0 +1,1743 @@
+#!/usr/bin/env python3
+"""免费层 B 功能补全模块(与安全/授权部分解耦,新增模块避免改同一函数)。
+
+覆盖:开机自启生成器、下载来源登记、纠正学习、视觉/转写本地调用、
+adapt 合并备份确认、后台检测新工具、项目上下文模板、旧路径记录、
+版本废弃/对比、并发锁扩入口、导入可视化确认数据层、大文件/冷文件
+策略、项目生命周期、审计一屏数据、英文关键文案。全部免费层,不预埋付费。
+
+原则不变:本地确定性程序干活;模型只当顾问(视觉/转写可选,默认不启用
+或缺失时优雅降级);敏感文件永不送模型、不进本模块任何列表输出;
+生成自启/合并配置只生成待确认文件,不擅自安装、不擅自改真实配置。
+"""
+import base64
+import difflib
+import hashlib
+import json
+import os
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import awm  # noqa: E402
+
+VERSION_STATES = ("可用", "草稿", "废弃")
+LIFECYCLES = ("活跃", "暂停", "已归档")
+PROJECT_TYPES = {
+    "generic": {"label": "通用", "subdirs": awm.PROJECT_SUBDIRS,
+                "context": "目标、当前进度、下一步。"},
+    "video": {"label": "视频/短剧", "subdirs": ["素材", "脚本", "制作文件", "成片", "封面", "下载归档", "归档"],
+              "context": "选题、脚本定稿、角色/场景设定、成片版本、发布链接。"},
+    "code": {"label": "代码/产品", "subdirs": ["src", "docs", "assets", "releases", "下载归档", "归档"],
+             "context": "技术栈、运行/测试命令、架构要点、待办与已知问题。"},
+    "writing": {"label": "写作", "subdirs": ["大纲", "草稿", "定稿", "素材", "下载归档", "归档"],
+                "context": "大纲、人物/设定、已发布章节、下一章计划。"},
+    "data": {"label": "数据/表格", "subdirs": ["原始数据", "清洗后", "报表", "下载归档", "归档"],
+             "context": "数据来源、字段说明、报表口径、更新周期。"},
+    "design": {"label": "设计", "subdirs": ["参考", "源文件", "导出图", "下载归档", "归档"],
+               "context": "品牌色/字体、尺寸规范、已交付版本。"},
+}
+
+# CLI 关键文案英文版(基础翻译;中文仍为默认,awm help-en 查看)
+I18N_EN = {
+    "init": "Create the unified workspace",
+    "add-project": "Create one project workspace (aliases/keywords for auto-filing)",
+    "ingest": "Scan a download folder and auto-file into projects",
+    "watch": "Watch a download folder and auto-file new downloads",
+    "status": "One-screen workspace overview",
+    "doctor": "Health check: index, stale paths, sensitive files, permissions",
+    "search": "Search the index (few compact results, saves tokens)",
+    "projects": "List projects",
+    "sync": "Update index after manual moves/renames",
+    "undo": "Undo the last filing batch",
+    "gui": "Open the free basic local web UI (127.0.0.1 only)",
+    "lock/unlock/locks": "Per-file locks for multiple AI tools",
+    "version/history/mark-final": "Version lineage: register, inspect, mark final",
+    "import-scan/import-apply": "First-time import wizard (scan first, copy by default)",
+    "vault-put/grant/fetch": "Sensitive vault: put files in, grant one file once, fetch with code",
+    "audit": "Audit log (no contents, no secret values)",
+    "autostart": "Generate login-autostart files (does not install them)",
+    "register-source/sources": "Register where a download came from (URL/platform)",
+    "correct/correction-rules": "Correct a file's project; the rule is learned for next time",
+    "vision/transcribe": "Local vision model / whisper transcription (optional, degrades gracefully)",
+    "adapt-apply/adapt-restore": "Merge an adapter snippet with backup + confirmation",
+    "detect-new-tools": "Detect newly installed AI tools against the last snapshot",
+    "project-init/project-context": "Create a project from a type template / generate its context file",
+    "old-path/path-history": "Look up where a moved file went",
+    "version-state/version-compare": "Mark a version deprecated/draft; compare two versions (metadata diff)",
+    "storage-report/cold-archive/cold-restore": "Large/cold file report and cold-archive registration",
+    "project-lifecycle": "Pause / archive / revive a project",
+    "audit-screen": "One-screen audit summary",
+    "help-en": "Show key CLI descriptions in English",
+}
+
+
+def ensure_schema(con):
+    """幂等补 B 功能的列与表(不改 awm.connect,避免与安全部分改动冲突)。"""
+    fcols = [r[1] for r in con.execute("PRAGMA table_info(files)")]
+    for col, ddl in (
+            ("source_url", "TEXT DEFAULT ''"), ("source_platform", "TEXT DEFAULT ''"),
+            ("source_task", "TEXT DEFAULT ''"),
+            ("source_page_title", "TEXT DEFAULT ''"),
+            ("source_page_url", "TEXT DEFAULT ''"),
+            ("version_state", "TEXT DEFAULT '可用'"),
+            ("vision_summary", "TEXT DEFAULT ''"), ("transcript", "TEXT DEFAULT ''"),
+            ("embedding_src", "TEXT DEFAULT ''"),
+            ("cold_archive", "TEXT DEFAULT ''")):
+        if col not in fcols:
+            con.execute(f"ALTER TABLE files ADD COLUMN {col} {ddl}")
+    pcols = [r[1] for r in con.execute("PRAGMA table_info(projects)")]
+    for col, ddl in (("lifecycle", "TEXT DEFAULT '活跃'"),
+                     ("lifecycle_note", "TEXT DEFAULT ''"),
+                     ("lifecycle_ts", "REAL DEFAULT 0"),
+                     ("project_type", "TEXT DEFAULT 'generic'")):
+        if col not in pcols:
+            con.execute(f"ALTER TABLE projects ADD COLUMN {col} {ddl}")
+    con.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS correction_rules(
+            id TEXT PRIMARY KEY, pattern_type TEXT, pattern TEXT, project TEXT,
+            hits INTEGER DEFAULT 1, created REAL, updated REAL,
+            UNIQUE(pattern_type, pattern, project));
+        CREATE TABLE IF NOT EXISTS source_pending(
+            id TEXT PRIMARY KEY, filename TEXT, source_url TEXT, platform TEXT,
+            task TEXT DEFAULT '', project_hint TEXT DEFAULT '',
+            page_title TEXT DEFAULT '', page_url TEXT DEFAULT '',
+            created REAL, matched_file_id TEXT DEFAULT '');
+        CREATE TABLE IF NOT EXISTS path_history(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, file_id TEXT,
+            old_path TEXT, new_path TEXT, reason TEXT DEFAULT '', ts REAL);
+        """)
+    # 旧库 source_pending 补页面标题/URL 列(第九批:靠标题归属随机名文件)
+    scols = [r[1] for r in con.execute("PRAGMA table_info(source_pending)")]
+    for col in ("page_title", "page_url"):
+        if col not in scols:
+            con.execute(f"ALTER TABLE source_pending ADD COLUMN {col} TEXT DEFAULT ''")
+    con.commit()
+
+
+def _root_or_none(args):
+    return awm.require_workspace(args.root)
+
+
+def _emit(args, data, text_lines):
+    if getattr(args, "json", False):
+        return awm.emit_json(data)
+    for line in text_lines:
+        print(line)
+    return 0
+
+
+# ---------- 7) 旧路径记录 ----------
+def record_path(con, file_id, old_path, new_path, reason=""):
+    if not file_id or not old_path or old_path == new_path:
+        return
+    ensure_schema(con)
+    con.execute(
+        "INSERT INTO path_history(file_id,old_path,new_path,reason,ts) VALUES(?,?,?,?,?)",
+        (file_id, str(old_path), str(new_path), reason, time.time()))
+
+
+def old_path_data(root: Path, query: str) -> dict:
+    con = awm.connect(root)
+    ensure_schema(con)
+    q = f"%{query}%"
+    hits = []
+    for r in con.execute(
+            "SELECT ph.*, f.name, f.path AS current_path, f.project, f.status, f.sensitive"
+            " FROM path_history ph LEFT JOIN files f ON f.id=ph.file_id"
+            " WHERE ph.old_path LIKE ? ORDER BY ph.ts DESC LIMIT 20", (q,)):
+        if r["sensitive"]:
+            continue  # 敏感文件旧路径也不暴露
+        hits.append({"file_id": r["file_id"], "name": r["name"] or "",
+                     "old_path": r["old_path"], "moved_to": r["new_path"],
+                     "current_path": r["current_path"] or "(已不在索引)",
+                     "project": r["project"] or "", "reason": r["reason"] or "",
+                     "ts": time.strftime("%Y-%m-%d %H:%M", time.localtime(r["ts"] or 0))})
+    if not hits:  # 回退查 moves 批次记录(ingest/import 的原始位置)
+        for r in con.execute(
+                "SELECT m.*, f.name, f.path AS current_path, f.project, f.sensitive"
+                " FROM moves m LEFT JOIN files f ON f.id=m.file_id"
+                " WHERE m.from_path LIKE ? AND m.undone=0 ORDER BY m.id DESC LIMIT 20", (q,)):
+            if r["sensitive"] or not r["current_path"]:
+                continue
+            hits.append({"file_id": r["file_id"], "name": r["name"] or "",
+                         "old_path": r["from_path"], "moved_to": r["to_path"],
+                         "current_path": r["current_path"],
+                         "project": r["project"] or "", "reason": "归档批次",
+                         "ts": time.strftime("%Y-%m-%d %H:%M", time.localtime(r["ts"] or 0))})
+    return {"query": query, "hits": hits, "count": len(hits),
+            "note": "current_path 是索引里的现地址;旧地址已搬走,别再引用旧路径"}
+
+
+# ---------- 2) 下载来源登记 ----------
+def _platform_of(url: str, platform: str = "") -> str:
+    if platform:
+        return platform.strip()
+    host = (urlparse(url).hostname or "").lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def _source_texts(page_title="", page_url="", url="", task=""):
+    """来源匹配文本:(权重, 文本)。标题最可信,页面/下载 URL 次之,任务标识最弱。
+    URL 先百分号解码,中文关键词在 URL 里常是 %E9%98%BF… 形态。"""
+    out = []
+    if page_title:
+        out.append((3, str(page_title)[:300].lower()))
+    for u in (page_url, url):
+        if u:
+            out.append((2, unquote(str(u)[:1000]).lower()))
+    if task:
+        out.append((1, str(task)[:200].lower()))
+    return out
+
+
+def source_project_scores(con, page_title="", page_url="", url="", task=""):
+    """按页面标题/URL/任务命中项目名/别名/关键词打分。返回 [(分, 项目名, [命中词])] 降序。"""
+    texts = _source_texts(page_title, page_url, url, task)
+    scored = []
+    for proj in awm.load_projects(con):
+        terms = [t for t in [proj["name"]] + proj["aliases"] + proj["keywords"] if t]
+        score, hits = 0, []
+        for t in terms:
+            tl = t.lower()
+            w = max((w for w, txt in texts if tl in txt), default=0)
+            if w:
+                score += w
+                hits.append(t)
+        if score:
+            scored.append((score, proj["name"], hits))
+    return sorted(scored, reverse=True)
+
+
+def infer_source_project(con, page_title="", page_url="", url="", task=""):
+    """唯一最高分才推断项目;并列/零分不硬归(随机名宁可待归类也不归错)。"""
+    scored = source_project_scores(con, page_title, page_url, url, task)
+    if not scored:
+        return "", []
+    if len(scored) > 1 and scored[1][0] == scored[0][0]:
+        return "", []
+    return scored[0][1], scored[0][2]
+
+
+def source_boost(pending, proj) -> int:
+    """ingest 打分:待匹配来源的标题/URL 命中该项目关键词时加分(旧 pending 无提示也生效)。"""
+    if pending is None:
+        return 0
+    keys = pending.keys() if hasattr(pending, "keys") else []
+    texts = _source_texts(
+        pending["page_title"] if "page_title" in keys else "",
+        pending["page_url"] if "page_url" in keys else "",
+        pending["source_url"] if "source_url" in keys else "",
+        pending["task"] if "task" in keys else "")
+    terms = [t.lower() for t in [proj["name"]] + proj["aliases"] + proj["keywords"] if t]
+    score = 0
+    for tl in terms:
+        score += max((w for w, txt in texts if tl in txt), default=0)
+    return score * 2  # 标题命中一词=6 分,足以压过随机文件名的零分,但不压显式项目提示(+10)
+
+
+def register_source_data(root: Path, filename="", file_ref="", url="", platform="",
+                         task="", project_hint="", page_title="", page_url="") -> dict:
+    """登记来源:已索引文件直接写 source_*;未归档的按文件名挂待匹配表,
+    ingest 时自动带上并给项目提示加分。无显式提示时按页面标题/URL 关键词
+    唯一命中推断项目(并列不硬归)。只登记元信息,不下载、不访问该 URL。"""
+    con = awm.connect(root)
+    ensure_schema(con)
+    platform = _platform_of(url, platform)
+    page_title = str(page_title or "")[:300]
+    page_url = str(page_url or "")[:1000]
+    if file_ref:
+        row = awm.find_file(con, file_ref)
+        if row is None:
+            return {"ok": False, "error": f"文件不存在或为敏感文件:{file_ref}",
+                    "hint": "用 search 查文件ID;敏感文件不登记来源。"}
+        con.execute("UPDATE files SET source_url=?, source_platform=?, source_task=?,"
+                    " source_page_title=?, source_page_url=? WHERE id=?",
+                    (url, platform, task, page_title, page_url, row["id"]))
+        con.commit()
+        awm.audit(root, "register-source", row["name"], "user",
+                  f"platform={platform or '-'}")
+        return {"ok": True, "matched": True, "file_id": row["id"], "name": row["name"],
+                "source_url": url, "source_platform": platform, "source_task": task,
+                "page_title": page_title, "page_url": page_url}
+    name = Path(filename).name if filename else ""
+    if not name:
+        return {"ok": False, "error": "要给 --file(已索引文件)或 --filename(待归档文件名)",
+                "hint": "浏览器插件下载完成时自动带文件名登记;手动登记二选一。"}
+    inferred, hits = "", []
+    if not project_hint:
+        inferred, hits = infer_source_project(con, page_title, page_url, url, task)
+        project_hint = inferred
+    pid = uuid.uuid4().hex[:12]
+    con.execute(
+        "INSERT INTO source_pending(id,filename,source_url,platform,task,project_hint,"
+        "page_title,page_url,created) VALUES(?,?,?,?,?,?,?,?,?)",
+        (pid, name, url, platform, task, project_hint, page_title, page_url, time.time()))
+    con.commit()
+    return {"ok": True, "matched": False, "pending_id": pid, "filename": name,
+            "source_url": url, "source_platform": platform, "project_hint": project_hint,
+            "inferred_project": inferred, "matched_terms": hits,
+            "page_title": page_title, "page_url": page_url,
+            "note": "已挂待匹配:该文件下次 ingest 归档时自动带上来源"
+                    + (f",按页面标题/URL 命中「{'、'.join(hits)}」推断归到「{inferred}」"
+                       if inferred else
+                       "并优先归到提示项目" if project_hint else
+                       ";标题/URL 未唯一命中项目,不硬归")}
+
+
+def pending_source(con, filename: str):
+    ensure_schema(con)
+    return con.execute(
+        "SELECT * FROM source_pending WHERE filename=? AND matched_file_id=''"
+        " ORDER BY created DESC LIMIT 1", (filename,)).fetchone()
+
+
+def consume_pending(con, pending_id: str, file_id: str):
+    con.execute("UPDATE source_pending SET matched_file_id=? WHERE id=?",
+                (file_id, pending_id))
+
+
+def sources_data(root: Path, limit=20) -> dict:
+    con = awm.connect(root)
+    ensure_schema(con)
+    rows = con.execute(
+        "SELECT id,name,path,project,source_url,source_platform,source_task,"
+        "source_page_title,source_page_url FROM files"
+        " WHERE sensitive=0 AND (source_url!='' OR source_platform!='')"
+        " ORDER BY updated DESC LIMIT ?", (max(1, min(limit, 100)),)).fetchall()
+    pend = con.execute(
+        "SELECT * FROM source_pending WHERE matched_file_id='' ORDER BY created DESC LIMIT ?",
+        (max(1, min(limit, 100)),)).fetchall()
+    return {"registered": [dict(r) for r in rows],
+            "pending": [{"id": r["id"], "filename": r["filename"],
+                         "source_url": r["source_url"], "platform": r["platform"],
+                         "project_hint": r["project_hint"],
+                         "page_title": r["page_title"] or "",
+                         "page_url": r["page_url"] or ""} for r in pend],
+            "count": len(rows), "pending_count": len(pend)}
+
+
+# ---------- 3) 纠正学习规则 ----------
+_STOP_TOKENS = {"the", "and", "for", "with", "final", "copy", "download", "file",
+                "最终版", "定稿", "副本", "下载", "文件", "新建", "未命名"}
+
+
+def filename_tokens(name: str):
+    """从文件名抽可学习特征:去扩展名/版本号/日期/纯数字后的词块。"""
+    stem = Path(name).stem.lower()
+    stem = re.sub(r"(v\d+|最终版|定稿|final|copy|\(\d+\)|-\d+$|_\d+$)", " ", stem)
+    stem = re.sub(r"\d{4}[-_]?\d{2}[-_]?\d{2}|\d{6,}", " ", stem)
+    toks = [t for t in re.split(r"[^0-9a-z\u4e00-\u9fff]+", stem) if t]
+    out = []
+    for t in toks:
+        if t.isdigit() or len(t) < 2 or t in _STOP_TOKENS:
+            continue
+        if t not in out:
+            out.append(t)
+    return out[:6]
+
+
+def learn_correction(con, filename: str, project: str, source_platform: str = ""):
+    """用户纠正一次 -> 记规则:文件名词块/扩展名/来源平台 -> 项目。下次同类自动归。"""
+    ensure_schema(con)
+    rules = [("token", t) for t in filename_tokens(filename)]
+    ext = Path(filename).suffix.lower()
+    if ext:
+        rules.append(("ext", ext))
+    if source_platform:
+        rules.append(("platform", source_platform.lower()))
+    now = time.time()
+    for ptype, pattern in rules:
+        con.execute(
+            "INSERT INTO correction_rules(id,pattern_type,pattern,project,hits,created,updated)"
+            " VALUES(?,?,?,?,1,?,?) ON CONFLICT(pattern_type,pattern,project)"
+            " DO UPDATE SET hits=hits+1, updated=excluded.updated",
+            (uuid.uuid4().hex[:12], ptype, pattern, project, now, now))
+    con.commit()
+    return [{"pattern_type": t, "pattern": p, "project": project} for t, p in rules]
+
+
+def learned_boost(con, p: Path, project: str, source_platform: str = "") -> int:
+    """归档打分加成:词块命中权重最高,平台次之,扩展名最低(单靠扩展名不硬归)。"""
+    ensure_schema(con)
+    score = 0
+    toks = set(filename_tokens(p.name))
+    ext = p.suffix.lower()
+    for r in con.execute("SELECT * FROM correction_rules WHERE project=?", (project,)):
+        w = min(3, r["hits"] or 1)
+        if r["pattern_type"] == "token" and r["pattern"] in toks:
+            score += 4 + w
+        elif r["pattern_type"] == "platform" and source_platform \
+                and r["pattern"] == source_platform.lower():
+            score += 3 + w
+        elif r["pattern_type"] == "ext" and r["pattern"] == ext:
+            score += 1
+    return score
+
+
+def correction_rules_data(root: Path) -> dict:
+    con = awm.connect(root)
+    ensure_schema(con)
+    rows = con.execute(
+        "SELECT * FROM correction_rules ORDER BY project, pattern_type, pattern").fetchall()
+    return {"rules": [{"id": r["id"], "pattern_type": r["pattern_type"],
+                       "pattern": r["pattern"], "project": r["project"],
+                       "hits": r["hits"]} for r in rows], "count": len(rows),
+            "note": "词块/平台规则下次 ingest 自动加分;扩展名只作弱信号,不会单靠它硬归"}
+
+
+def correct_data(root: Path, file_ref: str, project: str, tool: str = "user") -> dict:
+    """用户纠正归属:移动进目标项目 + 更新索引 + 记旧路径 + 学习规则(可 undo)。"""
+    con = awm.connect(root)
+    ensure_schema(con)
+    if project not in [p["name"] for p in awm.load_projects(con)]:
+        return {"ok": False, "error": f"项目「{project}」不存在",
+                "hint": "先 add-project/project-init 建项目,或 projects 看现有项目。"}
+    row = awm.find_file(con, file_ref)
+    if row is None:
+        return {"ok": False, "error": f"文件不存在或为敏感文件:{file_ref}",
+                "hint": "用 search 查文件ID;敏感文件不参与纠正学习。"}
+    blocker = awm.lock_blocker(con, row["id"], tool)
+    if blocker:
+        return {"ok": False, "error": f"文件被 {blocker['tool']} 锁定,纠正已拒绝",
+                "hint": "等对方 unlock 或锁过期后再纠正。"}
+    src = root / row["path"]
+    if not src.is_file():
+        return {"ok": False, "error": "文件在磁盘上找不到", "hint": "先 sync/doctor。"}
+    dest_dir = root / "projects" / project / "下载归档"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = awm.unique_dest(dest_dir / row["name"])
+    batch = "correct-" + uuid.uuid4().hex[:8]
+    old_rel = row["path"]
+    shutil.move(str(src), str(dest))
+    rel = str(dest.relative_to(root))
+    con.execute("UPDATE files SET name=?, path=?, project=?, status='已归档', updated=?"
+                " WHERE id=?", (dest.name, rel, project, time.time(), row["id"]))
+    con.execute("INSERT INTO moves(batch,file_id,from_path,to_path,ts,mode)"
+                " VALUES(?,?,?,?,?,'move')", (batch, row["id"], str(src), str(dest), time.time()))
+    record_path(con, row["id"], old_rel, rel, "用户纠正归属")
+    con.commit()
+    platform = row["source_platform"] if "source_platform" in row.keys() else ""
+    rules = learn_correction(con, dest.name, project, platform or "")
+    awm.auto_link_version(con, row["id"], dest.name, project, tool)
+    con.commit()
+    awm.audit(root, "user-correct", dest.name, tool, f"->{project};batch={batch}")
+    return {"ok": True, "file_id": row["id"], "name": dest.name, "path": rel,
+            "project": project, "batch": batch, "learned_rules": rules,
+            "note": "已纠正并学习:下次同类文件(同词块/同平台)自动优先归到该项目;可用 undo 撤销移动"}
+
+
+# ---------- 12) 项目生命周期 ----------
+def active_projects(con, projects):
+    """暂停/已归档项目不参与自动归档打分(文件不会再被自动塞进去)。"""
+    ensure_schema(con)
+    state = {r["name"]: (r["lifecycle"] or "活跃")
+             for r in con.execute("SELECT name,lifecycle FROM projects")}
+    return [p for p in projects if state.get(p["name"], "活跃") == "活跃"]
+
+
+def project_lifecycle_data(root: Path, project: str, action: str, note: str = "") -> dict:
+    con = awm.connect(root)
+    ensure_schema(con)
+    row = con.execute("SELECT * FROM projects WHERE name=?", (project,)).fetchone()
+    if row is None:
+        return {"ok": False, "error": f"项目「{project}」不存在", "hint": "projects 看现有项目。"}
+    cur = row["lifecycle"] or "活跃"
+    if action == "status":
+        n = con.execute("SELECT COUNT(*) c FROM files WHERE project=? AND status!='丢失'",
+                        (project,)).fetchone()["c"]
+        return {"ok": True, "project": project, "lifecycle": cur, "file_count": n,
+                "note": row["lifecycle_note"] or ""}
+    target = {"pause": "暂停", "archive": "已归档", "revive": "活跃"}.get(action)
+    if not target:
+        return {"ok": False, "error": f"未知动作:{action}", "hint": "pause/archive/revive/status"}
+    if target == cur:
+        return {"ok": True, "project": project, "lifecycle": cur, "note": "已经是该状态,未改动"}
+    src_dir = root / "projects" / project
+    arch_dir = root / "归档项目" / project
+    moved = ""
+    if action == "archive" or (action == "revive" and cur == "已归档"):
+        # 项目内任一文件被其他工具锁定 -> 整项目拒绝移动,不半搬
+        for r in con.execute("SELECT id,name FROM files WHERE project=? AND sensitive=0",
+                             (project,)):
+            blocker = awm.lock_blocker(con, r["id"], "user")
+            if blocker:
+                return {"ok": False,
+                        "error": f"项目内文件 {r['name']} 被 {blocker['tool']} 锁定,已拒绝",
+                        "hint": "等 unlock/过期后再归档/复活项目。"}
+        src, dst = (src_dir, arch_dir) if action == "archive" else (arch_dir, src_dir)
+        if src.is_dir():
+            if dst.exists():
+                return {"ok": False, "error": f"目标已存在:{dst}",
+                        "hint": "先手动处理同名目录,避免覆盖。"}
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+            moved = f"{src.relative_to(root)} -> {dst.relative_to(root)}"
+            old_prefix = str(src.relative_to(root)) + "/"
+            new_prefix = str(dst.relative_to(root)) + "/"
+            for r in con.execute("SELECT id,path FROM files WHERE path LIKE ?",
+                                 (old_prefix + "%",)).fetchall():
+                new_rel = new_prefix + r["path"][len(old_prefix):]
+                con.execute("UPDATE files SET path=?, updated=? WHERE id=?",
+                            (new_rel, time.time(), r["id"]))
+                record_path(con, r["id"], r["path"], new_rel,
+                            "项目归档" if action == "archive" else "项目复活")
+    con.execute("UPDATE projects SET lifecycle=?, lifecycle_note=?, lifecycle_ts=?"
+                " WHERE name=?", (target, note, time.time(), project))
+    con.commit()
+    awm.audit(root, "project-lifecycle", project, "user", f"{cur}->{target}")
+    return {"ok": True, "project": project, "from": cur, "lifecycle": target,
+            "moved": moved,
+            "note": {"暂停": "暂停后自动归档不再往该项目塞文件,文件原地不动",
+                     "已归档": "项目目录已移到 归档项目/,索引路径已更新,search 仍可查",
+                     "活跃": "已恢复活跃,自动归档重新参与"}[target]}
+
+
+# ---------- 6) 项目上下文模板 / 按类型建项目 ----------
+def project_context_text(root: Path, project: str, ptype: str = "generic") -> str:
+    con = awm.connect(root)
+    ensure_schema(con)
+    prow = con.execute("SELECT * FROM projects WHERE name=?", (project,)).fetchone()
+    aliases = json.loads(prow["aliases"] or "[]") if prow else []
+    keywords = json.loads(prow["keywords"] or "[]") if prow else []
+    info = PROJECT_TYPES.get(ptype, PROJECT_TYPES["generic"])
+    return (
+        f"# {project} · 项目上下文\n\n"
+        f"> 给进入本项目的 AI 工具看:先读本文件,再查索引(awm search),不要扫全盘。\n"
+        f"> 类型:{info['label']}({ptype}) · 别名:{'、'.join(aliases) or '无'} · "
+        f"关键词:{'、'.join(keywords) or '无'}\n\n"
+        "## 目标\n\n- (一句话:这个项目要做成什么)\n\n"
+        f"## 当前状态\n\n- ({info['context']})\n- 进度:\n- 卡点:\n\n"
+        "## 目录约定\n\n"
+        + "".join(f"- `{d}/`\n" for d in info["subdirs"])
+        + "\n## 规则\n\n"
+        "- 一个项目只有一个工作区,就是本目录;新文件放这里,不要在工具专属目录另建一份。\n"
+        "- 查文件走索引 CLI/MCP(search 默认只回最终版);改文件前先 lock,改完 unlock。\n"
+        "- 敏感资料不放本目录,放敏感工作区;密码/密钥永不写进本文件。\n"
+        "- 新版本登记 version 并标最终版;废弃版本标 version-state 废弃,不要直接删。\n\n"
+        "## 关键文件\n\n- (最终版/入口文件路径,随进度更新)\n\n"
+        "## 下一步\n\n- [ ] \n")
+
+
+def project_context_data(root: Path, project: str, ptype: str = "",
+                         force: bool = False) -> dict:
+    con = awm.connect(root)
+    ensure_schema(con)
+    prow = con.execute("SELECT * FROM projects WHERE name=?", (project,)).fetchone()
+    if prow is None:
+        return {"ok": False, "error": f"项目「{project}」不存在", "hint": "先建项目再生成上下文。"}
+    ptype = ptype or (prow["project_type"] or "generic")
+    if ptype not in PROJECT_TYPES:
+        return {"ok": False, "error": f"未知项目类型:{ptype}",
+                "hint": "可选:" + "/".join(PROJECT_TYPES)}
+    base = root / "projects" / project
+    if not base.is_dir() and (root / "归档项目" / project).is_dir():
+        base = root / "归档项目" / project
+    base.mkdir(parents=True, exist_ok=True)
+    for sub in PROJECT_TYPES[ptype]["subdirs"]:
+        (base / sub).mkdir(parents=True, exist_ok=True)
+    ctx = base / "PROJECT-CONTEXT.md"
+    if ctx.exists() and not force:
+        return {"ok": True, "project": project, "path": str(ctx.relative_to(root)),
+                "created": False, "note": "上下文文件已存在,未覆盖;--force 才重写模板"}
+    ctx.write_text(project_context_text(root, project, ptype), encoding="utf-8")
+    con.execute("UPDATE projects SET project_type=? WHERE name=?", (ptype, project))
+    con.commit()
+    return {"ok": True, "project": project, "type": ptype,
+            "path": str(ctx.relative_to(root)), "created": True,
+            "subdirs": PROJECT_TYPES[ptype]["subdirs"],
+            "note": "模板已生成,请补目标/当前状态/关键文件;AI 工具进项目先读它"}
+
+
+def project_init_data(root: Path, name: str, ptype: str = "generic",
+                      alias: str = "", keywords: str = "") -> dict:
+    if ptype not in PROJECT_TYPES:
+        return {"ok": False, "error": f"未知项目类型:{ptype}",
+                "hint": "可选:" + "/".join(PROJECT_TYPES)}
+    con = awm.connect(root)
+    ensure_schema(con)
+    aliases = [a.strip() for a in alias.split(",") if a.strip()]
+    kws = [k.strip() for k in keywords.split(",") if k.strip()]
+    proj_dir = root / "projects" / name
+    for sub in PROJECT_TYPES[ptype]["subdirs"]:
+        (proj_dir / sub).mkdir(parents=True, exist_ok=True)
+    con.execute(
+        "INSERT OR REPLACE INTO projects(id,name,aliases,keywords,created,project_type,lifecycle)"
+        " VALUES(?,?,?,?,?,?, '活跃')",
+        (uuid.uuid4().hex[:12], name, json.dumps(aliases, ensure_ascii=False),
+         json.dumps(kws, ensure_ascii=False), time.time(), ptype))
+    con.commit()
+    ctx = project_context_data(root, name, ptype)
+    return {"ok": True, "project": name, "type": ptype, "aliases": aliases,
+            "keywords": kws, "subdirs": PROJECT_TYPES[ptype]["subdirs"],
+            "context": ctx.get("path", "")}
+
+
+# ---------- 1) 开机自启生成器(只生成,不安装) ----------
+def autostart_data(root: Path, os_name: str = "both", download_dir: str = "",
+                   out_dir: str = "", python_bin: str = "", with_gui: bool = False) -> dict:
+    """生成 macOS LaunchAgent plist / Windows 启动项脚本到待应用目录。
+    只生成文件 + 手动安装说明,绝不擅自写入 ~/Library/LaunchAgents 或启动文件夹。"""
+    root = Path(root).expanduser().resolve()
+    dl = str(Path(download_dir).expanduser()) if download_dir else "~/Downloads"
+    py = python_bin or sys.executable or "python3"
+    awm_py = str(Path(__file__).resolve().parent / "awm.py")
+    out = Path(out_dir).expanduser() if out_dir else root / "待应用适配" / "autostart"
+    out.mkdir(parents=True, exist_ok=True)
+    generated = []
+    if os_name in ("macos", "both", "darwin"):
+        jobs = [("com.awm.watch", [py, awm_py, "watch", str(root), dl])]
+        if with_gui:
+            jobs.append(("com.awm.gui", [py, awm_py, "gui", str(root), "--no-open"]))
+        for label, argv in jobs:
+            plist = {"Label": label, "ProgramArguments": argv, "RunAtLoad": True,
+                     "KeepAlive": True, "ProcessType": "Background",
+                     "StandardOutPath": str(root / ".index" / f"{label}.log"),
+                     "StandardErrorPath": str(root / ".index" / f"{label}.err.log")}
+            p = out / f"{label}.plist"
+            with open(p, "wb") as f:
+                plistlib.dump(plist, f)
+            generated.append(str(p))
+        (out / "macos-安装说明.md").write_text(
+            "# macOS 开机自启(手动安装,程序没有替你装)\n\n"
+            "1. 把本目录的 `com.awm.*.plist` 复制到 `~/Library/LaunchAgents/`。\n"
+            "2. 执行 `launchctl load ~/Library/LaunchAgents/com.awm.watch.plist`\n"
+            + ("   和 `launchctl load ~/Library/LaunchAgents/com.awm.gui.plist`\n" if with_gui else "")
+            + "3. 停用:`launchctl unload ~/Library/LaunchAgents/com.awm.watch.plist` 后删该 plist。\n"
+            f"4. watch 监听下载目录 `{dl}`,新文件稳定后自动归档;日志在工作区 `.index/`。\n",
+            encoding="utf-8")
+        generated.append(str(out / "macos-安装说明.md"))
+    if os_name in ("windows", "both", "win32"):
+        bat = out / "awm-autostart.bat"
+        bat.write_text(
+            "@echo off\r\nrem AI Workspace Manager 开机自启(手动放入启动文件夹才生效)\r\n"
+            f'start "AWM watch" /min "{py}" "{awm_py}" watch "{root}" "{dl}"\r\n'
+            + (f'start "AWM gui" /min "{py}" "{awm_py}" gui "{root}" --no-open\r\n'
+               if with_gui else ""),
+            encoding="utf-8")
+        generated.append(str(bat))
+        task = out / "awm-autostart-task.xml"
+        task.write_text(
+            '<?xml version="1.0" encoding="UTF-16"?>\n'
+            '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+            '  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>\n'
+            '  <Actions><Exec>\n'
+            f'    <Command>{py}</Command>\n'
+            f'    <Arguments>"{awm_py}" watch "{root}" "{dl}"</Arguments>\n'
+            '  </Exec></Actions>\n</Task>\n', encoding="utf-8")
+        generated.append(str(task))
+        (out / "windows-安装说明.md").write_text(
+            "# Windows 开机自启(二选一,手动安装,程序没有替你装)\n\n"
+            "方式一(简单):Win+R 输入 `shell:startup`,把 `awm-autostart.bat` 复制进启动文件夹;\n"
+            "停用就是把该 bat 从启动文件夹删掉。\n\n"
+            "方式二(计划任务):任务计划程序 -> 导入任务 -> 选 `awm-autostart-task.xml`;\n"
+            "停用在任务计划程序里禁用/删除该任务。\n\n"
+            f"watch 监听下载目录 `{dl}`,新文件稳定后自动归档。\n", encoding="utf-8")
+        generated.append(str(out / "windows-安装说明.md"))
+    return {"ok": True, "out_dir": str(out), "generated": generated, "installed": False,
+            "note": "只生成待应用文件,没有安装、没有改系统启动项;按目录里说明手动启用"}
+
+
+# ---------- 4) 视觉 / 转写本地调用(缺失降级) ----------
+def _raw_model_config(root: Path) -> dict:
+    cfg = awm.load_model_config(root)
+    p = awm.model_config_path(root)
+    if p.is_file():
+        try:
+            saved = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                for k in ("whisper_bin", "whisper_model_path",
+                          "faster_whisper_model", "faster_whisper_device",
+                          "faster_whisper_compute_type"):
+                    if saved.get(k):
+                        cfg[k] = saved[k]
+        except (OSError, ValueError):
+            pass
+    return cfg
+
+
+_EVIDENCE_QUOTE_RE = re.compile(
+    r"['‘’\"“”]([^'‘’\"“”]{1,80})['‘’\"“”]"
+    r"|「([^」]{1,80})」|『([^』]{1,80})』|《([^》]{1,80})》")
+
+
+def _evidence_bad_terms(evidence, hay: str) -> list:
+    """校验模型 evidence 是否能在描述/OCR 中逐字找到。
+
+    模型常把依据写成解释句,如 ``图中文字中有'阿福'``:整句当然不在
+    OCR 里,但引号内词才是它真正引用的原文。整条逐字命中直接通过;
+    否则提取引号内词,任一逐字命中即通过;引号内词全不在原文、或
+    无引号的解释句整条不在原文,仍按编造证据拒绝。
+    """
+    ev = evidence if isinstance(evidence, list) else [evidence]
+    bad = []
+    for item in ev:
+        text = str(item).strip()
+        if not text or text.casefold() in hay:
+            continue
+        quoted = [next(g for g in m.groups() if g is not None).strip()
+                  for m in _EVIDENCE_QUOTE_RE.finditer(text)]
+        if quoted and any(q and q.casefold() in hay for q in quoted):
+            continue
+        bad.append(text)
+    return bad
+
+
+def _vision_project_gate(projects_full, description, ocr_text, proj, confidence,
+                         evidence=None):
+    """视觉项目建议证据门(第十一批实机误判修复)。
+
+    模型说属于某项目不算数:描述/OCR 文字必须逐字含该项目名/别名/
+    关键词,且命中须唯一最高(并列不硬归);置信门多候选 0.7。
+    单候选更严:模型最容易硬靠唯一候选,置信门升 0.85,且须命中
+    项目名/别名,或至少两个不同关键词。evidence 若给出须逐字出现在
+    描述/OCR 中;解释句形态(如图中文字中有'阿福')提取引号内词校验,
+    OCR 含该词即可通过。返回 (建议项目或 None, 证据词, 拒绝原因)。
+    """
+    hay = f"{description or ''}\n{ocr_text or ''}".casefold()
+    names = [x["name"] for x in projects_full]
+    if not proj or proj not in names:
+        return None, [], "模型未给出有效候选项目"
+    hits, strong = {}, {}
+    for x in projects_full:
+        terms = [x["name"]] + list(x.get("aliases") or []) + list(x.get("keywords") or [])
+        seen, got = set(), []
+        for t in terms:
+            t = str(t).strip()
+            if t and t.casefold() not in seen and t.casefold() in hay:
+                seen.add(t.casefold()); got.append(t)
+        hits[x["name"]] = got
+        strong[x["name"]] = any(
+            str(t).strip() and str(t).strip().casefold() in hay
+            for t in [x["name"]] + list(x.get("aliases") or []))
+    got = hits.get(proj) or []
+    if not got:
+        return None, [], f"描述/OCR 未含「{proj}」项目名/别名/关键词,无证据不建议"
+    if any(len(v) >= len(got) for k, v in hits.items() if k != proj):
+        return None, got, "多个项目关键词命中并列,不硬归"
+    if evidence:
+        bad = _evidence_bad_terms(evidence, hay)
+        if bad:
+            return None, got, f"evidence 未逐字出现在描述/OCR:{bad}"
+    try:
+        conf = float(confidence)
+    except (TypeError, ValueError):
+        conf = 0.0
+    single = len(projects_full) == 1
+    gate = 0.85 if single else 0.7
+    if conf < gate:
+        return None, got, f"置信 {conf} 低于{'单候选' if single else ''}门槛 {gate}"
+    if single and not strong.get(proj) and len(got) < 2:
+        return None, got, "单候选更严:须命中项目名/别名或至少两个关键词"
+    return proj, got, ""
+
+
+def vision_data(root: Path, file_ref: str, prompt: str = "") -> dict:
+    """本地视觉模型看图片(封面帧/截图)给一句话描述+项目候选。敏感文件拒绝;
+    模型未启用/不可用时优雅降级,不移动文件。只连配置的本地端点。"""
+    con = awm.connect(root)
+    ensure_schema(con)
+    row = awm.find_file(con, file_ref)
+    if row is None:
+        return {"ok": False, "error": f"文件不存在或为敏感文件:{file_ref}",
+                "hint": "敏感工作区文件永不送模型;用 search 查文件ID。"}
+    p = root / row["path"]
+    if row["type"] != "图片" or not p.is_file():
+        return {"ok": False, "error": "视觉判断只支持已归档图片文件",
+                "hint": "视频先抽封面帧成图片再判断;音频用 transcribe。"}
+    if p.stat().st_size > 20 * 1024 * 1024:
+        return {"ok": False, "error": "图片超过 20MB,不送本地视觉模型",
+                "hint": "先压缩/缩放图片再判断。"}
+    cfg = _raw_model_config(root)
+    if not cfg.get("enabled"):
+        return {"ok": False, "degraded": True,
+                "error": "本地小模型增强未启用(默认关),视觉判断跳过,文件保持原样",
+                "hint": "awm model-autoconnect 自动接入本机模型,或 model-config --enable。"}
+    projects_full = awm.load_projects(con)
+    projects = [x["name"] for x in projects_full]
+    prompt = prompt or (
+        "看这张图片,用中文一句话描述画面内容,抄出图中文字(OCR),"
+        "并判断最可能属于哪个项目。没有把握就 project 给空,不要因为"
+        "只有一个候选就硬选;只有描述或图中文字明确含项目相关词才选。"
+        f"候选项目:{projects}。只输出 JSON:"
+        '{"description":"一句话描述","ocr_text":"图中文字或空",'
+        '"project":"项目名或空","confidence":0到1,'
+        '"evidence":["描述或图中文字里逐字出现的依据词"]}')
+    b64 = base64.b64encode(p.read_bytes()).decode()
+    provider, endpoint = awm._role_endpoint(cfg, "vision")
+    base = str(endpoint).rstrip("/")
+    try:
+        if provider == "openai-compatible":
+            url = base + "/v1/chat/completions"
+            mime = "image/png" if p.suffix.lower() == ".png" else "image/jpeg"
+            body = {"model": cfg["vision_model"], "temperature": 0,
+                    "messages": [{"role": "user", "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url",
+                         "image_url": {"url": f"data:{mime};base64,{b64}"}}]}]}
+        else:
+            url = base + "/api/generate"
+            body = {"model": cfg["vision_model"], "prompt": prompt, "stream": False,
+                    "format": "json", "images": [b64],
+                    "keep_alive": cfg.get("keep_alive", 0)}
+        req = urllib.request.Request(
+            url, data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=float(cfg.get("timeout") or 120)) as resp:
+            data = json.loads(resp.read().decode())
+        raw = data["choices"][0]["message"]["content"] \
+            if provider == "openai-compatible" else data.get("response", "")
+        out = raw if isinstance(raw, dict) else json.loads(raw)
+    except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError, TypeError) as e:
+        return {"ok": False, "degraded": True,
+                "error": f"本地视觉模型不可用({cfg['vision_model']} @ {base}):{e}",
+                "hint": "确认 Ollama/LM Studio 已启动且视觉模型已下载;本次跳过,文件保持原样。"}
+    desc = str(out.get("description") or "")[:500]
+    ocr = str(out.get("ocr_text") or out.get("ocr") or "")[:500]
+    raw_proj = str(out.get("project") or "")
+    proj, ev_terms, reject = _vision_project_gate(
+        projects_full, desc, ocr, raw_proj, out.get("confidence"),
+        out.get("evidence"))
+    stored = desc + (f" 图中文字:{ocr}" if ocr else "")
+    con.execute("UPDATE files SET vision_summary=?, embedding='', "
+                "embedding_src='' WHERE id=?", (stored, row["id"]))
+    con.commit()
+    return {"ok": True, "file_id": row["id"], "name": row["name"],
+            "description": desc, "ocr_text": ocr,
+            "suggested_project": proj,
+            "rejected_project": raw_proj if proj is None and raw_proj else None,
+            "evidence_terms": ev_terms, "gate_reason": reject,
+            "confidence": out.get("confidence"),
+            "note": "只给建议不自动移动;建议须过证据门(描述/OCR 含项目"
+                    "关键词,单候选更严),无证据回 null;确认后用 correct 归属"}
+
+
+def _find_whisper(cfg: dict, explicit: str = "") -> str:
+    for cand in (explicit, os.environ.get("AWM_WHISPER_BIN", ""),
+                 cfg.get("whisper_bin", "")):
+        if cand and Path(cand).expanduser().is_file():
+            return str(Path(cand).expanduser())
+    for name in ("whisper-cli", "whisper-cpp", "whisper", "main"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return ""
+
+
+def _faster_whisper_available() -> bool:
+    """只检测可选依赖是否已装,不导入重模块、不自动安装/下载。"""
+    try:
+        import importlib.util
+        return importlib.util.find_spec("faster_whisper") is not None
+    except (ImportError, ModuleNotFoundError, ValueError):
+        return False
+
+
+class _TranscribeError(Exception):
+    pass
+
+
+def _transcribe_whisper_cpp(root: Path, row, p: Path, cfg: dict,
+                            binary: str, model_path: str, language: str,
+                            timeout: int) -> str:
+    model = model_path or os.environ.get("AWM_WHISPER_MODEL", "") \
+        or cfg.get("whisper_model_path", "")
+    out_base = root / ".index" / f"transcript-{row['id']}"
+    argv = [binary]
+    if model:
+        argv += ["-m", str(Path(model).expanduser())]
+    argv += ["-f", str(p), "-l", language, "-otxt", "-of", str(out_base), "-nt"]
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise _TranscribeError(f"whisper.cpp 运行失败:{e}") from e
+    txt_path = Path(str(out_base) + ".txt")
+    text = ""
+    if txt_path.is_file():
+        text = txt_path.read_text(encoding="utf-8", errors="ignore").strip()
+    if not text:
+        text = (r.stdout or "").strip()
+    if r.returncode != 0 or not text:
+        detail = (r.stderr or "").strip()[-300:]
+        raise _TranscribeError(
+            f"whisper.cpp 没有产出文字(退出码 {r.returncode})"
+            + (f":{detail}" if detail else ""))
+    return text
+
+
+def _decode_wav_16k(p: Path):
+    """faster-whisper 路径解码失败时的 WAV 兜底:标准库读 WAV 转
+    16kHz 单声道 float32 数组(第十二批 av 版本兼容问题的绕法)。
+    numpy 是 faster-whisper 的既有依赖,这里才导入。"""
+    import wave
+    import numpy as np
+    with wave.open(str(p), "rb") as w:
+        channels, width, rate = w.getnchannels(), w.getsampwidth(), w.getframerate()
+        frames = w.readframes(w.getnframes())
+    dtype = {1: np.uint8, 2: np.int16, 4: np.int32}.get(width)
+    if dtype is None:
+        raise _TranscribeError(f"WAV 位深 {width * 8}bit 不支持兜底解码")
+    audio = np.frombuffer(frames, dtype=dtype).astype(np.float32)
+    if width == 1:
+        audio = (audio - 128.0) / 128.0
+    else:
+        audio /= float(2 ** (8 * width - 1))
+    if channels > 1:
+        audio = audio[:len(audio) // channels * channels].reshape(-1, channels).mean(axis=1)
+    if rate != 16000 and len(audio):
+        n = max(1, round(len(audio) * 16000 / rate))
+        audio = np.interp(np.linspace(0, len(audio) - 1, n),
+                          np.arange(len(audio)), audio).astype(np.float32)
+    return np.ascontiguousarray(audio, dtype=np.float32)
+
+
+def _transcribe_faster_whisper(p: Path, cfg: dict, model_path: str,
+                               language: str) -> tuple:
+    """faster-whisper 可选后端:检测到已装才用。local_files_only=True
+    只用本机已缓存/已下载模型,绝不联网下载模型、不上传音频。"""
+    try:
+        from faster_whisper import WhisperModel
+    except Exception as e:  # 装了但依赖坏了也降级,不崩
+        raise _TranscribeError(f"faster-whisper 导入失败:{e}") from e
+    model_name = model_path or os.environ.get("AWM_FASTER_WHISPER_MODEL", "") \
+        or cfg.get("faster_whisper_model", "") or cfg.get("whisper_model", "") \
+        or "small"
+    expanded = Path(str(model_name)).expanduser()
+    if expanded.exists():
+        model_name = str(expanded)
+    device = cfg.get("faster_whisper_device", "") or "cpu"
+    compute = cfg.get("faster_whisper_compute_type", "") or "int8"
+    try:
+        model = WhisperModel(model_name, device=device, compute_type=compute,
+                             local_files_only=True)
+    except Exception as e:
+        raise _TranscribeError(
+            f"faster-whisper 本地模型不可用({model_name}):{e};"
+            "只用本机缓存不联网下载,先自行下载模型或用 --model-path 指本地模型目录") from e
+
+    def run(source):
+        segments, _info = model.transcribe(
+            source, language=(language or None), beam_size=5)
+        return "".join(seg.text for seg in segments).strip()
+
+    try:
+        text = run(str(p))
+    except Exception as e:
+        if p.suffix.lower() != ".wav":
+            raise _TranscribeError(f"faster-whisper 转写失败:{e}") from e
+        try:  # PyAV 解码兼容问题时改喂波形数组(第十二批实机绕法)
+            text = run(_decode_wav_16k(p))
+        except _TranscribeError:
+            raise
+        except Exception as e2:
+            raise _TranscribeError(f"faster-whisper 转写失败:{e2}") from e2
+    if not text:
+        raise _TranscribeError("faster-whisper 没有产出文字")
+    return text, str(model_name)
+
+
+def transcribe_data(root: Path, file_ref: str, whisper_bin: str = "",
+                    model_path: str = "", language: str = "zh",
+                    timeout: int = 1800, backend: str = "auto") -> dict:
+    """本地转写音/视频,文字存索引 transcript。后端:whisper.cpp 命令
+    或 faster-whisper 可选 Python 包(检测到已装才用,只用本地缓存
+    模型不联网下载);auto 时优先已有 whisper.cpp,失败/缺失再试
+    faster-whisper。都没装时优雅降级给安装提示,不上传任何音频。"""
+    con = awm.connect(root)
+    ensure_schema(con)
+    row = awm.find_file(con, file_ref)
+    if row is None:
+        return {"ok": False, "error": f"文件不存在或为敏感文件:{file_ref}",
+                "hint": "敏感工作区文件不转写;用 search 查文件ID。"}
+    p = root / row["path"]
+    if row["type"] not in ("音频", "视频") or not p.is_file():
+        return {"ok": False, "error": "转写只支持已归档音频/视频文件",
+                "hint": "图片用 vision;文档用 summarize。"}
+    backend = (backend or "auto").strip().lower()
+    if backend not in ("auto", "whisper-cpp", "faster-whisper"):
+        return {"ok": False, "error": f"未知转写后端:{backend}",
+                "hint": "--backend 只能是 auto / whisper-cpp / faster-whisper。"}
+    cfg = _raw_model_config(root)
+    binary = _find_whisper(cfg, whisper_bin)
+    fw_ok = _faster_whisper_available()
+    if whisper_bin and backend == "auto":
+        backend = "whisper-cpp"  # 显式指定命令就只用它,不偷换后端
+    order = []
+    if backend in ("auto", "whisper-cpp") and binary:
+        order.append("whisper-cpp")
+    if backend in ("auto", "faster-whisper") and fw_ok:
+        order.append("faster-whisper")
+    if not order:
+        return {"ok": False, "degraded": True,
+                "error": "没找到本地 whisper 后端(whisper-cli/whisper-cpp/whisper "
+                         "命令,或 faster-whisper Python 包)",
+                "hint": "装 whisper.cpp 后把路径写进 model-config 的 whisper_bin,"
+                        "或 pip install faster-whisper 并预下载模型;"
+                        "本次跳过,文件保持原样,不上传音频。"}
+    errors, text, used, model_name = [], "", "", ""
+    for name in order:
+        try:
+            if name == "whisper-cpp":
+                text = _transcribe_whisper_cpp(
+                    root, row, p, cfg, binary, model_path, language, timeout)
+                model_name = model_path or cfg.get("whisper_model_path", "") \
+                    or cfg.get("whisper_model", "")
+            else:
+                text, model_name = _transcribe_faster_whisper(
+                    p, cfg, model_path, language)
+            used = name
+            break
+        except _TranscribeError as e:
+            errors.append(str(e))
+            if backend != "auto":
+                break
+    if not text:
+        return {"ok": False, "degraded": True,
+                "error": "; ".join(errors) or "转写没有产出文字",
+                "hint": "检查模型文件/本地缓存与音频格式(wav 16kHz 最稳);文件保持原样。"}
+    con.execute("UPDATE files SET transcript=?, embedding='', "
+                "embedding_src='' WHERE id=?", (text[:200000], row["id"]))
+    con.commit()
+    return {"ok": True, "file_id": row["id"], "name": row["name"],
+            "backend": used, "model": model_name,
+            "chars": len(text), "transcript_preview": text[:300],
+            "note": "全文已存索引 transcript 字段,search 关键词/语义均可查;不上传、不送云端"}
+
+
+# ---------- 5) adapt 合并备份确认 + 后台检测新工具 ----------
+def _deep_merge(base, extra):
+    if isinstance(base, dict) and isinstance(extra, dict):
+        out = dict(base)
+        for k, v in extra.items():
+            out[k] = _deep_merge(out[k], v) if k in out else v
+        return out
+    return extra
+
+
+def adapt_apply_data(root: Path, target: str, fragment: str,
+                     confirm: bool = False) -> dict:
+    """把 adapt 生成的片段合并进工具真实配置:先备份、默认只出方案(dry-run),
+    --confirm 才写;JSON 深合并,文本用标记块幂等追加/替换;可 adapt-restore 恢复。"""
+    tgt, frag = Path(target).expanduser(), Path(fragment).expanduser()
+    if not frag.is_file():
+        return {"ok": False, "error": f"片段文件不存在:{frag}",
+                "hint": "先 awm adapt 生成待应用片段,再合并。"}
+    frag_text = frag.read_text(encoding="utf-8", errors="ignore")
+    old_text = tgt.read_text(encoding="utf-8", errors="ignore") if tgt.is_file() else ""
+    mode, new_text = "text-block", ""
+    try:
+        frag_json = json.loads(frag_text)
+        old_json = json.loads(old_text) if old_text.strip() else {}
+        if isinstance(frag_json, dict) and isinstance(old_json, dict):
+            mode = "json-merge"
+            new_text = json.dumps(_deep_merge(old_json, frag_json),
+                                  ensure_ascii=False, indent=2) + "\n"
+    except ValueError:
+        pass
+    if mode == "text-block":
+        block = f"<!-- awm:start -->\n{frag_text.rstrip()}\n<!-- awm:end -->\n"
+        if "<!-- awm:start -->" in old_text and "<!-- awm:end -->" in old_text:
+            new_text = re.sub(r"<!-- awm:start -->.*?<!-- awm:end -->\n?",
+                              block, old_text, flags=re.S)
+        else:
+            new_text = (old_text.rstrip() + "\n\n" if old_text.strip() else "") + block
+    changed = new_text != old_text
+    plan = {"ok": True, "target": str(tgt), "fragment": str(frag), "mode": mode,
+            "target_exists": tgt.is_file(), "changed": changed,
+            "old_bytes": len(old_text.encode()), "new_bytes": len(new_text.encode())}
+    if not confirm:
+        plan.update({"applied": False,
+                     "note": "只是方案(dry-run),没改真实配置;确认无误加 --confirm 执行,"
+                             "执行前自动备份,可 adapt-restore 恢复"})
+        return plan
+    if not changed:
+        plan.update({"applied": False, "note": "合并结果与现配置相同,未改动"})
+        return plan
+    backup_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    bdir = root / ".index" / "adapt-backups" / backup_id
+    bdir.mkdir(parents=True, exist_ok=True)
+    if tgt.is_file():
+        shutil.copy2(tgt, bdir / tgt.name)
+    (bdir / "meta.json").write_text(json.dumps(
+        {"target": str(tgt), "fragment": str(frag), "mode": mode,
+         "existed": tgt.is_file(), "ts": time.time()}, ensure_ascii=False, indent=2),
+        encoding="utf-8")
+    tgt.parent.mkdir(parents=True, exist_ok=True)
+    tgt.write_text(new_text, encoding="utf-8")
+    awm.audit(root, "adapt-apply", tgt.name, "user", f"mode={mode};backup={backup_id}")
+    plan.update({"applied": True, "backup_id": backup_id,
+                 "note": f"已合并并备份;恢复:awm adapt-restore <工作区> --backup {backup_id}"})
+    return plan
+
+
+def adapt_restore_data(root: Path, backup_id: str) -> dict:
+    bdir = root / ".index" / "adapt-backups" / backup_id
+    meta_p = bdir / "meta.json"
+    if not meta_p.is_file():
+        return {"ok": False, "error": f"备份不存在:{backup_id}",
+                "hint": "备份在工作区 .index/adapt-backups/ 下,目录名即 backup_id。"}
+    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+    tgt = Path(meta["target"])
+    if meta.get("existed"):
+        shutil.copy2(bdir / tgt.name, tgt)
+        action = "已恢复合并前配置"
+    elif tgt.is_file():
+        tgt.unlink()
+        action = "合并前该文件不存在,已删除合并生成的文件"
+    else:
+        action = "目标文件已不存在,无需恢复"
+    awm.audit(root, "adapt-restore", tgt.name, "user", f"backup={backup_id}")
+    return {"ok": True, "backup_id": backup_id, "target": str(tgt), "note": action}
+
+
+def detect_new_tools_data(root: Path, home=None, os_name="", check_commands=True) -> dict:
+    """与上次快照对比,报告新装 AI 工具并提示对接;首次运行建基线。"""
+    import awm_tools
+    det = awm_tools.detect_tools(home=home, os_name=os_name,
+                                 check_commands=check_commands)
+    installed = sorted(t["id"] for t in det["tools"] if t["installed"])
+    snap_p = root / ".index" / "tool-snapshot.json"
+    snap_p.parent.mkdir(parents=True, exist_ok=True)
+    prev = None
+    if snap_p.is_file():
+        try:
+            prev = json.loads(snap_p.read_text(encoding="utf-8")).get("installed")
+        except (OSError, ValueError):
+            prev = None
+    snap_p.write_text(json.dumps({"installed": installed, "ts": time.time()},
+                                 ensure_ascii=False, indent=2), encoding="utf-8")
+    if prev is None:
+        return {"ok": True, "baseline": True, "installed": installed, "new_tools": [],
+                "note": "首次检测已建基线;以后新装工具会被报告并提示 adapt 对接"}
+    new = [t for t in installed if t not in prev]
+    gone = [t for t in prev if t not in installed]
+    return {"ok": True, "baseline": False, "installed": installed,
+            "new_tools": new, "removed_tools": gone,
+            "note": ("发现新工具:" + "、".join(new) +
+                     ";运行 awm adapt <工作区> 生成对接配置,确认后 adapt-apply 合并"
+                     if new else "没有新装工具")}
+
+
+# ---------- 8) 版本废弃状态与版本对比(元数据 diff) ----------
+def version_state_data(root: Path, file_ref: str, state: str, tool: str = "user") -> dict:
+    if state not in VERSION_STATES:
+        return {"ok": False, "error": f"状态只能是 {'/'.join(VERSION_STATES)}",
+                "hint": "废弃版 search 默认不回(--include-deprecated 才含),history 仍可查。"}
+    con = awm.connect(root)
+    ensure_schema(con)
+    row = awm.find_file(con, file_ref)
+    if row is None:
+        return {"ok": False, "error": f"文件不存在或为敏感文件:{file_ref}",
+                "hint": "用 search/history 查文件ID。"}
+    blocker = awm.lock_blocker(con, row["id"], tool)
+    if blocker:
+        return {"ok": False, "error": f"文件被 {blocker['tool']} 锁定,改状态已拒绝",
+                "hint": "等 unlock/过期后再改。"}
+    con.execute("UPDATE files SET version_state=?, updated=? WHERE id=?",
+                (state, time.time(), row["id"]))
+    if state == "废弃" and row["is_final"]:
+        con.execute("UPDATE files SET is_final=0 WHERE id=?", (row["id"],))
+    con.commit()
+    awm.audit(root, "version-state", row["name"], tool, f"state={state}")
+    return {"ok": True, "file_id": row["id"], "name": row["name"],
+            "version_no": row["version_no"] or 1, "version_state": state,
+            "note": "废弃版已取消最终标记,search 默认不回" if state == "废弃" else "状态已更新"}
+
+
+def _meta_of(row) -> dict:
+    keys = row.keys()
+    return {"id": row["id"], "name": row["name"], "path": row["path"],
+            "project": row["project"], "type": row["type"], "status": row["status"],
+            "size": row["size"], "hash_prefix": (row["hash"] or "")[:12],
+            "version_no": row["version_no"] or 1, "is_final": bool(row["is_final"]),
+            "version_state": (row["version_state"] if "version_state" in keys else "") or "可用",
+            "parent_id": row["parent_id"] or "", "source_tool": row["source_tool"] or "",
+            "source_platform": (row["source_platform"] if "source_platform" in keys else "") or "",
+            "summary": (row["summary"] if "summary" in keys else "") or "",
+            "updated": time.strftime("%Y-%m-%d %H:%M", time.localtime(row["updated"] or 0))}
+
+
+def version_compare_data(root: Path, ref_a: str, ref_b: str) -> dict:
+    """两版本元数据 diff;文本文件附行数增减统计(不回全文,省 token)。"""
+    con = awm.connect(root)
+    ensure_schema(con)
+    a, b = awm.find_file(con, ref_a), awm.find_file(con, ref_b)
+    if a is None or b is None:
+        return {"ok": False, "error": "两个文件都要存在且非敏感",
+                "hint": "用 history 查版本链里的文件ID再对比。"}
+    ma, mb = _meta_of(a), _meta_of(b)
+    diff = {k: {"a": ma[k], "b": mb[k]} for k in ma if ma[k] != mb[k] and k != "id"}
+    out = {"ok": True, "a": ma, "b": mb, "diff": diff,
+           "same_content": bool(a["hash"]) and a["hash"] == b["hash"],
+           "size_delta": (b["size"] or 0) - (a["size"] or 0)}
+    pa, pb = root / a["path"], root / b["path"]
+    if pa.suffix.lower() in awm.TEXT_EXTS and pb.suffix.lower() in awm.TEXT_EXTS \
+            and pa.is_file() and pb.is_file() \
+            and pa.stat().st_size <= 262144 and pb.stat().st_size <= 262144:
+        la = pa.read_text(encoding="utf-8", errors="ignore").splitlines()
+        lb = pb.read_text(encoding="utf-8", errors="ignore").splitlines()
+        sm = difflib.SequenceMatcher(None, la, lb)
+        added = removed = 0
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag in ("insert", "replace"):
+                added += j2 - j1
+            if tag in ("delete", "replace"):
+                removed += i2 - i1
+        out["text_diff"] = {"lines_a": len(la), "lines_b": len(lb),
+                            "added_lines": added, "removed_lines": removed,
+                            "similarity": round(sm.ratio(), 3)}
+    return out
+
+
+# ---------- 11) 大文件/冷文件策略与归档登记 ----------
+def storage_report_data(root: Path, large_mb: float = 500, cold_days: float = 180,
+                        limit: int = 20) -> dict:
+    con = awm.connect(root)
+    ensure_schema(con)
+    now = time.time()
+    rows = con.execute(
+        "SELECT * FROM files WHERE sensitive=0 AND status!='丢失'").fetchall()
+    large = sorted([r for r in rows if (r["size"] or 0) >= large_mb * 1024 * 1024],
+                   key=lambda r: -(r["size"] or 0))[:limit]
+    cold = sorted([r for r in rows
+                   if (now - (r["updated"] or now)) >= cold_days * 86400
+                   and not (r["cold_archive"] if "cold_archive" in r.keys() else "")],
+                  key=lambda r: r["updated"] or 0)[:limit]
+    by_project, by_type = {}, {}
+    for r in rows:
+        by_project[r["project"] or "待归类"] = by_project.get(r["project"] or "待归类", 0) + (r["size"] or 0)
+        by_type[r["type"]] = by_type.get(r["type"], 0) + (r["size"] or 0)
+    usage = shutil.disk_usage(root)
+    def fmt(r):
+        return {"id": r["id"], "name": r["name"], "path": r["path"],
+                "project": r["project"], "size": r["size"],
+                "size_human": awm.human_size(r["size"] or 0),
+                "days_since_update": int((now - (r["updated"] or now)) / 86400),
+                "cold_archive": (r["cold_archive"] if "cold_archive" in r.keys() else "") or ""}
+    return {"workspace": str(root), "file_count": len(rows),
+            "total_bytes": sum(r["size"] or 0 for r in rows),
+            "disk": {"total": usage.total, "free": usage.free,
+                     "free_human": awm.human_size(usage.free),
+                     "warn": usage.free < 10 * 1024 ** 3},
+            "large_files": [fmt(r) for r in large], "large_threshold_mb": large_mb,
+            "cold_files": [fmt(r) for r in cold], "cold_threshold_days": cold_days,
+            "by_project_bytes": by_project, "by_type_bytes": by_type,
+            "advice": "大文件/冷文件可 cold-archive 移到移动硬盘并登记,索引仍可查现地址;"
+                      "重复份先看 dupes,安装包看 installers,都不自动删"}
+
+
+def cold_archive_data(root: Path, file_ref: str, dest_dir: str,
+                      confirm: bool = False, tool: str = "user") -> dict:
+    """冷归档:默认只出方案;--confirm 才移动到外部目录并登记 cold_archive,
+    索引保留记录(search 可查、标注冷归档地址),旧路径进 path_history。"""
+    con = awm.connect(root)
+    ensure_schema(con)
+    row = awm.find_file(con, file_ref)
+    if row is None:
+        return {"ok": False, "error": f"文件不存在或为敏感文件:{file_ref}",
+                "hint": "敏感文件不冷归档;用 storage-report 看候选。"}
+    blocker = awm.lock_blocker(con, row["id"], tool)
+    if blocker:
+        return {"ok": False, "error": f"文件被 {blocker['tool']} 锁定,冷归档已拒绝",
+                "hint": "等 unlock/过期后再归档。"}
+    src = root / row["path"]
+    dest_root = Path(dest_dir).expanduser()
+    plan = {"ok": True, "file_id": row["id"], "name": row["name"],
+            "from": row["path"], "to_dir": str(dest_root),
+            "size": row["size"], "size_human": awm.human_size(row["size"] or 0)}
+    if not confirm:
+        plan.update({"applied": False,
+                     "note": "只是方案,没移动;确认移动硬盘已接好后加 --confirm"})
+        return plan
+    if not src.is_file():
+        return {"ok": False, "error": "文件在磁盘上找不到", "hint": "先 sync/doctor。"}
+    dest_root.mkdir(parents=True, exist_ok=True)
+    dest = awm.unique_dest(dest_root / row["name"])
+    shutil.move(str(src), str(dest))
+    con.execute("UPDATE files SET cold_archive=?, status='冷归档', updated=? WHERE id=?",
+                (str(dest), time.time(), row["id"]))
+    record_path(con, row["id"], row["path"], str(dest), "冷归档到外部目录")
+    con.commit()
+    awm.audit(root, "cold-archive", row["name"], tool, f"to={dest_root}")
+    plan.update({"applied": True, "cold_archive": str(dest),
+                 "note": "已移走并登记;search 仍能查到并标注冷归档地址,取回用 cold-restore"})
+    return plan
+
+
+def cold_restore_data(root: Path, file_ref: str, tool: str = "user") -> dict:
+    con = awm.connect(root)
+    ensure_schema(con)
+    row = awm.find_file(con, file_ref)
+    if row is None or not (row["cold_archive"] if "cold_archive" in row.keys() else ""):
+        return {"ok": False, "error": "该文件没有冷归档登记",
+                "hint": "storage-report/cold-archive 先登记,或 search 查文件ID。"}
+    src = Path(row["cold_archive"])
+    if not src.is_file():
+        return {"ok": False, "error": f"冷归档文件不在登记地址:{src}",
+                "hint": "接上移动硬盘,或确认文件没被手动改名。"}
+    dest = awm.unique_dest(root / row["path"])
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(src), str(dest))
+    rel = str(dest.relative_to(root))
+    con.execute("UPDATE files SET cold_archive='', status='已归档', path=?, name=?,"
+                " updated=? WHERE id=?", (rel, dest.name, time.time(), row["id"]))
+    record_path(con, row["id"], str(src), rel, "冷归档取回")
+    con.commit()
+    awm.audit(root, "cold-restore", dest.name, tool, "ok")
+    return {"ok": True, "file_id": row["id"], "name": dest.name, "path": rel,
+            "note": "已取回工作区原位置(重名自动改名)"}
+
+
+# ---------- 13) 审计一屏 ----------
+def audit_screen_data(root: Path, limit: int = 100) -> dict:
+    """审计一屏:汇总计数 + 最近记录。审计日志本身不记内容/字段值/密钥。"""
+    log = root / ".index" / "audit.log"
+    entries = []
+    if log.is_file():
+        for line in log.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.strip():
+                try:
+                    entries.append(json.loads(line))
+                except ValueError:
+                    continue
+    by_action, by_result, by_tool = {}, {}, {}
+    for e in entries:
+        by_action[e.get("action", "")] = by_action.get(e.get("action", ""), 0) + 1
+        head = str(e.get("result", "")).split(":")[0].split(";")[0]
+        by_result[head] = by_result.get(head, 0) + 1
+        by_tool[e.get("tool", "")] = by_tool.get(e.get("tool", ""), 0) + 1
+    limit = max(1, min(int(limit), 500))
+    return {"total": len(entries), "by_action": by_action, "by_result": by_result,
+            "by_tool": by_tool, "entries": entries[-limit:][::-1],
+            "note": "只记时间/动作/文件标签/工具/结果,不记内容、字段值与密钥"}
+
+
+# ---------- 10) 导入可视化确认(数据层,GUI 调用) ----------
+def import_apply_decisions(root: Path, source_dir, mode: str = "copy",
+                           decisions=None) -> dict:
+    """按 GUI 确认方案导入:decisions={顶层目录:{action:import|exclude,
+    rename:新项目名, merge_into:并入已有项目}}。默认复制可 undo;
+    敏感进内区;重复进重复区;被锁定的已有文件不覆盖、跳过并报告。"""
+    decisions = decisions or {}
+    src_dir = Path(source_dir).expanduser().resolve()
+    if not src_dir.is_dir():
+        return {"ok": False, "error": f"要导入的目录不存在:{src_dir}", "hint": "先 import-scan。"}
+    if root == src_dir or root in src_dir.parents:
+        return {"ok": False, "error": "不能把统一工作区自己当导入源", "hint": "选工作区之外的目录。"}
+    con = awm.connect(root)
+    ensure_schema(con)
+    entries = awm._scan_import_tree(src_dir)
+    existing = {p["name"] for p in awm.load_projects(con)}
+    # 先按决策定每个顶层目录的目标项目
+    target_of = {}
+    for top in sorted({e["top"] for e in entries if e["top"]}):
+        d = decisions.get(top) or {}
+        if d.get("action") == "exclude":
+            target_of[top] = None
+            continue
+        target = (d.get("merge_into") or d.get("rename") or top).strip()
+        target_of[top] = target
+        needs_project = any(e["top"] == top and not e.get("bundle")
+                            and not e["installer"] and not e["sensitive"]
+                            for e in entries)
+        if needs_project and target not in existing:
+            for sub in awm.PROJECT_SUBDIRS:
+                (root / "projects" / target / sub).mkdir(parents=True, exist_ok=True)
+            con.execute("INSERT OR IGNORE INTO projects(id,name,aliases,keywords,created)"
+                        " VALUES(?,?,?,?,?)",
+                        (uuid.uuid4().hex[:12], target, "[]", "[]", time.time()))
+            existing.add(target)
+    projects = active_projects(con, awm.load_projects(con))
+    batch = "import-gui-" + uuid.uuid4().hex[:8]
+    counts, skipped_locked = {}, []
+    for e in entries:
+        p, rel = e["path"], e["rel"]
+        if e["top"] and target_of.get(e["top"]) is None:
+            counts["排除"] = counts.get("排除", 0) + 1
+            continue
+        h = "" if e["sensitive"] or e.get("bundle") else awm.file_hash(p)
+        canonical = None
+        if h:
+            canonical = con.execute(
+                "SELECT * FROM files WHERE hash=? AND status NOT IN ('丢失','重复')"
+                " ORDER BY updated LIMIT 1", (h,)).fetchone()
+        if canonical is not None and awm.lock_blocker(con, canonical["id"], "user"):
+            skipped_locked.append(p.name)
+            counts["跳过-锁定"] = counts.get("跳过-锁定", 0) + 1
+            continue
+        vault_zone = ""
+        if e["sensitive"]:
+            dest = awm.unique_dest(awm.ensure_vault(root) / awm.VAULT_INNER / p.name)
+            project, status, category, vault_zone = "", "敏感", "敏感", awm.VAULT_INNER
+        elif canonical is not None:
+            dest = awm.unique_dest(root / "重复文件" / p.name)
+            project, status, category = canonical["project"], "重复", "重复"
+        elif e["installer"]:
+            dest = awm.unique_dest(root / "软件安装包" / p.name)
+            project, status, category = ("软件安装包", "已归类",
+                                         "应用包" if e.get("bundle") else "安装包")
+        elif e["top"]:
+            project = target_of[e["top"]]
+            dest = awm.unique_dest(root / "projects" / project / "下载归档"
+                                   / Path(*rel.parts[1:]))
+            status, category = "已归档", "归档"
+        else:
+            scores = sorted(((awm.score_project(p, proj)
+                              + learned_boost(con, p, proj["name"]), proj["name"])
+                             for proj in projects), reverse=True)
+            top_score, top_name = scores[0] if scores else (0, "")
+            second = scores[1][0] if len(scores) > 1 else 0
+            if top_score > 0 and top_score > second:
+                project = top_name
+                dest = awm.unique_dest(root / "projects" / project / "下载归档" / p.name)
+                status, category = "已归档", "归档"
+            else:
+                dest = awm.unique_dest(root / "待归类" / p.name)
+                project, status, category = "", "待归类", "待归类"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if mode == "move":
+            shutil.move(str(p), str(dest))
+        elif e.get("bundle"):
+            shutil.copytree(str(p), str(dest), symlinks=True)
+        else:
+            shutil.copy2(str(p), str(dest))
+        if e["sensitive"]:
+            try:
+                os.chmod(dest, 0o600)
+            except OSError:
+                pass
+        fid = uuid.uuid4().hex[:12]
+        con.execute(
+            "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,"
+            "updated,sensitive,vault_zone) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (fid, dest.name, str(dest.relative_to(root)), project,
+             f"首次导入(GUI确认):{src_dir}", awm.detect_type(dest),
+             awm.detect_version(dest.name), status, h, e["size"], time.time(),
+             1 if e["sensitive"] else 0, vault_zone))
+        con.execute("INSERT INTO moves(batch,file_id,from_path,to_path,ts,mode)"
+                    " VALUES(?,?,?,?,?,?)", (batch, fid, str(p), str(dest), time.time(), mode))
+        record_path(con, fid, str(p), str(dest.relative_to(root)), "首次导入")
+        if category == "归档" and project:
+            awm.auto_link_version(con, fid, dest.name, project, "import")
+        counts[category] = counts.get(category, 0) + 1
+    con.commit()
+    awm.audit(root, "import-apply-gui", str(src_dir), "user",
+              f"mode={mode} counts={counts} batch={batch}")
+    return {"ok": True, "batch": batch, "mode": mode, "counts": counts,
+            "skipped_locked": skipped_locked,
+            "note": "可用 awm undo 撤销这一批(复制模式删副本,原文件未动)"}
+
+
+# ---------- CLI 注册(awm.py 只加一行 register 调用) ----------
+def _cmd(fn, text_fn=None):
+    def run(args):
+        root = _root_or_none(args)
+        if root is None:
+            return 1
+        data = fn(root, args)
+        if isinstance(data, dict) and data.get("ok") is False:
+            if getattr(args, "json", False):
+                awm.emit_json(data)
+                return 1
+            return awm.fail(data.get("error", "失败"), data.get("hint", "看 --help。"))
+        if getattr(args, "json", False):
+            return awm.emit_json(data)
+        lines = text_fn(data) if text_fn else [json.dumps(data, ensure_ascii=False, indent=2)]
+        for line in lines:
+            print(line)
+        return 0
+    return run
+
+
+def register(sub):
+    def add(name, help_text, fn, text_fn=None, root=True):
+        p = sub.add_parser(name, help=help_text)
+        if root:
+            awm._add_root(p)
+        awm._add_json(p)
+        p.set_defaults(fn=_cmd(fn, text_fn) if root else fn)
+        return p
+
+    p = add("autostart", "生成开机自启文件(macOS plist/Windows 启动项,只生成不安装)",
+            lambda r, a: autostart_data(r, a.os, a.download_dir, a.out_dir,
+                                        a.python, a.with_gui),
+            lambda d: [f"已生成到 {d['out_dir']}(未安装):"] + [f"  {g}" for g in d["generated"]]
+            + [d["note"]])
+    p.add_argument("--os", default="both", choices=["both", "macos", "windows"],
+                   help="生成哪种系统,默认 both")
+    p.add_argument("--download-dir", default="", help="watch 监听的下载目录,默认 ~/Downloads")
+    p.add_argument("--out-dir", default="", help="生成到哪,默认工作区 待应用适配/autostart")
+    p.add_argument("--python", default="", help="python 路径,默认当前解释器")
+    p.add_argument("--with-gui", action="store_true", help="同时生成图形界面自启")
+
+    p = add("register-source", "登记下载来源(URL/平台/任务;已索引文件或待归档文件名)",
+            lambda r, a: register_source_data(r, a.filename, a.file, a.url,
+                                              a.platform, a.task, a.project,
+                                              a.page_title, a.page_url),
+            lambda d: [f"[来源] {d.get('name') or d.get('filename')} 平台={d['source_platform']}"
+                       f" URL={d['source_url']}", d.get("note", "已写入索引")])
+    p.add_argument("--file", default="", help="已索引文件ID/文件名")
+    p.add_argument("--filename", default="", help="还没归档的文件名(ingest 时自动带上来源)")
+    p.add_argument("--url", default="", help="来源 URL(只登记,不访问)")
+    p.add_argument("--platform", default="", help="平台名,空则从 URL 域名推")
+    p.add_argument("--task", default="", help="云端任务/生成任务标识")
+    p.add_argument("--project", default="", help="项目提示:归档时优先归到该项目")
+    p.add_argument("--page-title", default="",
+                   help="下载所在页面标题(插件自动带;无 --project 时按标题关键词推断项目)")
+    p.add_argument("--page-url", default="", help="下载所在页面 URL(插件自动带)")
+
+    add("sources", "看已登记来源与待匹配来源",
+        lambda r, a: sources_data(r),
+        lambda d: [f"已登记 {d['count']} 个,待匹配 {d['pending_count']} 个"]
+        + [f"  {x['name']} <- {x['source_platform']} {x['source_url']}" for x in d["registered"]]
+        + [f"  [待匹配] {x['filename']} <- {x['platform']}" for x in d["pending"]])
+
+    p = add("correct", "纠正文件归属并学习规则(下次同类自动归)",
+            lambda r, a: correct_data(r, a.file, a.project, a.tool),
+            lambda d: [f"[纠正] {d['name']} -> {d['path']}",
+                       "已学习规则:" + ", ".join(
+                           f"{x['pattern_type']}={x['pattern']}" for x in d["learned_rules"]),
+                       d["note"]])
+    p.add_argument("--file", required=True, help="文件ID/文件名")
+    p.add_argument("--project", required=True, help="正确项目名")
+    p.add_argument("--tool", default="user", help="操作工具名,默认 user")
+
+    p = add("correction-rules", "看/删已学习的纠正规则",
+            lambda r, a: _correction_rules_cmd(r, a),
+            lambda d: [f"共 {d['count']} 条规则"] + [
+                f"  {x['id']} {x['pattern_type']}={x['pattern']} -> {x['project']}"
+                f"(命中学习 {x['hits']} 次)" for x in d["rules"]] + [d["note"]])
+    p.add_argument("--delete", default="", help="删一条规则(规则ID)")
+
+    p = add("vision", "本地视觉模型看图片给描述+项目建议(可选,缺失降级)",
+            lambda r, a: vision_data(r, a.file, a.prompt),
+            lambda d: [f"[视觉] {d['name']}:{d['description']}",
+                       f"建议项目:{d['suggested_project'] or '无'} 置信={d['confidence']}",
+                       d["note"]])
+    p.add_argument("--file", required=True, help="图片文件ID/文件名")
+    p.add_argument("--prompt", default="", help="自定义提问,默认描述+项目判断")
+
+    p = add("transcribe", "本地 whisper 转写音/视频存索引(whisper.cpp/faster-whisper 可选,缺失降级)",
+            lambda r, a: transcribe_data(r, a.file, a.whisper_bin, a.model_path,
+                                         a.language, backend=a.backend),
+            lambda d: [f"[转写] {d['name']} 共 {d['chars']} 字(后端 {d['backend']})",
+                       d["transcript_preview"], d["note"]])
+    p.add_argument("--file", required=True, help="音频/视频文件ID/文件名")
+    p.add_argument("--whisper-bin", default="", help="whisper-cli 路径,默认自动找")
+    p.add_argument("--model-path", default="",
+                   help="模型路径:whisper.cpp 模型文件,或 faster-whisper 本地模型目录/档名")
+    p.add_argument("--language", default="zh", help="语言,默认 zh")
+    p.add_argument("--backend", default="auto",
+                   choices=["auto", "whisper-cpp", "faster-whisper"],
+                   help="转写后端,默认 auto(whisper.cpp 优先,缺失/失败试 faster-whisper)")
+
+    p = add("adapt-apply", "合并 adapt 片段进工具真实配置(先备份,默认只出方案)",
+            lambda r, a: adapt_apply_data(r, a.target, a.fragment, a.confirm),
+            lambda d: [f"[{d['mode']}] {d['fragment']} -> {d['target']}"
+                       f"({d['old_bytes']}B -> {d['new_bytes']}B)", d["note"]])
+    p.add_argument("--target", required=True, help="工具真实配置文件路径")
+    p.add_argument("--fragment", required=True, help="adapt 生成的片段文件")
+    p.add_argument("--confirm", action="store_true", help="确认执行合并(不加只出方案)")
+
+    p = add("adapt-restore", "恢复 adapt-apply 合并前的配置备份",
+            lambda r, a: adapt_restore_data(r, a.backup),
+            lambda d: [d["note"] + f":{d['target']}"])
+    p.add_argument("--backup", required=True, help="adapt-apply 输出的 backup_id")
+
+    p = add("detect-new-tools", "检测新装 AI 工具(与上次快照对比,可后台轮询)",
+            lambda r, a: _detect_new_tools_cmd(r, a),
+            lambda d: [d["note"], f"已装:{', '.join(d['installed']) or '无'}"])
+    p.add_argument("--home", default="", help="模拟 home 目录(测试用)")
+    p.add_argument("--os", default="", help="模拟系统 macos/windows")
+    p.add_argument("--no-commands", action="store_true", help="不查 PATH 命令")
+    p.add_argument("--interval", type=int, default=0,
+                   help="后台轮询间隔秒(0=只查一次;如 3600 每小时查)")
+    p.add_argument("--rounds", type=int, default=0, help="轮询轮数(0=一直到 Ctrl-C,测试用)")
+
+    p = add("project-init", "按类型模板建项目(子目录+上下文文件)",
+            lambda r, a: project_init_data(r, a.name, a.type, a.alias, a.keywords),
+            lambda d: [f"项目已建:{d['project']} 类型={d['type']} 子目录={', '.join(d['subdirs'])}",
+                       f"上下文文件:{d['context']}"])
+    p.add_argument("--name", required=True, help="项目名")
+    p.add_argument("--type", default="generic", choices=sorted(PROJECT_TYPES),
+                   help="项目类型模板")
+    p.add_argument("--alias", default="", help="别名,逗号分隔")
+    p.add_argument("--keywords", default="", help="关键词,逗号分隔")
+
+    p = add("project-context", "生成/补项目上下文文件模板",
+            lambda r, a: project_context_data(r, a.project, a.type, a.force),
+            lambda d: [f"{d['path']}:{d['note']}"])
+    p.add_argument("--project", required=True, help="项目名")
+    p.add_argument("--type", default="", choices=[""] + sorted(PROJECT_TYPES), help="项目类型")
+    p.add_argument("--force", action="store_true", help="覆盖已有上下文文件")
+
+    p = add("old-path", "查旧路径搬到哪了(已搬到新地址记录)",
+            lambda r, a: old_path_data(r, a.query),
+            lambda d: ([f"{h['old_path']} -> 现地址 {h['current_path']}"
+                        f"({h['reason']},{h['ts']})" for h in d["hits"]]
+                       or [f"没找到含「{d['query']}」的旧路径记录"]))
+    p.add_argument("--query", required=True, help="旧路径片段或旧文件名")
+
+    p = add("path-history", "旧路径记录表(最近 N 条,可从批次回填)",
+            lambda r, a: _path_history_cmd(r, a),
+            lambda d: [f"共 {d['count']} 条"] + [
+                f"  {h['ts']} {h['old_path']} -> {h['new_path']}({h['reason']})"
+                for h in d["history"]])
+    p.add_argument("--limit", type=int, default=20, help="最多几条,默认 20")
+    p.add_argument("--backfill", action="store_true", help="从归档批次记录回填旧路径表")
+
+    p = add("version-state", "标版本状态:可用/草稿/废弃",
+            lambda r, a: version_state_data(r, a.file, a.state, a.tool),
+            lambda d: [f"[版本状态] {d['name']} v{d['version_no']} = {d['version_state']}",
+                       d["note"]])
+    p.add_argument("--file", required=True, help="文件ID/文件名")
+    p.add_argument("--state", required=True, choices=list(VERSION_STATES), help="版本状态")
+    p.add_argument("--tool", default="user", help="操作工具名,默认 user")
+
+    p = add("version-compare", "对比两个版本(元数据 diff,文本附行增减)",
+            lambda r, a: version_compare_data(r, a.file_a, a.file_b),
+            lambda d: [f"A {d['a']['name']} v{d['a']['version_no']} vs "
+                       f"B {d['b']['name']} v{d['b']['version_no']}",
+                       f"内容相同:{d['same_content']} 大小差:{d['size_delta']}B",
+                       "差异字段:" + (", ".join(d["diff"]) or "无")]
+            + ([f"文本:增 {d['text_diff']['added_lines']} 行/删 "
+                f"{d['text_diff']['removed_lines']} 行,相似度 {d['text_diff']['similarity']}"]
+               if "text_diff" in d else []))
+    p.add_argument("file_a", help="版本 A 文件ID/文件名")
+    p.add_argument("file_b", help="版本 B 文件ID/文件名")
+
+    p = add("storage-report", "大文件/冷文件策略报告(不自动删/移)",
+            lambda r, a: storage_report_data(r, a.large_mb, a.cold_days),
+            lambda d: [f"文件 {d['file_count']} 个共 {awm.human_size(d['total_bytes'])};"
+                       f"磁盘剩余 {d['disk']['free_human']}"
+                       + ("(偏低!)" if d["disk"]["warn"] else ""),
+                       f"大文件(>={d['large_threshold_mb']}MB) {len(d['large_files'])} 个:"
+                       ] + [f"  {x['path']} {x['size_human']}" for x in d["large_files"]]
+            + [f"冷文件({d['cold_threshold_days']}天未更新) {len(d['cold_files'])} 个:"]
+            + [f"  {x['path']} {x['size_human']} {x['days_since_update']}天前"
+               for x in d["cold_files"]] + [d["advice"]])
+    p.add_argument("--large-mb", type=float, default=500, help="大文件阈值 MB,默认 500")
+    p.add_argument("--cold-days", type=float, default=180, help="冷文件天数,默认 180")
+
+    p = add("cold-archive", "冷归档到外部目录并登记(默认只出方案,--confirm 才移)",
+            lambda r, a: cold_archive_data(r, a.file, a.dest_dir, a.confirm, a.tool),
+            lambda d: [f"[冷归档] {d['name']} {d['size_human']} {d['from']} -> {d['to_dir']}",
+                       d["note"]])
+    p.add_argument("--file", required=True, help="文件ID/文件名")
+    p.add_argument("--dest-dir", required=True, help="外部目录(如移动硬盘路径)")
+    p.add_argument("--confirm", action="store_true", help="确认移动(不加只出方案)")
+    p.add_argument("--tool", default="user", help="操作工具名,默认 user")
+
+    p = add("cold-restore", "把冷归档文件取回工作区",
+            lambda r, a: cold_restore_data(r, a.file, a.tool),
+            lambda d: [f"[取回] {d['name']} -> {d['path']}", d["note"]])
+    p.add_argument("--file", required=True, help="文件ID/文件名")
+    p.add_argument("--tool", default="user", help="操作工具名,默认 user")
+
+    p = add("project-lifecycle", "项目生命周期:暂停/归档/复活/查状态",
+            lambda r, a: project_lifecycle_data(r, a.project, a.action, a.note),
+            lambda d: [f"项目 {d['project']}:{d.get('from', '')} -> {d['lifecycle']}"
+                       + (f"({d['moved']})" if d.get("moved") else ""), d["note"]])
+    p.add_argument("--project", required=True, help="项目名")
+    p.add_argument("--action", required=True,
+                   choices=["pause", "archive", "revive", "status"], help="动作")
+    p.add_argument("--note", default="", help="备注")
+
+    p = add("audit-screen", "审计一屏:汇总计数+最近记录",
+            lambda r, a: audit_screen_data(r, a.limit),
+            lambda d: [f"审计共 {d['total']} 条;按动作:{d['by_action']}",
+                       f"按结果:{d['by_result']}"]
+            + [f"  {e.get('ts','')} {e.get('action','')} {e.get('file','')} "
+               f"{e.get('tool','')} {e.get('result','')}" for e in d["entries"][:20]]
+            + [d["note"]])
+    p.add_argument("--limit", type=int, default=100, help="最近几条,默认 100")
+
+    def help_en(args):
+        data = {"commands": I18N_EN, "note": "Key CLI descriptions in English; "
+                "full English docs: README.en.md"}
+        if getattr(args, "json", False):
+            return awm.emit_json(data)
+        print("AI Workspace Manager — key commands (English)")
+        for k, v in I18N_EN.items():
+            print(f"  {k:<38} {v}")
+        print("Full English docs: README.en.md")
+        return 0
+    p = sub.add_parser("help-en", help="英文关键文案(命令说明英文版)")
+    awm._add_json(p)
+    p.set_defaults(fn=help_en)
+
+
+def _correction_rules_cmd(root, args):
+    if args.delete:
+        con = awm.connect(root)
+        ensure_schema(con)
+        cur = con.execute("DELETE FROM correction_rules WHERE id=?", (args.delete,))
+        con.commit()
+        if cur.rowcount != 1:
+            return {"ok": False, "error": f"规则不存在:{args.delete}",
+                    "hint": "correction-rules 看规则ID。"}
+    return correction_rules_data(root)
+
+
+def _path_history_cmd(root, args):
+    con = awm.connect(root)
+    ensure_schema(con)
+    backfilled = 0
+    if args.backfill:
+        for r in con.execute(
+                "SELECT m.file_id,m.from_path,m.to_path,m.ts FROM moves m"
+                " WHERE m.undone=0 AND NOT EXISTS (SELECT 1 FROM path_history ph"
+                " WHERE ph.file_id=m.file_id AND ph.old_path=m.from_path)").fetchall():
+            con.execute("INSERT INTO path_history(file_id,old_path,new_path,reason,ts)"
+                        " VALUES(?,?,?,?,?)",
+                        (r["file_id"], r["from_path"], r["to_path"], "批次回填", r["ts"]))
+            backfilled += 1
+        con.commit()
+    rows = con.execute(
+        "SELECT ph.* FROM path_history ph LEFT JOIN files f ON f.id=ph.file_id"
+        " WHERE COALESCE(f.sensitive,0)=0 ORDER BY ph.ts DESC LIMIT ?",
+        (max(1, min(args.limit, 200)),)).fetchall()
+    return {"history": [{"file_id": r["file_id"], "old_path": r["old_path"],
+                         "new_path": r["new_path"], "reason": r["reason"] or "",
+                         "ts": time.strftime("%Y-%m-%d %H:%M",
+                                             time.localtime(r["ts"] or 0))}
+                        for r in rows],
+            "count": len(rows), "backfilled": backfilled}
+
+
+def _detect_new_tools_cmd(root, args):
+    data = detect_new_tools_data(root, home=args.home or None, os_name=args.os,
+                                 check_commands=not args.no_commands)
+    seen_new = list(data.get("new_tools") or [])
+    rounds = args.rounds
+    if args.interval > 0:
+        done = 1
+        try:
+            while rounds == 0 or done < rounds:
+                time.sleep(max(1, args.interval))
+                data = detect_new_tools_data(root, home=args.home or None,
+                                             os_name=args.os,
+                                             check_commands=not args.no_commands)
+                done += 1
+                for t in data.get("new_tools") or []:
+                    if t not in seen_new:
+                        seen_new.append(t)
+                if data.get("new_tools") and not getattr(args, "json", False):
+                    print(data["note"], flush=True)
+        except KeyboardInterrupt:
+            data = {**data, "note": "已停止后台检测;" + data["note"]}
+        if seen_new:
+            data = {**data, "new_tools": seen_new,
+                    "note": "发现新工具:" + "、".join(seen_new) +
+                            ";运行 awm adapt <工作区> 生成对接配置,确认后 adapt-apply 合并"}
+    return data
