@@ -1,0 +1,73 @@
+{
+  "activationEvents": [
+    "onCommand:aiWorkspaceManager.search",
+    "onCommand:aiWorkspaceManager.status",
+    "onCommand:aiWorkspaceManager.doctor",
+    "onCommand:aiWorkspaceManager.ingest"
+  ],
+  "categories": [
+    "Other"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "aiWorkspaceManager.search",
+        "title": "AI Workspace: 查文件"
+      },
+      {
+        "command": "aiWorkspaceManager.status",
+        "title": "AI Workspace: 看状态"
+      },
+      {
+        "command": "aiWorkspaceManager.doctor",
+        "title": "AI Workspace: 健康检查"
+      },
+      {
+        "command": "aiWorkspaceManager.ingest",
+        "title": "AI Workspace: 归档下载目录"
+      }
+    ],
+    "configuration": {
+      "properties": {
+        "aiWorkspaceManager.awmPath": {
+          "default": "",
+          "description": "awm.py 的绝对路径。留空时尝试用工作区同级或 PATH 中的 awm 命令。",
+          "type": "string"
+        },
+        "aiWorkspaceManager.downloadDir": {
+          "default": "~/Downloads",
+          "description": "归档命令要扫描的下载目录。支持 ~ 开头。",
+          "type": "string"
+        },
+        "aiWorkspaceManager.pythonPath": {
+          "default": "python3",
+          "description": "运行 awm.py 的 Python 命令。Windows 常用 py 或 python。",
+          "type": "string"
+        },
+        "aiWorkspaceManager.searchLimit": {
+          "default": 10,
+          "description": "查文件最多返回条数。保持少量，省时间也省 token。",
+          "maximum": 50,
+          "minimum": 1,
+          "type": "number"
+        },
+        "aiWorkspaceManager.workspacePath": {
+          "default": "~/AI-Workspace",
+          "description": "统一工作区根目录（已运行 awm init 的目录）。支持 ~ 开头。",
+          "type": "string"
+        }
+      },
+      "title": "AI Workspace Manager"
+    }
+  },
+  "description": "查统一工作区索引、看状态、健康检查、归档下载目录。敏感工作区只显示计数。",
+  "displayName": "AI Workspace Manager",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "license": "Apache-2.0",
+  "main": "./extension.js",
+  "name": "ai-workspace-manager",
+  "publisher": "ai-workspace-manager-prototype",
+  "version": "0.1.0"
+}
