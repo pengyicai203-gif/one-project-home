@@ -4,6 +4,12 @@
 
 给普通电脑用户的本地文件管家:**文件杂活由本地程序干,不烧模型 token/额度;
 一个项目只有一个工作区,所有 AI 工具进来干活;人和 AI 都找得到文件。**
+## 30 秒真实演示
+
+
+
+https://github.com/user-attachments/assets/b25cd14a-ddde-4022-8093-8fccd9f2daab
+
 
 ## 核心原则
 
