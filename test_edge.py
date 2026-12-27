@@ -60,6 +60,13 @@ with tempfile.TemporaryDirectory() as td:
           and not any("locked" in o[1].lower() for o in outs),
           [o[1][-200:] for o in outs])
     check("并发 ingest 文件无丢失",all(not list(d.iterdir()) for d in cdirs))
+    with sqlite3.connect(ws/".index/index.db") as _con:
+        _n,_uniq=_con.execute(
+            "SELECT COUNT(*),COUNT(DISTINCT path) FROM files "
+            "WHERE name LIKE '测试-c%'").fetchone()
+    check("并发 ingest 索引240条且路径唯一",_n==240 and _uniq==240,f"n={_n} uniq={_uniq}")
+    check("并发 ingest 无残留意图日志",
+          not list((ws/".index").glob("ingest-journal*.jsonl")))
     r=run("doctor",str(ws),"--json"); check("并发后 doctor",r.returncode==0,r.stdout[-300:])
     # kill mid-ingest then sync
     d3=t/"d3"; d3.mkdir()

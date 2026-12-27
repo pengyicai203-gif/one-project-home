@@ -9,6 +9,7 @@ AI 工具先查索引拿少量精准结果,不扫硬盘、不读整个索引。
 from __future__ import annotations
 import argparse
 import base64
+import contextlib
 import getpass
 import hashlib
 import json
@@ -25,6 +26,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -2440,7 +2442,118 @@ def _begin_immediate_retry(con, tries=30):
             time.sleep(min(0.1 * (i + 1), 2.0))
 
 
+# ---------- ingest 跨进程串行化(CI#39) ----------
+# BEGIN IMMEDIATE 只串行化单个文件的数据库事务;ingest_one 内仍有
+# 文件移动、意图日志、扩展表与个别历史 commit 路径,Windows 慢盘上
+# 四进程交错时仍偶发 database is locked(28/29)。根治办法是在进入
+# 整个归档批次前拿操作系统文件锁:同一工作区同时只允许一个 ingest
+# 进程,其余排队等待。进程被杀时 OS 自动释放锁,不会留下死锁文件;
+# 锁文件本身只作锁载体,绝不靠“文件存在”判活。
+_INGEST_THREAD_LOCKS = {}
+_INGEST_THREAD_LOCKS_GUARD = threading.Lock()
+_INGEST_LOCK_STATE = threading.local()
+
+
+def _ingest_thread_lock(key: str) -> threading.RLock:
+    with _INGEST_THREAD_LOCKS_GUARD:
+        return _INGEST_THREAD_LOCKS.setdefault(key, threading.RLock())
+
+
+@contextlib.contextmanager
+def _ingest_serialized(root: Path, timeout: float = 1800.0):
+    """同一工作区的 ingest 跨进程/跨线程串行执行(可重入)。
+
+    Windows 用 msvcrt.locking 锁首字节,POSIX 用 fcntl.flock;
+    两者都是 OS 持有的建议锁,进程退出/被杀自动释放。同进程多线程
+    先过 threading.RLock,避免 GUI 线程与 CLI 逻辑互相等文件锁;
+    同一线程嵌套调用只计数不重复拿 OS 锁,防自死锁。
+    """
+    root = canon_path(root)
+    key = os.path.normcase(str(root))
+    thread_lock = _ingest_thread_lock(key)
+    thread_lock.acquire()
+    depths = getattr(_INGEST_LOCK_STATE, "depths", None)
+    if depths is None:
+        depths = _INGEST_LOCK_STATE.depths = {}
+    if depths.get(key, 0):
+        depths[key] += 1
+        try:
+            yield
+        finally:
+            depths[key] -= 1
+            thread_lock.release()
+        return
+    lock_path = root / ".index" / "ingest.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_path, "a+b")
+    locked = False
+    try:
+        # msvcrt.locking 锁字节区间,文件至少要有 1 字节
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() == 0:
+            fh.write(b"\0")
+            fh.flush()
+        deadline = time.monotonic() + timeout
+        announced = False
+        wait_started = time.monotonic()
+        while True:
+            try:
+                fh.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh.fileno(),
+                                fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        "等待其他归档进程超过 30 分钟,本次未开始归档,"
+                        "文件未动;请确认没有卡死的 ingest/watch 后重试")
+                if not announced and time.monotonic() - wait_started >= 1.0:
+                    print("[等待] 另一归档进程正在运行,本进程排队串行执行…")
+                    announced = True
+                time.sleep(0.1)
+        # 锁后写 pid 只作人工诊断;首字节仍是锁区间,不写敏感信息
+        try:
+            fh.seek(1)
+            fh.truncate()
+            fh.write(f"pid={os.getpid()}\n".encode("ascii"))
+            fh.flush()
+        except OSError:
+            pass
+        depths[key] = 1
+        try:
+            yield
+        finally:
+            depths[key] = 0
+    finally:
+        if locked:
+            try:
+                fh.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
+        thread_lock.release()
+
+
 def ingest_dir(root: Path, src_dir: Path, only=None):
+    """归档入口:同一工作区跨进程串行,根治并发 database is locked。"""
+    root = canon_path(root)
+    with _ingest_serialized(root):
+        return _ingest_dir_locked(root, src_dir, only=only)
+
+
+def _ingest_dir_locked(root: Path, src_dir: Path, only=None):
     root = canon_path(root)  # 入口规范化:resolve 形式统一(CI#29)
     if source_overlaps_workspace(root, src_dir):
         raise ValueError("源目录与统一工作区重叠(不能把工作区/保险箱/其上级目录"

@@ -7,6 +7,14 @@
 
 ## 未发布
 
+- 根治 CI#39 Windows test_edge 并发归档再次偶发(28/29):
+  ingest 入口加跨进程操作系统文件锁串行化整个归档批次
+  (Windows msvcrt.locking / POSIX fcntl.flock,同进程多线程
+  RLock 且可重入,进程被杀 OS 自动释放不留死锁),其余进程
+  排队等待而非与移动/日志/索引交错抢 SQLite 写锁;
+  逐文件 BEGIN IMMEDIATE 保留作第二道防线。test_edge 并发
+  增核索引 240 条、路径唯一、无残留意图日志。
+
 - 修 CI#38 Windows test_edge 并发锁偶发:归档每文件先
   BEGIN IMMEDIATE 拿写锁再读查写,避免双进程各持读锁升级写锁
   互等被 SQLite 防死锁直接回 locked(busy_timeout 救不了);
