@@ -9,7 +9,7 @@ DEST="${AWM_HOME:-$HOME/.local/share/one-project-home}"
 BIN="${AWM_BIN:-$HOME/.local/bin}"
 WS="${1:-$HOME/AI-Workspace}"
 mkdir -p "$DEST" "$BIN"
-cp "$SRC"/awm.py "$SRC"/awm_ext.py "$SRC"/awm_mcp.py "$SRC"/awm_tools.py "$SRC"/gui.py "$DEST"/
+cp "$SRC"/awm.py "$SRC"/awm_ext.py "$SRC"/awm_mcp.py "$SRC"/awm_tools.py "$SRC"/awm_personal.py "$SRC"/awm_macos.py "$SRC"/awm_space.py "$SRC"/awm_context.py "$SRC"/awm_snapshot.py "$SRC"/awm_tags.py "$SRC"/gui.py "$DEST"/
 [ -d "$SRC/plugins" ] && cp -R "$SRC/plugins" "$DEST"/ || true
 [ -d "$SRC/skills" ] && cp -R "$SRC/skills" "$DEST"/ || true
 cat > "$BIN/awm" <<EOF

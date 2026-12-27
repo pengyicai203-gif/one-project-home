@@ -12,6 +12,12 @@ copy /Y "%SRC%\awm.py" "%DEST%\" >nul
 copy /Y "%SRC%\awm_ext.py" "%DEST%\" >nul
 copy /Y "%SRC%\awm_mcp.py" "%DEST%\" >nul
 copy /Y "%SRC%\awm_tools.py" "%DEST%\" >nul
+copy /Y "%SRC%\awm_personal.py" "%DEST%\" >nul
+copy /Y "%SRC%\awm_macos.py" "%DEST%\" >nul
+copy /Y "%SRC%\awm_space.py" "%DEST%\" >nul
+copy /Y "%SRC%\awm_context.py" "%DEST%\" >nul
+copy /Y "%SRC%\awm_snapshot.py" "%DEST%\" >nul
+copy /Y "%SRC%\awm_tags.py" "%DEST%\" >nul
 copy /Y "%SRC%\gui.py" "%DEST%\" >nul
 xcopy /E /I /Y "%SRC%\plugins" "%DEST%\plugins" >nul 2>nul
 xcopy /E /I /Y "%SRC%\skills" "%DEST%\skills" >nul 2>nul
