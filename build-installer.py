@@ -5,7 +5,7 @@ from __future__ import annotations
 import zipfile, hashlib
 from pathlib import Path
 root=Path(__file__).resolve().parent
-out=root/"dist"/"one-project-home-0.1.3-installer.zip"
+out=root/"dist"/"one-project-home-0.1.4-installer.zip"
 out.parent.mkdir(exist_ok=True)
 include=["awm","awm.py","awm_ext.py","awm_mcp.py","awm_tools.py","gui.py",
          "README.md","README.en.md","LICENSE","CHANGELOG.md","ROADMAP.md",

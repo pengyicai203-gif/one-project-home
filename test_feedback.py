@@ -83,8 +83,8 @@ def main():
         assert "issues/new?template=bug_report.md" in r.stdout
         assert "未自动提交" in r.stdout
 
-        # 5. MCP:第 16-18 个工具为接力、annotations、调用脱敏
-        assert len(awm_mcp.TOOL_DEFS) == 18
+        # 5. MCP:接力+护照预览工具、annotations、调用脱敏
+        assert len(awm_mcp.TOOL_DEFS) == 19
         assert awm_mcp.tool_annotations("prepare_feedback") == {
             "readOnlyHint": True, "destructiveHint": False,
             "idempotentHint": True, "openWorldHint": False}

@@ -30,7 +30,7 @@ import awm  # 复用索引/保险箱/授权逻辑,不复制粘贴
 import awm_ext  # F01 接力记录(免费层)
 
 DEFAULT_PROTOCOL = "2024-11-05"
-SERVER_INFO = {"name": "ai-workspace-manager", "version": "0.1.3"}
+SERVER_INFO = {"name": "ai-workspace-manager", "version": "0.1.4"}
 
 
 def clamp_limit(v, default=5, maximum=20):
@@ -229,6 +229,20 @@ class Tools:
             str(args.get("actor") or ""))
         if not data.get("ok"):
             raise ValueError(data.get("error", "接受失败"))
+        return data
+
+
+    # ---- F06 项目护照(只读预览;导入应用只能用户 CLI --confirm) ----
+    def passport_preview(self, args):
+        project = str(args.get("project") or "")
+        con = awm.connect(self.root); awm_ext.ensure_schema(con)
+        real, _pid = awm_ext._relay_project(con, project)
+        if real is None:
+            raise ValueError(f"项目不存在:{project}")
+        path = self.root / "projects" / real / ".oph" / "project.json"
+        data = awm_ext.passport_preview_data(self.root, path)
+        if not data.get("ok"):
+            raise ValueError(data.get("error", "护照预览失败"))
         return data
 
     # ---- 多 AI 并发锁(改文件前先锁,改完解锁) ----
@@ -527,6 +541,12 @@ TOOL_DEFS = [
          "relay_id": {"type": "string"},
          "actor": {"type": "string", "description": "接受方工具名或 user"}},
       "required": ["relay_id", "actor"]}),
+    ("passport_preview", "只读预览项目护照 .oph/project.json 与当前工作区的"
+                         "映射/缺失/冲突,不写文件不赋权;导入应用只能用户本人"
+                         "CLI passport-import --confirm。",
+     {"type": "object", "properties": {
+         "project": {"type": "string", "description": "项目名"}},
+      "required": ["project"]}),
     ("prepare_feedback", "AI 代用户准备反馈/报错(先征得用户同意):传 type/title/body/"
                          "command/error,本地自动脱敏(密钥/邮箱/手机号/家目录路径打码,"
                          "诊断只含系统/Python/版本与 doctor 计数)后返回预填好的 "
@@ -548,7 +568,7 @@ TOOL_DEFS = [
 # 全部只操作本机工作区,openWorldHint 一律 False。
 _READ_ONLY = {"list_projects", "search_files", "project_summary",
               "recent_changes", "get_file", "fill_request_status",
-              "prepare_feedback", "relay_read"}  # 只生成脱敏链接,不写文件不提交
+              "prepare_feedback", "relay_read", "passport_preview"}  # 只生成脱敏链接,不写文件不提交
 # 会改写已有文件内容的工具(configure 注入会替换 .env 同名字段)
 _DESTRUCTIVE = {"configure_tool"}
 

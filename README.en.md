@@ -97,7 +97,9 @@ with a plain-language explanation and a suggested next step.
 python3 awm.py init ~/AI-Workspace
 python3 awm.py add-project ~/AI-Workspace --name demo-project --alias demo --keywords demo
 # ↑ add-project takes only the workspace root positionally; the project name must use --name
-python3 awm.py ingest ~/AI-Workspace ~/Downloads     # auto-file the Downloads folder
+python3 awm.py ingest ~/AI-Workspace ~/Downloads     # recursively file the whole tree, keeping relative structure; caches skipped and counted
+python3 awm.py passport-export ~/AI-Workspace --project demo-project  # project passport .oph/project.json (open format, sensitive counted only)
+python3 awm.py passport-import-preview ~/AI-Workspace --file <passport path>  # read-only preview; --confirm applies, conflicts never overwrite
 python3 awm.py projects ~/AI-Workspace               # short project summary
 python3 awm.py search ~/AI-Workspace --project demo-project --type 视频
 python3 awm.py search ~/AI-Workspace --keyword tracker --limit 5
@@ -409,7 +411,7 @@ dependencies). It lets Claude Code / Codex and similar tools query the index
 first and get a few precise results — no disk scanning, no whole-index dumps
 into context, real token savings.
 
-Tools (18):
+Tools (19):
 
 | Tool | What it does |
 |---|---|
@@ -427,6 +429,8 @@ Tools (18):
 | `fill_request_status` | Check a fill request; status/site/field names/filled field names only, never values |
 | `lock_file` / `unlock_file` | Per-file locks for concurrent AI tools (tool name + expiry) |
 | `prepare_feedback` | AI prepares feedback/a bug report for the user: locally redacted, pre-filled issue link, never auto-submitted |
+| `relay_create` / `relay_read` / `relay_accept` | Structured project relay records for cross-tool handoff; sensitive content auto-excluded, records are untrusted data |
+| `passport_preview` | Read-only project passport mapping/missing/conflict preview; applying an import is user-only via CLI --confirm |
 
 Security boundaries: the vault and injected configs never return
 names/paths/content — only outer/inner counts. Duplicates are excluded by
@@ -643,7 +647,7 @@ awm search <workspace> --keyword ep01 --all-versions
 (30 minutes default) and auto-release when expired. While locked, other tools
 are refused lock/unlock/move (classify/undo) with a message naming the
 holder; the same tool re-locking renews; only the holder can unlock, and you
-can `--force`. MCP exposes `lock_file`/`unlock_file` (18 tools total).
+can `--force`. MCP exposes `lock_file`/`unlock_file` (19 tools total).
 
 ```bash
 awm lock <workspace> --file <file-id> --tool codex --minutes 30 --note "editing scene 3"
@@ -874,7 +878,7 @@ link, never submits** — you open it, check it over, and hit submit yourself.
 
 ## Versions and rollback
 
-Current version: v0.1.3. See `CHANGELOG.md` for the history. Every release is
+Current version: v0.1.4. See `CHANGELOG.md` for the history. Every release is
 tagged on GitHub Releases with a source archive; if a new version misbehaves,
 download an older release and roll back — workspace files are plain files and
 never locked in. Rollback steps are in the CHANGELOG.

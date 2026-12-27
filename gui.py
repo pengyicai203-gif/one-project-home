@@ -481,7 +481,7 @@ def assign_pending(root: Path, file_id: str, project: str):
 
 def make_handler(root: Path, token: str):
     class Handler(BaseHTTPRequestHandler):
-        server_version = "AWM-GUI/0.1.3"
+        server_version = "AWM-GUI/0.1.4"
 
         def log_message(self, *args):  # 不刷屏,不记录令牌
             pass

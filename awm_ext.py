@@ -82,6 +82,7 @@ I18N_EN = {
     "handoff": "Generate an AI handoff pack for a project",
     "relay-create/relay-show": "Structured project relay record for cross-tool handoff",
     "quota/quota-record": "Local token-savings ledger (estimate, not billing)",
+    "passport-export/import": "Open project passport (.oph/project.json) export/import",
 }
 
 
@@ -1898,6 +1899,535 @@ def _relay_show_text(d):
     return lines
 
 
+
+# ---------- F06 通用项目护照(免费层,开放格式) ----------
+# .oph/project.json:稳定 project_id + 相对路径资产引用 + 任务/决策引用 +
+# 工具适配声明 + 权限声明(不含秘密、不能自动赋权)。普通 JSON,任何工具可读;
+# 是外接盘/NAS 与跨机迁移的地基,本版不做 NAS 同步/自动冷热分层(后续方向)。
+PASSPORT_SCHEMA = "one-project-home/project-passport"
+PASSPORT_VERSION = 1
+PASSPORT_DIR = ".oph"
+PASSPORT_FILE = "project.json"
+_PASSPORT_ASSET_CAP = 10000
+_PASSPORT_NOTE = ("项目护照只含权限声明,不含秘密明文,也不能自动赋予任何访问权;"
+                  "导入默认只预览,用户确认(--confirm)后才应用,冲突不覆盖。")
+_SECRET_KEY_RE = re.compile(
+    r"(?i)^(password|passwd|secret|token|api[_-]?key|private[_-]?key|"
+    r"credential|access[_-]?key|backup[_-]?codes?)$")
+
+
+def _passport_digest(project_id, assets):
+    canon = json.dumps({"project_id": project_id, "assets": assets},
+                       ensure_ascii=False, sort_keys=True,
+                       separators=(",", ":"))
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()
+
+
+def _passport_rel_asset_path(row, project_name):
+    """索引路径 -> 项目内相对路径(posix);不在项目目录内返回空。"""
+    parts = Path(str(row["path"] or "")).parts
+    if len(parts) < 3 or parts[0] != "projects" or parts[1] != project_name:
+        return ""
+    rel = Path(*parts[2:]).as_posix()
+    if rel.startswith(PASSPORT_DIR + "/"):
+        return ""
+    return rel
+
+
+def passport_build_data(root, project, tools=None):
+    """从索引构建护照 dict(不写文件)。敏感/拦截/项目外文件只计数排除。"""
+    con = awm.connect(root); ensure_schema(con)
+    real, pid = _relay_project(con, project)
+    if real is None:
+        return {"ok": False, "error": f"项目不存在:{project}",
+                "hint": "awm projects 看项目名。"}
+    prow = con.execute("SELECT * FROM projects WHERE name=?", (real,)).fetchone()
+    proj_dir = awm.safe_project_dir(root, real)
+    subdirs = []
+    if proj_dir is not None and proj_dir.is_dir():
+        subdirs = sorted(d.name for d in proj_dir.iterdir()
+                         if d.is_dir() and not d.name.startswith("."))
+    assets, excluded = [], {"sensitive_or_blocked": 0, "outside_project": 0,
+                            "lost_or_duplicate": 0}
+    tool_names = {str(t).strip()[:50] for t in (tools or []) if str(t).strip()}
+    for row in con.execute(
+            "SELECT * FROM files WHERE project=? ORDER BY path", (real,)):
+        if row["sensitive"] or awm.blocked_file_row(root, row):
+            excluded["sensitive_or_blocked"] += 1; continue
+        if row["status"] in ("丢失", "重复"):
+            excluded["lost_or_duplicate"] += 1; continue
+        rel = _passport_rel_asset_path(row, real)
+        if not rel:
+            excluded["outside_project"] += 1; continue
+        h = row["hash"] or ""
+        if not h:
+            p = root / row["path"]
+            if p.is_file() and not p.is_symlink():
+                h = awm.file_hash(p)
+        assets.append({
+            "file_id": row["id"], "name": row["name"], "path": rel,
+            "type": row["type"] or "", "size": row["size"] or 0,
+            "sha256": h, "version_no": row["version_no"] or 1,
+            "is_final": bool(row["is_final"]),
+            "parent_id": row["parent_id"] or "",
+            "source_tool": row["source_tool"] or "",
+            "status": row["status"] or ""})
+        if row["source_tool"]:
+            tool_names.add(str(row["source_tool"])[:50])
+    # 任务/决策引用:最近接力记录(已脱敏),只作引用不作指令
+    relay_refs = []
+    for row in con.execute(
+            "SELECT * FROM relay_records WHERE project=? "
+            "AND status IN ('pending','accepted') ORDER BY created DESC LIMIT 20",
+            (real,)):
+        relay_refs.append({
+            "relay_id": row["id"], "task_id": row["task_id"] or "",
+            "revision": row["revision"], "status": row["status"],
+            "goal": row["goal"], "progress": row["progress"],
+            "next_steps": row["next_steps"],
+            "open_issues": json.loads(row["open_issues"] or "[]"),
+            "decisions": json.loads(row["decisions"] or "[]"),
+            "checks": json.loads(row["checks"] or "[]"),
+            "source_tool": row["source_tool"], "to_tool": row["to_tool"],
+            "file_ids": [r.get("file_id", "") for r in
+                         json.loads(row["file_refs"] or "[]")]})
+        for t in (row["source_tool"], row["to_tool"]):
+            if t:
+                tool_names.add(str(t)[:50])
+    passport = {
+        "schema": PASSPORT_SCHEMA,
+        "schema_version": PASSPORT_VERSION,
+        "project": {
+            "project_id": pid, "name": real,
+            "aliases": json.loads(prow["aliases"] or "[]"),
+            "keywords": json.loads(prow["keywords"] or "[]"),
+            "type": prow["project_type"] or "generic",
+            "lifecycle": prow["lifecycle"] or "活跃"},
+        "layout": {"workspace_path": f"projects/{real}",
+                   "passport_path": f"projects/{real}/{PASSPORT_DIR}/{PASSPORT_FILE}",
+                   "subdirs": subdirs},
+        "assets": assets,
+        "relay_refs": relay_refs,
+        "tools": [{"tool": t, "adapter": "rules+mcp", "declared_only": True}
+                  for t in sorted(tool_names)],
+        "permissions": {
+            "sensitive_files_included": False,
+            "grants_included": False,
+            "auto_grant": False,
+            "note": "声明不是授权:敏感文件与授权码不随护照迁移,"
+                    "新环境须由用户重新授权。"},
+        "excluded": excluded,
+        "exported_at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime()),
+        "generator": "one-project-home",
+        "integrity": {"assets_count": len(assets),
+                      "assets_sha256": _passport_digest(pid, assets)},
+    }
+    return {"ok": True, "passport": passport, "project": real,
+            "project_id": pid, "assets": len(assets),
+            "relay_refs": len(relay_refs), "excluded": excluded,
+            "note": _PASSPORT_NOTE}
+
+
+def passport_export_data(root, project, out="", tools=None):
+    built = passport_build_data(root, project, tools=tools)
+    if not built.get("ok"):
+        return built
+    passport = built["passport"]
+    check = passport_validate_obj(passport)
+    if not check["ok"]:
+        return {"ok": False, "error": "护照自检未通过,未写出",
+                "errors": check["errors"]}
+    if out:
+        dest = Path(out).expanduser()
+        if not dest.is_absolute():
+            dest = root / dest
+    else:
+        dest = (root / "projects" / built["project"]
+                / PASSPORT_DIR / PASSPORT_FILE)
+    parts = dest.resolve().parts if dest.parent.exists() else dest.parts
+    if awm.SENSITIVE_DIR in parts or ".index" in parts:
+        return {"ok": False, "error": "护照不能写进敏感工作区或 .index",
+                "hint": "默认写项目目录 .oph/project.json,或指定普通路径。"}
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(passport, ensure_ascii=False, indent=2) + "\n"
+    backup = ""
+    if dest.exists() and dest.read_text(encoding="utf-8", errors="ignore") != text:
+        bak = dest.with_name(
+            f"{dest.name}.bak-{time.strftime('%Y%m%d%H%M%S')}")
+        shutil.copy2(dest, bak)
+        backup = str(bak)
+    dest.write_text(text, encoding="utf-8")
+    awm.audit(root, "passport-export", built["project"], "user", str(dest))
+    return {"ok": True, "path": str(dest), "project": built["project"],
+            "project_id": built["project_id"], "assets": built["assets"],
+            "relay_refs": built["relay_refs"], "excluded": built["excluded"],
+            "backup": backup, "note": _PASSPORT_NOTE}
+
+
+def _passport_migrate_v0(obj):
+    """v0 草案(无 schema/project_id+name+assets 平铺)-> v1 结构,返回(护照,警告)。"""
+    proj = obj.get("project") if isinstance(obj.get("project"), dict) else {}
+    pid = str(obj.get("project_id") or proj.get("project_id") or "")
+    name = str(obj.get("name") or proj.get("name") or "")
+    assets = []
+    for a in obj.get("assets") or []:
+        if not isinstance(a, dict):
+            continue
+        assets.append({
+            "file_id": str(a.get("file_id") or a.get("id") or ""),
+            "name": str(a.get("name") or Path(str(a.get("path") or "")).name),
+            "path": str(a.get("path") or ""), "type": str(a.get("type") or ""),
+            "size": a.get("size") or 0,
+            "sha256": str(a.get("sha256") or a.get("hash") or ""),
+            "version_no": a.get("version_no") or 1,
+            "is_final": bool(a.get("is_final", True)),
+            "parent_id": str(a.get("parent_id") or ""),
+            "source_tool": str(a.get("source_tool") or ""),
+            "status": str(a.get("status") or "")})
+    passport = {
+        "schema": PASSPORT_SCHEMA, "schema_version": PASSPORT_VERSION,
+        "project": {"project_id": pid, "name": name,
+                    "aliases": proj.get("aliases") or [],
+                    "keywords": proj.get("keywords") or [],
+                    "type": proj.get("type") or "generic",
+                    "lifecycle": proj.get("lifecycle") or "活跃"},
+        "layout": obj.get("layout") or {"workspace_path": f"projects/{name}",
+                                        "subdirs": []},
+        "assets": assets, "relay_refs": obj.get("relay_refs") or [],
+        "tools": obj.get("tools") or [],
+        "permissions": {"sensitive_files_included": False,
+                        "grants_included": False, "auto_grant": False,
+                        "note": "由 v0 草案迁移:声明不是授权。"},
+        "excluded": obj.get("excluded") or {},
+        "exported_at": obj.get("exported_at") or "",
+        "generator": obj.get("generator") or "migrated-v0",
+        "integrity": {"assets_count": len(assets),
+                      "assets_sha256": _passport_digest(pid, assets)},
+    }
+    return passport, ["schema_version 缺失/为 0:已按 v0 草案迁移为 v1 结构核对"]
+
+
+def _passport_secret_keys(obj, prefix=""):
+    hits = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if _SECRET_KEY_RE.match(str(k)):
+                hits.append(prefix + str(k))
+            hits += _passport_secret_keys(v, prefix + str(k) + ".")
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            hits += _passport_secret_keys(v, f"{prefix}[{i}].")
+    return hits
+
+
+def passport_validate_obj(obj):
+    """校验护照对象(第三方校验器核心):返回 ok/errors/warnings/规范化护照。"""
+    errors, warnings = [], []
+    if not isinstance(obj, dict):
+        return {"ok": False, "errors": ["护照不是 JSON 对象"], "warnings": []}
+    version = obj.get("schema_version", 0)
+    if obj.get("schema") not in (None, PASSPORT_SCHEMA):
+        errors.append(f"schema 不认识:{obj.get('schema')!r}")
+    if not isinstance(version, int) or isinstance(version, bool):
+        errors.append("schema_version 必须是整数")
+        version = 0
+    if version > PASSPORT_VERSION:
+        errors.append(f"schema_version {version} 高于本工具支持的 "
+                      f"{PASSPORT_VERSION},请升级工具后再导入")
+    passport = obj
+    if version == 0 and not errors:
+        passport, mig_warnings = _passport_migrate_v0(obj)
+        warnings += mig_warnings
+    proj = passport.get("project") or {}
+    pid, name = str(proj.get("project_id") or ""), str(proj.get("name") or "")
+    if not pid:
+        errors.append("project.project_id 缺失(稳定 ID 不能空)")
+    if not awm.validate_project_name(name):
+        errors.append(f"project.name 不合法:{name!r}")
+    assets = passport.get("assets")
+    if not isinstance(assets, list):
+        errors.append("assets 必须是数组"); assets = []
+    if len(assets) > _PASSPORT_ASSET_CAP:
+        errors.append(f"assets 超过上限 {_PASSPORT_ASSET_CAP}")
+    seen_paths, seen_ids = set(), set()
+    for i, a in enumerate(assets):
+        if not isinstance(a, dict):
+            errors.append(f"assets[{i}] 不是对象"); continue
+        path = str(a.get("path") or "")
+        p = Path(path)
+        if (not path or p.is_absolute() or ".." in p.parts or "\\" in path
+                or re.match(r"^[a-zA-Z]:", path)):
+            errors.append(f"assets[{i}] 路径必须是项目内相对路径:{path!r}")
+            continue
+        if any(part in (awm.SENSITIVE_DIR, ".index", PASSPORT_DIR)
+               for part in p.parts):
+            errors.append(f"assets[{i}] 路径指向敏感区/.index/.oph:{path}")
+        if awm.is_sensitive(p) or awm.is_blocked_read_name(p.name):
+            errors.append(f"assets[{i}] 是敏感形态文件,护照不得包含:{p.name}")
+        if path in seen_paths:
+            errors.append(f"assets 路径重复:{path}")
+        seen_paths.add(path)
+        fid = str(a.get("file_id") or "")
+        if fid and fid in seen_ids:
+            errors.append(f"assets file_id 重复:{fid}")
+        seen_ids.add(fid)
+        h = str(a.get("sha256") or "")
+        if h and not re.fullmatch(r"[0-9a-fA-F]{16,64}", h):
+            errors.append(f"assets[{i}] sha256 形态不合法")
+        if not h:
+            warnings.append(f"assets[{i}] {path} 无哈希,导入时无法校验内容")
+        size = a.get("size") or 0
+        if not isinstance(size, (int, float)) or size < 0:
+            errors.append(f"assets[{i}] size 不合法")
+    perms = passport.get("permissions") or {}
+    if perms.get("auto_grant") or perms.get("grants_included") \
+            or perms.get("sensitive_files_included"):
+        errors.append("permissions 声明不合规:护照不得含授权/敏感文件或自动赋权")
+    secret_keys = _passport_secret_keys(passport)
+    if secret_keys:
+        errors.append("护照含秘密类字段名:" + ",".join(secret_keys[:5]))
+    blob = json.dumps(passport, ensure_ascii=False)
+    high = [h for h in awm.scan_text_secrets(blob) if h["high"]]
+    if high:
+        errors.append("护照文本含高置信密钥形态:" +
+                      ",".join(sorted({h['type'] for h in high})))
+    integ = passport.get("integrity") or {}
+    if integ.get("assets_sha256") and version >= 1:
+        if integ["assets_sha256"] != _passport_digest(pid, assets):
+            errors.append("integrity.assets_sha256 与资产清单不一致(护照可能被改过)")
+    return {"ok": not errors, "errors": errors, "warnings": warnings,
+            "passport": passport, "project": name, "project_id": pid,
+            "assets": len(assets), "note": _PASSPORT_NOTE}
+
+
+def _passport_load(path):
+    p = Path(path).expanduser()
+    if p.is_dir():
+        p = p / PASSPORT_DIR / PASSPORT_FILE
+    if not p.is_file():
+        return None, {"ok": False, "error": f"护照文件不存在:{p}",
+                      "hint": "传 .oph/project.json 或项目目录。"}
+    try:
+        obj = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        return None, {"ok": False, "error": f"护照不是合法 JSON:{e}"}
+    check = passport_validate_obj(obj)
+    if not check["ok"]:
+        return None, {"ok": False, "error": "护照校验未通过",
+                      "errors": check["errors"], "warnings": check["warnings"]}
+    return check["passport"], check
+
+
+def passport_validate_file(path):
+    passport, check = _passport_load(path)
+    if passport is None:
+        return check
+    return {"ok": True, "path": str(Path(path).expanduser()),
+            "project": check["project"], "project_id": check["project_id"],
+            "assets": check["assets"], "warnings": check["warnings"],
+            "note": _PASSPORT_NOTE}
+
+
+def passport_preview_data(root, passport_path):
+    """导入预览(只读):项目/资产映射、缺失、冲突、敏感拒绝一目了然。"""
+    passport, check = _passport_load(passport_path)
+    if passport is None:
+        return check
+    con = awm.connect(root); ensure_schema(con)
+    proj = passport["project"]; name, pid = proj["name"], proj["project_id"]
+    by_name = con.execute("SELECT * FROM projects WHERE name=?", (name,)).fetchone()
+    by_id = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+    conflicts, missing, mismatched, present = [], [], [], 0
+    if by_name is not None and by_name["id"] != pid:
+        conflicts.append(f"项目名「{name}」已存在但 project_id 不同"
+                         f"({by_name['id']} != {pid}),拒绝覆盖")
+    if by_id is not None and by_id["name"] != name:
+        conflicts.append(f"project_id 已属于项目「{by_id['name']}」,与护照名不一致")
+    for a in passport["assets"]:
+        rel = f"projects/{name}/{a['path']}"
+        disk = root / rel
+        row_id = con.execute("SELECT * FROM files WHERE id=?",
+                             (a["file_id"],)).fetchone() if a["file_id"] else None
+        row_path = con.execute("SELECT * FROM files WHERE path=?",
+                               (rel,)).fetchone()
+        if row_id is not None and (row_id["path"] != rel
+                                   or (a["sha256"] and row_id["hash"]
+                                       and not row_id["hash"].startswith(a["sha256"][:16]))):
+            conflicts.append(f"file_id {a['file_id']} 已登记在 {row_id['path']},与护照不一致")
+            continue
+        if row_path is not None and a["file_id"] and row_path["id"] != a["file_id"]:
+            conflicts.append(f"路径 {rel} 已登记为其他文件 {row_path['id']}")
+            continue
+        if not disk.is_file() or disk.is_symlink():
+            missing.append(a["path"]); continue
+        if a["sha256"] and not awm.file_hash(disk).startswith(a["sha256"][:16]):
+            mismatched.append(a["path"]); continue
+        present += 1
+    return {"ok": True, "mode": "preview", "project": name, "project_id": pid,
+            "project_exists": by_name is not None,
+            "action": "update" if by_name is not None else "create",
+            "assets_total": len(passport["assets"]), "assets_present": present,
+            "assets_missing": missing[:50], "assets_missing_count": len(missing),
+            "assets_hash_mismatch": mismatched[:50],
+            "conflicts": conflicts, "warnings": check["warnings"],
+            "relay_refs": len(passport.get("relay_refs") or []),
+            "tools_declared": [t.get("tool", "") for t in passport.get("tools") or []],
+            "blocked": bool(conflicts or mismatched),
+            "note": "预览未写任何文件。确认后 passport-import --confirm 应用;"
+                    "缺失资产先把项目文件夹拷到目标位置,或导入后 sync 找回。"
+                    + _PASSPORT_NOTE}
+
+
+def passport_import_data(root, passport_path, confirm=False):
+    """导入护照:默认预览;--confirm 才应用。冲突/哈希不一致整批拒绝不覆盖。"""
+    preview = passport_preview_data(root, passport_path)
+    if not preview.get("ok") or not confirm:
+        if preview.get("ok"):
+            preview["note"] = "未加 --confirm,只预览未应用。" + preview["note"]
+        return preview
+    if preview["blocked"]:
+        return {"ok": False, "error": "导入有冲突或哈希不一致,整批拒绝未覆盖",
+                "conflicts": preview["conflicts"],
+                "assets_hash_mismatch": preview["assets_hash_mismatch"],
+                "hint": "先处理冲突/核对文件版本,再重新预览导入。"}
+    passport, _check = _passport_load(passport_path)
+    proj = passport["project"]; name, pid = proj["name"], proj["project_id"]
+    proj_dir = awm.safe_project_dir(root, name)
+    if proj_dir is None:
+        return {"ok": False, "error": f"项目目录不安全:{name}"}
+    # 备份索引 + 已有护照,失败可回滚
+    backup_dir = root / ".index" / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d%H%M%S")
+    db_backup = backup_dir / f"passport-import-{stamp}.db"
+    shutil.copy2(awm.db_path(root), db_backup)
+    existing_passport = proj_dir / PASSPORT_DIR / PASSPORT_FILE
+    passport_backup = ""
+    if existing_passport.is_file():
+        bak = existing_passport.with_name(f"{PASSPORT_FILE}.bak-{stamp}")
+        shutil.copy2(existing_passport, bak)
+        passport_backup = str(bak)
+    con = awm.connect(root); ensure_schema(con)
+    try:
+        for sub in (passport.get("layout") or {}).get("subdirs") or []:
+            if awm.validate_project_name(sub):
+                (proj_dir / sub).mkdir(parents=True, exist_ok=True)
+        for sub in awm.PROJECT_SUBDIRS:
+            (proj_dir / sub).mkdir(parents=True, exist_ok=True)
+        con.execute(
+            "INSERT INTO projects(id,name,aliases,keywords,created) VALUES(?,?,?,?,?)"
+            " ON CONFLICT(name) DO UPDATE SET aliases=excluded.aliases,"
+            " keywords=excluded.keywords",
+            (pid, name, json.dumps(proj.get("aliases") or [], ensure_ascii=False),
+             json.dumps(proj.get("keywords") or [], ensure_ascii=False),
+             time.time()))
+        con.execute("UPDATE projects SET project_type=?, lifecycle=? WHERE name=?",
+                    (proj.get("type") or "generic",
+                     proj.get("lifecycle") or "活跃", name))
+        registered = missing_registered = 0
+        for a in passport["assets"]:
+            rel = f"projects/{name}/{a['path']}"
+            disk = root / rel
+            present = disk.is_file() and not disk.is_symlink()
+            if present:
+                (proj_dir / Path(a["path"]).parent).mkdir(
+                    parents=True, exist_ok=True)
+            fid = a["file_id"] or uuid.uuid4().hex[:12]
+            status = a.get("status") or "已归档"
+            if not present:
+                status = "丢失"; missing_registered += 1
+            con.execute(
+                "INSERT INTO files(id,name,path,project,source,type,version,"
+                "status,hash,size,updated,sensitive,parent_id,version_no,"
+                "is_final,source_tool) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                " ON CONFLICT(id) DO UPDATE SET name=excluded.name,"
+                " path=excluded.path, project=excluded.project,"
+                " type=excluded.type, status=excluded.status,"
+                " hash=excluded.hash, size=excluded.size,"
+                " updated=excluded.updated, parent_id=excluded.parent_id,"
+                " version_no=excluded.version_no, is_final=excluded.is_final,"
+                " source_tool=excluded.source_tool",
+                (fid, a["name"], rel, name, "项目护照导入", a.get("type") or "",
+                 awm.detect_version(a["name"]), status, a.get("sha256") or "",
+                 a.get("size") or 0, time.time(), 0, a.get("parent_id") or "",
+                 a.get("version_no") or 1, 1 if a.get("is_final", True) else 0,
+                 a.get("source_tool") or ""))
+            registered += 1
+        relay_imported = 0
+        for ref in passport.get("relay_refs") or []:
+            rid = str(ref.get("relay_id") or "")
+            if not rid or con.execute(
+                    "SELECT id FROM relay_records WHERE id=?", (rid,)).fetchone():
+                continue
+            file_refs = []
+            by_id = {a["file_id"]: a for a in passport["assets"]}
+            for fid in ref.get("file_ids") or []:
+                a = by_id.get(fid)
+                if a:
+                    file_refs.append({
+                        "file_id": fid, "name": a["name"],
+                        "path": f"projects/{name}/{a['path']}",
+                        "version_no": a.get("version_no") or 1,
+                        "hash": (a.get("sha256") or "")[:16],
+                        "size": a.get("size") or 0, "status": a.get("status") or ""})
+            now = time.time()
+            con.execute(
+                "INSERT INTO relay_records(id,project,project_id,task_id,goal,"
+                "progress,next_steps,open_issues,decisions,file_refs,checks,"
+                "source_tool,to_tool,status,supersedes,revision,created,updated)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (rid, name, pid, str(ref.get("task_id") or "")[:100],
+                 _relay_scrub(ref.get("goal"))[0],
+                 _relay_scrub(ref.get("progress"))[0],
+                 _relay_scrub(ref.get("next_steps"))[0],
+                 json.dumps(_relay_scrub_list(ref.get("open_issues"))[0],
+                            ensure_ascii=False),
+                 json.dumps(_relay_scrub_list(ref.get("decisions"))[0],
+                            ensure_ascii=False),
+                 json.dumps(file_refs, ensure_ascii=False),
+                 json.dumps(_relay_scrub_list(ref.get("checks"))[0],
+                            ensure_ascii=False),
+                 str(ref.get("source_tool") or "")[:50],
+                 str(ref.get("to_tool") or "")[:50],
+                 ref.get("status") if ref.get("status") in ("pending", "accepted")
+                 else "pending", "", int(ref.get("revision") or 1), now, now))
+            relay_imported += 1
+        con.commit()
+    except Exception as e:
+        con.rollback(); con.close()
+        shutil.copy2(db_backup, awm.db_path(root))
+        return {"ok": False, "error": f"导入失败已回滚索引:{e}",
+                "backup": str(db_backup)}
+    existing_passport.parent.mkdir(parents=True, exist_ok=True)
+    existing_passport.write_text(
+        json.dumps(passport, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8")
+    awm.audit(root, "passport-import", name, "user", pid)
+    return {"ok": True, "mode": "applied", "project": name, "project_id": pid,
+            "assets_registered": registered,
+            "assets_missing_registered": missing_registered,
+            "assets_missing": preview["assets_missing"],
+            "relay_refs_imported": relay_imported,
+            "passport_path": str(existing_passport),
+            "backup": str(db_backup), "passport_backup": passport_backup,
+            "note": "缺失资产已按护照登记为丢失,把文件拷到项目目录后 awm sync "
+                    "按哈希找回。权限未随护照迁移,敏感文件须重新授权。"
+                    + _PASSPORT_NOTE}
+
+
+def _passport_preview_text(d):
+    lines = [f"护照预览:{d['project']} ID {d['project_id']} 动作{d['action']}",
+             f"资产 {d['assets_present']}/{d['assets_total']} 在位,"
+             f"缺失 {d['assets_missing_count']},哈希不一致 "
+             f"{len(d['assets_hash_mismatch'])},冲突 {len(d['conflicts'])}"]
+    lines += [f"  缺失:{p}" for p in d["assets_missing"][:20]]
+    lines += [f"  哈希不一致:{p}" for p in d["assets_hash_mismatch"][:20]]
+    lines += [f"  冲突:{c}" for c in d["conflicts"]]
+    lines += [f"  警告:{w}" for w in d.get("warnings") or []]
+    lines.append(d["note"])
+    return lines
+
+
 # ---------- CLI 注册(awm.py 只加一行 register 调用) ----------
 def _cmd(fn, text_fn=None):
     def run(args):
@@ -2215,6 +2745,54 @@ def register(sub):
     p.add_argument("--project", default="", help="项目名或别名")
     p.add_argument("--task", default="", help="任务ID")
     p.add_argument("--out", default="", help="输出路径,默认项目目录 项目接力包.md")
+
+
+    p = add("passport-export", "导出项目护照 .oph/project.json(开放格式,敏感只计数)",
+            lambda r, a: passport_export_data(
+                r, a.project, out=a.out,
+                tools=[t.strip() for t in a.tools.split(",") if t.strip()]),
+            lambda d: [f"项目护照已导出:{d['path']}",
+                       f"项目{d['project']} ID {d['project_id']} 资产{d['assets']} "
+                       f"接力引用{d['relay_refs']} 排除{d['excluded']}", d["note"]])
+    p.add_argument("--project", required=True, help="项目名或别名")
+    p.add_argument("--out", default="", help="输出路径,默认项目目录 .oph/project.json")
+    p.add_argument("--tools", default="", help="工具适配声明,逗号分隔(只声明不授权)")
+    p = add("passport-import-preview", "导入护照预览(只读,不写文件)",
+            lambda r, a: passport_preview_data(r, a.file),
+            _passport_preview_text)
+    p.add_argument("--file", required=True, help="护照 .oph/project.json 或项目目录")
+    p = add("passport-import", "导入项目护照(默认预览,--confirm 才应用,冲突不覆盖)",
+            lambda r, a: passport_import_data(r, a.file, confirm=a.confirm),
+            lambda d: (_passport_preview_text(d) if d.get("mode") == "preview"
+                       else [f"护照已导入:{d['project']} ID {d['project_id']}",
+                             f"资产登记{d['assets_registered']} 缺失登记"
+                             f"{d['assets_missing_registered']} 接力引用"
+                             f"{d['relay_refs_imported']} 备份{d['backup']}",
+                             d["note"]]))
+    p.add_argument("--file", required=True, help="护照 .oph/project.json 或项目目录")
+    p.add_argument("--confirm", action="store_true",
+                   help="确认应用导入(不加只预览;应用前备份索引)")
+    def _passport_validate_cmd(args):
+        data = passport_validate_file(args.file)
+        if data.get("ok") is False:
+            if getattr(args, "json", False):
+                awm.emit_json(data); return 1
+            for e in data.get("errors") or [data.get("error", "校验失败")]:
+                print(f"错误:{e}")
+            return 1
+        if getattr(args, "json", False):
+            return awm.emit_json(data)
+        print(f"护照校验通过:{data['project']} ID {data['project_id']} "
+              f"资产{data['assets']}")
+        for w in data.get("warnings") or []:
+            print(f"警告:{w}")
+        print(data["note"])
+        return 0
+    p = sub.add_parser("passport-validate",
+                       help="校验项目护照(第三方校验器,不需要工作区)")
+    awm._add_json(p)
+    p.add_argument("--file", required=True, help="护照 .oph/project.json 或项目目录")
+    p.set_defaults(fn=_passport_validate_cmd)
 
     def help_en(args):
         data = {"commands": I18N_EN, "note": "Key CLI descriptions in English; "

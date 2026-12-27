@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-workspace-manager"
-version = "0.1.3"
+version = "0.1.4"
 description = "本地文件管家:统一工作区按项目分,自动归档/索引/查重/敏感保险箱,零模型零 token"
 requires-python = ">=3.9"
 dependencies = []

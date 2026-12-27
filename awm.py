@@ -1955,7 +1955,8 @@ def score_project(p: Path, proj) -> int:
     return score
 
 
-def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str = ""):
+def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str = "",
+               rel_dir: Path = None):
     """归档单个文件,返回类别。顺序:敏感 > 安装包 > 重复 > 项目归属。"""
     size = p.stat().st_size
     sensitive = is_sensitive(p)
@@ -2026,6 +2027,9 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
             project, status, category = top_name, "已归档", "归档"
         else:
             dest_dir, project, status, category = root / "待归类", "", "待归类", "待归类"
+    # 递归归档保留相对结构(项目/待归类);敏感/安装包/重复平铺,不暴露原树
+    if rel_dir is not None and str(rel_dir) != "." and category in ("归档", "待归类"):
+        dest_dir = dest_dir / rel_dir
     dest_dir.mkdir(parents=True, exist_ok=True)
     if sensitive:
         try:
@@ -2103,16 +2107,44 @@ def ingest_dir(root: Path, src_dir: Path, only=None):
     projects = load_projects(con)
     batch = uuid.uuid4().hex[:8]
     counts = {}
-    paths = only if only is not None else sorted(src_dir.iterdir())
-    for p in paths:
+    if only is not None:
+        items = [(Path(p), None) for p in only]
+    else:
+        # 递归遍历完整项目树,保留相对结构;跳过敏感缓存类目录并计数,不静默丢失
+        skip_dirs = {".git", "node_modules", "__pycache__", ".oph", ".venv",
+                     "venv", ".cache", ".next", ".tox", ".pytest_cache"}
+        items = []
+        skipped = 0
+        for dirpath, dirnames, filenames in os.walk(src_dir):
+            kept = []
+            for d in sorted(dirnames):
+                dp = Path(dirpath) / d
+                if d in skip_dirs or d.startswith(".") or dp.is_symlink():
+                    skipped += sum(1 for _ in dp.rglob("*") if _.is_file()) \
+                        if not dp.is_symlink() else 1
+                else:
+                    kept.append(d)
+            dirnames[:] = kept
+            for fn in sorted(filenames):
+                p = Path(dirpath) / fn
+                if p.is_symlink() or fn.startswith("."):
+                    skipped += 1  # 符号链接不跟随:可能指向敏感区/工作区外
+                    continue
+                items.append((p, p.parent.relative_to(src_dir)))
+        if skipped:
+            counts["跳过"] = skipped
+    for p, rel_dir in items:
         if p.is_symlink() or not p.is_file() or p.name.startswith("."):
-            continue  # 符号链接不跟随:可能指向敏感区/工作区外
-        cat = ingest_one(con, root, p, batch, projects)
+            continue
+        cat = ingest_one(con, root, p, batch, projects, rel_dir=rel_dir)
         counts[cat] = counts.get(cat, 0) + 1
     con.commit()
     if counts:
         summary = ", ".join(f"{k} {v} 个" for k, v in counts.items())
         print(f"完成: {summary}。批次={batch}(可用 undo 撤销)")
+        if counts.get("待归类"):
+            print(f"[待归类] {counts['待归类']} 个文件无法确定归属,已保留相对结构"
+                  "移入待归类区,未丢失;可用 classify 指定项目")
         if counts.get("安装包"):
             print_installer_report(con)
     else:
@@ -2480,7 +2512,7 @@ def cmd_sync(args):
                 continue  # 应用包整包登记,内部文件不哈希不展开
             if p.is_symlink():
                 continue  # 链接不跟随、不哈希、不登记;rglob 已限定在工作区非敏感区内,无需逐文件 resolve
-            if p.is_file() and not p.name.startswith(".") \
+            if p.is_file() and not p.name.startswith(".") and ".oph" not in p.relative_to(root).parts \
                     and not is_blocked_read_name(p.name):
                 on_disk.setdefault(file_hash(p), []).append(p)
     updated = lost = added = 0
@@ -2504,6 +2536,15 @@ def cmd_sync(args):
             continue
         if cur.exists():
             claimed.add(str(cur))
+            # 丢失文件拷回原路径(护照导入缺失资产后补拷):哈希一致恢复状态
+            if r["status"] == "丢失" and not r["sensitive"] and r["hash"] \
+                    and cur.is_file() and not cur.is_symlink() \
+                    and file_hash(cur) == r["hash"]:
+                con.execute("UPDATE files SET status=?, updated=? WHERE id=?",
+                            ("已归档" if r["project"] else "待归类",
+                             time.time(), r["id"]))
+                print(f"[找回] {r['path']}")
+                updated += 1
             continue
         if r["sensitive"] or not r["hash"]:
             con.execute("UPDATE files SET status='丢失', updated=? WHERE id=?", (time.time(), r["id"]))
@@ -3793,7 +3834,7 @@ def is_blocked_read_path(root: Path, path) -> bool:
     """路径是否在读取拦截清单:敏感区/.index/注入登记/敏感形态文件名。"""
     p = Path(path)
     parts = p.parts
-    if SENSITIVE_DIR in parts or ".index" in parts:
+    if SENSITIVE_DIR in parts or ".index" in parts or ".oph" in parts:
         return True
     if is_blocked_read_name(p.name):
         return True
@@ -3815,7 +3856,7 @@ def blocked_file_row(root: Path, row) -> bool:
     if is_blocked_read_name(row["name"]):
         return True
     parts = Path(row["path"]).parts
-    if SENSITIVE_DIR in parts or ".index" in parts:
+    if SENSITIVE_DIR in parts or ".index" in parts or ".oph" in parts:
         return True
     try:
         con = connect(root)
@@ -5250,7 +5291,7 @@ FEEDBACK_TEMPLATES = {"bug": "bug_report.md", "feature": "feature_request.md",
                       "adapter": "adapter_request.md"}
 FEEDBACK_TITLE_PREFIX = {"bug": "[Bug] ", "feature": "[Feature] ",
                          "adapter": "[Adapter] "}
-AWM_VERSION = "0.1.3"
+AWM_VERSION = "0.1.4"
 
 
 def redact_feedback_text(text) -> str:
@@ -6079,7 +6120,7 @@ def main(argv=None):
                     "零模型、零 token;一个项目只有一个工作区,所有 AI 工具进来干活。",
         epilog=HELP_GROUPS,
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--version", action="version", version="awm 0.1.3")
+    ap.add_argument("--version", action="version", version="awm 0.1.4")
     sub = ap.add_subparsers(dest="cmd", required=True, metavar="<命令>")
 
     p = sub.add_parser("init", help="建统一工作区",
