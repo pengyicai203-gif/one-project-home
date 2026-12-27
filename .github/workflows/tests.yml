@@ -1,5 +1,10 @@
 name: tests
 on:
+  workflow_dispatch:
+    inputs:
+      stress_files:
+        description: "压力套件性能文件数(默认3000,全量10000)"
+        default: "3000"
   pull_request:
   push:
     branches: [main]
@@ -9,8 +14,10 @@ jobs:
   test:
     name: ${{ matrix.os }} / python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     env:
-      PYTHONUTF8: "1"  # Windows cp1252 控制台中文输出防崩(源码入口亦已 reconfigure)
+      PYTHONUTF8: "1"
+      AWM_STRESS_FILES: ${{ inputs.stress_files || '3000' }}  # test_stress_attack.py 规模  # Windows cp1252 控制台中文输出防崩(源码入口亦已 reconfigure)
     strategy:
       fail-fast: false
       matrix:
@@ -51,10 +58,14 @@ jobs:
           python - <<'PY'
           import glob, subprocess, sys
           files = sorted(glob.glob("test_*.py")) + ["plugins/browser-extension/test_native_host.py"]
+          assert "test_stress_attack.py" in files, "压力套件掉出 CI 清单"
           failed = []
           for t in files:
               print(f"== {t}", flush=True)
-              r = subprocess.run([sys.executable, t])
+              try:
+                  r = subprocess.run([sys.executable, t], timeout=900)
+              except subprocess.TimeoutExpired:
+                  print(f"TIMEOUT {t}", flush=True); failed.append(t); continue
               if r.returncode != 0:
                   failed.append(t)
           print(f"{len(files) - len(failed)}/{len(files)} test files passed")
