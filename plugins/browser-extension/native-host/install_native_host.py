@@ -14,6 +14,7 @@
 插件 ID:Chrome/Edge 开发者模式加载后在扩展管理页复制;
 Firefox 用 manifest.firefox.json 里 browser_specific_settings.gecko.id。
 """
+from __future__ import annotations
 import argparse
 import json
 import os

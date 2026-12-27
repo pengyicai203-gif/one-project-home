@@ -33,6 +33,7 @@ register_source 里 import awm_ext 因目录不在 sys.path 而失败)。
 动作/错误类型,不记授权码/字段值),成功不写该日志(文件不存在是正常
 现象),并把失败原因回给插件 popup 显示。
 """
+from __future__ import annotations
 import hashlib
 import importlib.util
 import json
@@ -204,8 +205,8 @@ def validate(root, code, site_raw, purpose, consume):
         return ([{"field": f, "kind": field_kind(f),
                   "secret": AWM.is_password_field(f)} for f in granted],
                 g, r, "")
-    src = root / r["path"]
-    if not src.is_file() or src.suffix.lower() != ".json":
+    src = AWM.safe_vault_source(root, r)
+    if src is None or not src.is_file() or src.suffix.lower() != ".json":
         return deny("个人信息档案须为外区 JSON 文件(如 profile.json)", label, granted)
     try:
         data = json.loads(src.read_text(encoding="utf-8"))
@@ -256,6 +257,14 @@ def handle(msg):
                 "note": "仅站点/字段名/用途/发起工具,无值;用户点确认才批准填充"}
     if action in ("approve_request", "reject_request"):
         # 只能由用户在 popup 点击触发;AI 无此入口,不能批准自己的请求
+        # 批准前先核对当前站点与请求绑定一致,避免在错误站点批准
+        if action == "approve_request" and msg.get("site"):
+            _site = AWM.normalize_site(msg.get("site"))
+            _reqs = AWM.list_fill_requests(root)["requests"]
+            _match = next((x for x in _reqs
+                           if x["request_id"] == str(msg.get("request_id") or "")), None)
+            if _match is not None and _site != _match["site"]:
+                return {"ok": False, "error": "当前站点与请求绑定站点不符,未批准"}
         data, err = AWM.decide_fill_request(
             root, msg.get("request_id"), action == "approve_request", via="popup")
         if err:
