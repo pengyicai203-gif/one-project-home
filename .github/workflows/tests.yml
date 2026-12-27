@@ -9,6 +9,8 @@ jobs:
   test:
     name: ${{ matrix.os }} / python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: "1"  # Windows cp1252 控制台中文输出防崩(源码入口亦已 reconfigure)
     strategy:
       fail-fast: false
       matrix:
@@ -27,8 +29,8 @@ jobs:
             python-version: "3.12"
             package-platform: windows
             package-label: windows
-          # 最低支持版本只在 Ubuntu 验,省运行时间
-          - os: ubuntu-latest
+          # 最低支持版本只在 Ubuntu 验,省运行时间;ubuntu-24.04 无 3.9,固定 22.04
+          - os: ubuntu-22.04
             python-version: "3.9"
             package-platform: mac
             package-label: macos
@@ -40,6 +42,9 @@ jobs:
       - name: Demo smoke
         shell: bash
         run: python demo.py
+      - name: Cross-platform matrix checks (中文/空格路径/大小写/编码/长路径/GUI/MCP)
+        shell: bash
+        run: python test_ci_matrix.py
       - name: Run all tests
         shell: bash
         run: |
