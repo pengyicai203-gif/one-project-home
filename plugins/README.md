@@ -11,7 +11,7 @@
 1. 已有统一工作区，并运行过 `awm init <工作区路径>`。
 2. 知道两个绝对路径：
    - 统一工作区根目录，例如 `/Users/你的名字/AI-Workspace`
-   - 本原型的 `awm.py`，例如 `/Users/你的名字/.../ai-workspace-manager-prototype/awm.py`
+   - 本仓库的 `awm.py`，例如 `/Users/你的名字/.../one-project-home/awm.py`
 3. 电脑能运行 Python 3。macOS/Linux 一般是 `python3`；Windows 常用 `py` 或 `python`。
 
 ## VS Code / Cursor 扩展
@@ -38,7 +38,7 @@
 
 ### 方式二：打包 VSIX 后安装
 
-需要 Node.js 和 VS Code 扩展打包工具 `vsce`。这是发布/分发步骤，本原型不自动发布到市场。
+需要 Node.js 和 VS Code 扩展打包工具 `vsce`。这是发布/分发步骤，不会自动发布到市场。
 
 ```bash
 cd plugins/vscode
@@ -53,14 +53,14 @@ npx @vscode/vsce package
 - `awm.py` 移动了：改设置 `aiWorkspaceManager.awmPath`。
 - Python 命令不对：改 `aiWorkspaceManager.pythonPath`。macOS/Linux 用 `python3`；Windows 试 `py`，不行再试 `python`。
 - 下载目录不是默认位置：改 `aiWorkspaceManager.downloadDir`。
-- `awmPath` 留空时扩展会尝试调用 PATH 里的 `awm` 命令。原型阶段建议填 `awm.py` 绝对路径，最稳。
+- `awmPath` 留空时扩展会尝试调用 PATH 里的 `awm` 命令。建议填 `awm.py` 绝对路径，最稳。
 
 也可以直接改 VS Code / Cursor 的 `settings.json`：
 
 ```json
 {
   "aiWorkspaceManager.workspacePath": "/Users/你的名字/AI-Workspace",
-  "aiWorkspaceManager.awmPath": "/Users/你的名字/.../ai-workspace-manager-prototype/awm.py",
+  "aiWorkspaceManager.awmPath": "/Users/你的名字/.../one-project-home/awm.py",
   "aiWorkspaceManager.pythonPath": "python3",
   "aiWorkspaceManager.downloadDir": "~/Downloads",
   "aiWorkspaceManager.searchLimit": 10
@@ -94,5 +94,5 @@ npx @vscode/vsce package
 - 插件不直接读敏感工作区；它只调用 `awm` CLI 的 `--json` 输出。敏感信息只显示外区/内区计数。
 - 查文件打开普通文件前有额外防护：路径包含「敏感工作区」时拒绝打开。
 - 归档会移动下载目录文件，所以执行前必须弹窗确认；本批可用 `awm undo` 撤销。
-- 规则模板靠 AI 工具自觉遵守，不是强制拦截。正式版仍需 MCP/插件层权限控制和内区加密。
-- 本原型未发布到 VS Code 市场，也未在真实 VS Code/Cursor 中联调；已校验 `package.json` 合法 JSON、`extension.js` 语法通过。
+- 规则模板靠 AI 工具自觉遵守，不是强制拦截。后续仍需 MCP/插件层权限控制和内区加密。
+- 尚未发布到 VS Code 市场；已校验 `package.json` 合法 JSON、`extension.js` 语法通过。
