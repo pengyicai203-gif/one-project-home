@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 import argparse
+import sys
 import json
 import zipfile
 from pathlib import Path
@@ -90,6 +91,11 @@ def build(out_dir: Path) -> Path:
 
 
 def main():
+    for _s in (sys.stdout, sys.stderr):  # Windows cp1252 中文 print 防崩
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     ap = argparse.ArgumentParser(description="打包 VS Code/Cursor 扩展为 .vsix(标准库,免 npm)")
     ap.add_argument("--out", default=str(HERE / "dist"), help="输出目录,默认 plugins/vscode/dist")
     args = ap.parse_args()
