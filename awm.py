@@ -226,9 +226,18 @@ class ClosingConnection(sqlite3.Connection):
 def connect(root: Path) -> ClosingConnection:
     p = db_path(root)
     p.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(p, timeout=10, factory=ClosingConnection)
+    _db_existed = p.exists()
+    # Windows 并发 ingest 时每文件多查询+icacls 慢,10s busy 不够(CI#34 锁死);
+    # 60s 等待 + WAL 让读写少互斥。WAL 设置失败不致命(旧库/只读介质)。
+    con = sqlite3.connect(p, timeout=60, factory=ClosingConnection)
     con.row_factory = sqlite3.Row
-    con.execute("PRAGMA busy_timeout=10000")
+    con.execute("PRAGMA busy_timeout=60000")
+    try:
+        if str(con.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+            con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA synchronous=NORMAL")
+    except sqlite3.Error:
+        pass
     # 表已齐时跳过建表语句:GUI 每 5 秒刷新与写操作并发时,
     # 反复 DDL 抢写锁会 database is locked(实测点击测试复现)。
     _tables = {r[0] for r in con.execute(
@@ -287,12 +296,16 @@ def connect(root: Path) -> ClosingConnection:
         """
     )
     # 索引库含授权哈希等元数据:目录 700、库文件 600(Windows 上尽量而为)
-    try:
-        restrict_path(p.parent, directory=True)
-        if p.exists():
-            restrict_path(p)
-    except OSError:
-        pass
+    if not _db_existed:
+        # 只在新建时收紧:每次 connect 对活库 icacls 在 Windows 并发下
+        # 既慢又可能与写入进程抢文件元数据(CI#34);存量过宽 doctor 会报,
+        # awm init 可收紧。
+        try:
+            restrict_path(p.parent, directory=True)
+            if p.exists():
+                restrict_path(p)
+        except OSError:
+            pass
     cols = [r[1] for r in con.execute("PRAGMA table_info(files)")]
     if "sensitive" not in cols:
         con.execute("ALTER TABLE files ADD COLUMN sensitive INTEGER DEFAULT 0")
@@ -368,16 +381,18 @@ def audit(root: Path, action: str, file_label: str, tool: str, result: str):
     """审计日志:只记时间/文件/工具/结果,绝不记录文件内容。内区文件只记占位符。"""
     log = root / ".index" / "audit.log"
     log.parent.mkdir(parents=True, exist_ok=True)
+    _log_existed = log.exists()
     entry = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime()),
         "action": action, "file": file_label, "tool": tool, "result": result,
     }
     with open(log, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    try:
-        restrict_path(log)
-    except OSError:
-        pass
+    if not _log_existed:
+        try:
+            restrict_path(log)
+        except OSError:
+            pass
 
 
 ARCHIVE_EXTS = {".zip", ".tar", ".gz", ".tgz"}
@@ -399,6 +414,7 @@ def record_change(con, root, kind, file_id="", name="", project="", path="", det
     try:
         log = Path(root) / ".index" / "changes.jsonl"
         log.parent.mkdir(parents=True, exist_ok=True)
+        _log_existed = log.exists()
         with open(log, "a", encoding="utf-8") as f:
             f.write(json.dumps(
                 {"seq": seq, "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z",
@@ -406,7 +422,8 @@ def record_change(con, root, kind, file_id="", name="", project="", path="", det
                  "kind": kind, "file_id": file_id, "name": name,
                  "project": project, "path": path, "detail": detail},
                 ensure_ascii=False) + "\n")
-        restrict_path(log)
+        if not _log_existed:
+            restrict_path(log)
     except OSError:
         pass
     return seq
@@ -704,7 +721,8 @@ def validate_project_name(name) -> str:
     n = str(name or "").strip()
     if (not n or len(n) > 100 or n in (".", "..") or n.startswith(".")
             or "/" in n or "\\" in n or "\x00" in n
-            or any(ord(c) < 32 for c in n) or n.endswith((".", " "))
+            or any(c in '<>:"|?*' for c in n)  # Windows 文件名非法字符(CI#34 stress fuzz mkdir 崩栈)
+            or any(ord(c) < 32 or ord(c) == 127 for c in n) or n.endswith((".", " "))
             or n.lower() in RESERVED_PROJECT_NAMES
             or n.split(".")[0].lower() in RESERVED_PROJECT_NAMES):
         return ""
@@ -2080,8 +2098,12 @@ def cmd_add_project(args):
         if proj_dir is None:
             return fail("项目目录不安全(可能是逃出工作区的符号链接)",
                         "检查 projects/ 下同名目录,删掉异常链接后重试。", code=2)
-        for sub in PROJECT_SUBDIRS:
-            (proj_dir / sub).mkdir(parents=True, exist_ok=True)
+        try:
+            for sub in PROJECT_SUBDIRS:
+                (proj_dir / sub).mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            return fail(f"项目目录建不了:{e}",
+                        "项目名可能含系统不允许的字符或路径太长;换个短一点的普通名字重试。", code=2)
         con.execute(
             "INSERT OR REPLACE INTO projects(id,name,aliases,keywords,created) VALUES(?,?,?,?,?)",
             (uuid.uuid4().hex[:12], name, json.dumps(aliases, ensure_ascii=False),
@@ -2385,6 +2407,19 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
     return category
 
 
+def _commit_retry(con, tries=30):
+    """提交遇 database is locked 时退避重试(并发 ingest,Windows 慢盘)。
+    事务未提交前重试 commit 安全;超时仍锁才抛。"""
+    for i in range(tries):
+        try:
+            con.commit()
+            return
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e).lower() or i == tries - 1:
+                raise
+            time.sleep(min(0.1 * (i + 1), 2.0))
+
+
 def ingest_dir(root: Path, src_dir: Path, only=None):
     root = canon_path(root)  # 入口规范化:resolve 形式统一(CI#29)
     if source_overlaps_workspace(root, src_dir):
@@ -2426,7 +2461,7 @@ def ingest_dir(root: Path, src_dir: Path, only=None):
                 continue
             cat = ingest_one(con, root, p, batch, projects, rel_dir=rel_dir)
             counts[cat] = counts.get(cat, 0) + 1
-            con.commit()  # 逐文件提交:中途被杀只丢当前一个,由意图日志对账补登记
+            _commit_retry(con)  # 逐文件提交:中途被杀只丢当前一个,由意图日志对账补登记
         try:
             _ingest_journal_path(root, batch).unlink()
         except OSError:
@@ -5431,6 +5466,7 @@ def cmd_status(args):
 
 def doctor_data(root: Path, con):
     """自检:索引与文件一致性、失效路径、敏感误放、权限过宽。敏感只报计数。"""
+    root = canon_path(root)  # 短/长路径统一(Windows 8.3、macOS /private),否则 relative_to/比对误判(CI#34)
     checks = []
 
     def add(name, status, detail, suggestion=""):
@@ -5456,12 +5492,12 @@ def doctor_data(root: Path, con):
     # 2. 索引路径失效(普通文件列路径;敏感只计数)
     missing = [r for r in rows if not r["sensitive"]
                and r["id"] not in _external_ids
-               and not (root / r["path"]).exists()]
-    missing_sensitive = sum(1 for r in rows if r["sensitive"] and not (root / r["path"]).exists())
+               and not (root / norm_rel(r["path"])).exists()]
+    missing_sensitive = sum(1 for r in rows if r["sensitive"] and not (root / norm_rel(r["path"])).exists())
     if missing or missing_sensitive:
         detail = f"{len(missing)} 个普通文件索引路径找不到文件"
         if missing:
-            detail += ":" + "、".join(r["path"] for r in missing[:5])
+            detail += ":" + "、".join(norm_rel(r["path"]) for r in missing[:5])
             if len(missing) > 5:
                 detail += f" 等共 {len(missing)} 个"
         if missing_sensitive:
@@ -5476,7 +5512,7 @@ def doctor_data(root: Path, con):
             f"索引中 {len(rows)} 个文件路径全部存在{ext_note}")
 
     # 3. 磁盘上有、索引没登记 + 敏感文件误放工作区(只计数不报名称)
-    indexed_paths = {r["path"] for r in rows}
+    indexed_paths = {norm_rel(r["path"]) for r in rows}
     unindexed, misplaced_sensitive = [], 0
     for base in ("projects", "待归类", "shared", "软件安装包", "重复文件"):
         base_dir = root / base
@@ -5504,9 +5540,10 @@ def doctor_data(root: Path, con):
     else:
         add("敏感文件误放", "ok", "工作区普通区域未发现疑似敏感文件")
     # 索引里敏感文件路径不在保险箱内(同样只计数)
-    vault_prefix = SENSITIVE_DIR + os.sep
+    # 索引路径统一 POSIX 存(/),不能用 os.sep(Windows 是 \\,会把全部敏感误判不在保险箱,CI#34)
+    vault_prefix = SENSITIVE_DIR + "/"
     bad_indexed = sum(1 for r in rows if r["sensitive"]
-                      and not r["path"].startswith(vault_prefix))
+                      and not norm_rel(r["path"]).startswith(vault_prefix))
     if bad_indexed:
         add("敏感索引位置", "error", f"{bad_indexed} 个敏感文件索引路径不在敏感工作区内",
             "运行 awm sync 移回内区。")

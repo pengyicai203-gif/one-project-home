@@ -7,6 +7,16 @@
 
 ## 未发布
 
+- 修 CI#34 Windows 剩余 6 失败:doctor 敏感索引前缀误用 os.sep
+  (索引 POSIX 存 /,Windows \\ 把全部敏感误判不在保险箱)+ root
+  短/长路径 canon 统一;并发 ingest 锁:busy_timeout 10s→60s、
+  WAL、提交退避重试、connect/record_change/audit 不再每次对活库/
+  日志 icacls(只新建时收紧);test_edge resource POSIX 模块守卫
+  移到 import 前(Windows 不再 ModuleNotFound);test_space 路径
+  断言统一分隔符;stress add-project fuzz:项目名拒 Windows 非法
+  字符 <>:"|?* 与 DEL,mkdir OSError 改中文报错不崩栈。
+  macOS runner 未运行为容量问题,非代码失败,重跑判定。
+
 - 修 CI#31 Windows 20 失败共同根因:sqlite 连接未关闭且
   awm_ext._SCHEMA_DONE 全局列表保引用,连接永不释放占 index.db
   (WinError 32 临时目录删不掉)。connect 返回 ClosingConnection

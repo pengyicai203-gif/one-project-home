@@ -79,7 +79,7 @@ with tempfile.TemporaryDirectory() as td:
     left=list(d4.iterdir())
     check("watch 长跑自动归档+SIGTERM退出",alive and not left,f"alive={alive} left={left} out={out[-300:]}")
     # disk full simulation via ulimit fsize (SIGXFSZ) - ingest big file
-    import resource
+    # resource 是 POSIX 专有模块,Windows 导入即 ModuleNotFound(CI#34),守卫须在 import 前
     if os.name == "nt":
         for _p in t.rglob("*"):
             try: _p.chmod(0o700)
@@ -88,6 +88,7 @@ with tempfile.TemporaryDirectory() as td:
         print("\nFAILURES:",[n for n,ok,_ in res if not ok] or "none", f"({sum(ok for _,ok,_ in res)}/{len(res)})")
         assert not [n for n,ok,_ in res if not ok], "test_edge 失败"
         raise SystemExit(0)
+    import resource
     d5=t/"d5"; d5.mkdir(); (d5/"测试-big.bin").write_bytes(os.urandom(5*1024*1024))
     def limit():
         resource.setrlimit(resource.RLIMIT_FSIZE,(1024*1024,1024*1024))

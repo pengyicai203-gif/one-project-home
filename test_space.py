@@ -68,7 +68,8 @@ class SpaceTest(unittest.TestCase):
         self.assertEqual(g["wasted"], MB)
         self.assertEqual(len(g["extra"]), 1)
         # 缓存建议含 __pycache__/node_modules/Library/Caches,只建议
-        paths = [s["path"] for s in d["cache_suggestions"]]
+        # Windows 路径分隔符是 \\,断言前统一 POSIX 形式(CI#34)
+        paths = [s["path"].replace("\\", "/") for s in d["cache_suggestions"]]
         self.assertTrue(any(p.endswith("__pycache__") for p in paths))
         self.assertTrue(any("node_modules" in p for p in paths))
         self.assertTrue(any("Library/Caches" in p for p in paths))
@@ -116,7 +117,8 @@ class SpaceTest(unittest.TestCase):
         try:
             req = urllib.request.Request(base + "/api/space?min_mb=0.5",
                                          headers=hdr)
-            d = json.loads(urllib.request.urlopen(req, timeout=10).read())
+            with urllib.request.urlopen(req, timeout=10) as _r:
+                d = json.loads(_r.read())
             self.assertTrue(d["ok"])
             self.assertTrue(d["large_files"])
             # 未确认拒绝
