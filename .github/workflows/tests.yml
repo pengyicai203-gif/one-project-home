@@ -7,14 +7,84 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os }} / python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Windows 真机环境(免费运行器):全量测试 + Windows 安装包冒烟
+          - os: windows-latest
+            python-version: "3.12"
+            package-platform: windows
+            package-label: windows
+          # macOS 真机环境:全量测试 + Mac 安装包冒烟
+          - os: macos-latest
+            python-version: "3.12"
+            package-platform: mac
+            package-label: macos
+          - os: ubuntu-latest
+            python-version: "3.12"
+            package-platform: windows
+            package-label: windows
+          # 最低支持版本只在 Ubuntu 验,省运行时间
+          - os: ubuntu-latest
+            python-version: "3.9"
+            package-platform: mac
+            package-label: macos
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - name: Run tests
+          python-version: ${{ matrix.python-version }}
+      - name: Demo smoke
+        shell: bash
+        run: python demo.py
+      - name: Run all tests
+        shell: bash
         run: |
-          python3 demo.py
-          for t in test_*.py; do echo "== $t"; python3 "$t"; done
-          python3 plugins/browser-extension/test_native_host.py
+          python - <<'PY'
+          import glob, subprocess, sys
+          files = sorted(glob.glob("test_*.py")) + ["plugins/browser-extension/test_native_host.py"]
+          failed = []
+          for t in files:
+              print(f"== {t}", flush=True)
+              r = subprocess.run([sys.executable, t])
+              if r.returncode != 0:
+                  failed.append(t)
+          print(f"{len(files) - len(failed)}/{len(files)} test files passed")
+          if failed:
+              print("FAILED:", ", ".join(failed))
+              sys.exit(1)
+          PY
+      - name: Build installer package
+        shell: bash
+        run: python build-installer.py --platform ${{ matrix.package-platform }}
+      - name: Package smoke (unzip and run)
+        shell: bash
+        run: |
+          python - <<'PY'
+          import glob, subprocess, sys, tempfile, zipfile
+          from pathlib import Path
+          zips = sorted(glob.glob("dist/one-project-home-*-${{ matrix.package-label }}.zip"))
+          assert zips, "installer zip not found"
+          with tempfile.TemporaryDirectory() as td:
+              with zipfile.ZipFile(zips[-1]) as z:
+                  names = z.namelist()
+                  z.extractall(td)
+              top = Path(td) / names[0].split("/")[0]
+              assert (top / "awm.py").exists(), "awm.py missing in package"
+              assert not any("/test_" in n or n.endswith(".zip") for n in names), "test/zip leaked into package"
+              r = subprocess.run([sys.executable, str(top / "awm.py"), "--version"],
+                                 capture_output=True, text=True)
+              print(r.stdout.strip() or r.stderr.strip())
+              assert r.returncode == 0, "packaged awm.py --version failed"
+          print("package smoke ok:", zips[-1])
+          PY
+      - name: Windows entry points present
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          test -f installer/install.bat
+          test -f installer/install.ps1
+          python awm.py --version
