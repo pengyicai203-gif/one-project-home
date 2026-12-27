@@ -174,66 +174,66 @@ def validate(root, code, site_raw, purpose, consume):
 
     if not site:
         return deny("当前站点不合法")
-    con = AWM.connect(root)
-    code_hash = hashlib.sha256(str(code or "").encode()).hexdigest()
-    g = con.execute("SELECT * FROM grants WHERE code_hash=?", (code_hash,)).fetchone()
-    if g is None:
-        return deny("授权码无效")
-    r = con.execute("SELECT * FROM files WHERE id=?", (g["file_id"],)).fetchone()
-    label = r["name"] if (r and r["vault_zone"] == AWM.VAULT_OUTER) else "<内区文件>"
-    if r is None or r["vault_zone"] != AWM.VAULT_OUTER or r["status"] == "丢失":
-        return deny("个人信息档案不在外区", label)
-    granted = AWM.parse_fields(g["fields"] or "")
-    if not granted:
-        return deny("授权未指定字段(浏览器填充须字段级授权)", label)
-    if g["tool"] != TOOL:
-        return deny(f"授权工具不符(浏览器填充授权须 --tool {TOOL})", label, granted)
-    if g["used_at"] is not None or g["status"] != "active":
-        return deny("授权码已使用/已失效", label, granted)
-    if time.time() > g["expires"]:
-        con.execute("UPDATE grants SET status='expired' WHERE code_hash=?", (code_hash,))
+    with AWM.connect(root) as con:
+        code_hash = hashlib.sha256(str(code or "").encode()).hexdigest()
+        g = con.execute("SELECT * FROM grants WHERE code_hash=?", (code_hash,)).fetchone()
+        if g is None:
+            return deny("授权码无效")
+        r = con.execute("SELECT * FROM files WHERE id=?", (g["file_id"],)).fetchone()
+        label = r["name"] if (r and r["vault_zone"] == AWM.VAULT_OUTER) else "<内区文件>"
+        if r is None or r["vault_zone"] != AWM.VAULT_OUTER or r["status"] == "丢失":
+            return deny("个人信息档案不在外区", label)
+        granted = AWM.parse_fields(g["fields"] or "")
+        if not granted:
+            return deny("授权未指定字段(浏览器填充须字段级授权)", label)
+        if g["tool"] != TOOL:
+            return deny(f"授权工具不符(浏览器填充授权须 --tool {TOOL})", label, granted)
+        if g["used_at"] is not None or g["status"] != "active":
+            return deny("授权码已使用/已失效", label, granted)
+        if time.time() > g["expires"]:
+            con.execute("UPDATE grants SET status='expired' WHERE code_hash=?", (code_hash,))
+            con.commit()
+            return deny("授权码已过期", label, granted)
+        if not (g["site"] or ""):
+            return deny("授权未绑定目标站点(请重新 grant 并加 --site <站点域名>)", label, granted)
+        if g["site"] != site:
+            return deny("当前站点与授权绑定站点不符,拒绝填充", label, granted)
+        if purpose and (g["purpose"] or "") != purpose:
+            return deny("用途不符(须与用户授权用途一致)", label, granted)
+        if not consume:
+            # peek:不读档案、不返回值、不消耗授权;popup 只显示字段名
+            return ([{"field": f, "kind": field_kind(f),
+                      "secret": AWM.is_password_field(f)} for f in granted],
+                    g, r, "")
+        src = AWM.safe_vault_source(root, r)
+        if src is None or not src.is_file() or src.suffix.lower() != ".json":
+            return deny("个人信息档案须为外区 JSON 文件(如 profile.json)", label, granted)
+        try:
+            data = json.loads(src.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return deny("个人信息档案无法解析(须为合法 JSON)", label, granted)
+        if not isinstance(data, dict):
+            return deny("个人信息档案格式不对(须为 JSON 对象)", label, granted)
+        values, missing = [], []
+        for f in granted:
+            found, v = AWM._profile_lookup(data, f)
+            if found and isinstance(v, (str, int, float, bool)) and str(v) != "":
+                values.append({"field": f, "kind": field_kind(f), "value": str(v)})
+            else:
+                missing.append(f)
+        if not values:
+            return deny("被授权字段在档案中不存在:" + ",".join(missing or granted), label, granted)
+        # 先原子标记已用再返回:失败也失效(fail-closed),杜绝二次填充
+        cur = con.execute(
+            "UPDATE grants SET used_at=?, status='used' WHERE code_hash=? AND used_at IS NULL AND status='active'",
+            (time.time(), code_hash))
         con.commit()
-        return deny("授权码已过期", label, granted)
-    if not (g["site"] or ""):
-        return deny("授权未绑定目标站点(请重新 grant 并加 --site <站点域名>)", label, granted)
-    if g["site"] != site:
-        return deny("当前站点与授权绑定站点不符,拒绝填充", label, granted)
-    if purpose and (g["purpose"] or "") != purpose:
-        return deny("用途不符(须与用户授权用途一致)", label, granted)
-    if not consume:
-        # peek:不读档案、不返回值、不消耗授权;popup 只显示字段名
-        return ([{"field": f, "kind": field_kind(f),
-                  "secret": AWM.is_password_field(f)} for f in granted],
-                g, r, "")
-    src = AWM.safe_vault_source(root, r)
-    if src is None or not src.is_file() or src.suffix.lower() != ".json":
-        return deny("个人信息档案须为外区 JSON 文件(如 profile.json)", label, granted)
-    try:
-        data = json.loads(src.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return deny("个人信息档案无法解析(须为合法 JSON)", label, granted)
-    if not isinstance(data, dict):
-        return deny("个人信息档案格式不对(须为 JSON 对象)", label, granted)
-    values, missing = [], []
-    for f in granted:
-        found, v = AWM._profile_lookup(data, f)
-        if found and isinstance(v, (str, int, float, bool)) and str(v) != "":
-            values.append({"field": f, "kind": field_kind(f), "value": str(v)})
-        else:
-            missing.append(f)
-    if not values:
-        return deny("被授权字段在档案中不存在:" + ",".join(missing or granted), label, granted)
-    # 先原子标记已用再返回:失败也失效(fail-closed),杜绝二次填充
-    cur = con.execute(
-        "UPDATE grants SET used_at=?, status='used' WHERE code_hash=? AND used_at IS NULL AND status='active'",
-        (time.time(), code_hash))
-    con.commit()
-    if cur.rowcount != 1:
-        return deny("授权码已使用/已失效", label, granted)
-    AWM.audit(root, "browser-fill", label, TOOL,
-              f"ok:site={site};purpose={g['purpose'] or ''};"
-              f"fields={','.join(v['field'] for v in values)}")
-    return (values, g, r, "")
+        if cur.rowcount != 1:
+            return deny("授权码已使用/已失效", label, granted)
+        AWM.audit(root, "browser-fill", label, TOOL,
+                  f"ok:site={site};purpose={g['purpose'] or ''};"
+                  f"fields={','.join(v['field'] for v in values)}")
+        return (values, g, r, "")
 
 
 def handle(msg):

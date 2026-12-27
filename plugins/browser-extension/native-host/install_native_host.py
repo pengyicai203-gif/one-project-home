@@ -37,8 +37,9 @@ def host_dirs(browser: str, home: Path):
             "firefox": base / "Mozilla/NativeMessagingHosts",
         }[browser]
     if system == "Windows":
-        # Windows 不靠目录,靠注册表指向 manifest 文件;manifest 放本目录
-        return HERE
+        # Windows 靠注册表指向 manifest;manifest 放 home 下固定目录,
+        # 测试传 --home 时不写仓库目录(此前返回 HERE 导致 manifest 落仓库)
+        return home / ".awm" / "NativeMessagingHosts"
     base = home / ".config"
     return {
         "chrome": base / "google-chrome/NativeMessagingHosts",
@@ -105,8 +106,8 @@ def main():
     print(f"已写 host manifest: {dest}")
     print(f"工作区配置: {cfg} -> {root}")
 
-    if platform.system() == "Windows":
-        # Windows:注册表指向 manifest(当前用户,无需管理员)
+    if platform.system() == "Windows" and not args.home:
+        # Windows:注册表指向 manifest(当前用户,无需管理员);--home 测试模式不写真实注册表
         import winreg
         key_path = {
             "chrome": rf"Software\Google\Chrome\NativeMessagingHosts\{HOST_NAME}",
