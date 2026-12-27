@@ -5,6 +5,94 @@
 每个版本在 GitHub Releases 打标签（如 `v0.1.0`）并附源码包；
 用户可随时下载旧版 Release 回退，工作区文件与索引不被软件绑死。
 
+## 未发布
+
+- CI 三系统矩阵:GitHub Actions 免费运行器 windows/macos/ubuntu
+  全量测试 + 对应平台安装包冒烟(Ubuntu 另验 Python 3.9)。
+
+- GUI 实际点击测试修复(2026-12-28 云电脑无头 Chromium 逐区真点击
+  75 步):请求串行处理 + 连接跳过重复建表,修磁盘 5 秒刷新与写操作
+  并发 `database is locked` 空响应;接口异常中文兜底不再空响应/英文
+  Failed to fetch。审计区动作/结果中文显示不再裸 JSON;首次导入
+  方案显示示例文件名(敏感不列名);轻量上下文类型统计中文格式;
+  健康检查外接盘资产与 `.oph` 护照文件不再误报失效/未登记;
+  标签空输入先提示、标签云中英同名只显示一次;界面区块顺序与
+  左侧导航一致。
+
+- 文件标签与收藏(免费层):自动标签按类型/用途/项目/成品本地生成
+  (`tag-auto` 刷新,手动标签永不被覆盖),手动标签已知词自动双语
+  (报表=Reports=report、重要=Important),索引存稳定代码+中英名,
+  AI 中英文都能查。收藏常用文件(`favorite`/`favorites`),标签搜索
+  `tag-search` 可组合只看收藏。GUI「标签与收藏」区,MCP 只读
+  `tag_search` 共 22 工具。敏感/受拦截文件永不打标签/收藏/出现。
+  `test_tags.py` 5 项测试。
+
+- 项目快照与回滚(免费层):内容寻址增量存储(SHA-256 去重,只存变化,
+  未变化文件零新增),手动 `snapshot-create` 与自动
+  `snapshot-auto-config` 一次设定 + `snapshot-auto-run` 定时触发
+  (无变化跳过不产生空快照)。`snapshot-list` 列表与存储占用,
+  `snapshot-diff` 预览快照与当前差异(新增/删除/修改,只读),
+  `snapshot-rollback` 默认预览、`--confirm` 才执行:执行前自动建
+  回滚前备份快照,恢复校验哈希,快照后新增文件移入隔离区不永久
+  删除。保留策略 `snapshot-retention` 只给清理建议与可回收估算不
+  自动删,`snapshot-prune --confirm` 才删建议项与无引用内容。
+  敏感文件永不进快照、回滚不碰,符号链接跳过。GUI「快照回滚」区。
+  `test_snapshot.py` 5 项测试。
+
+- F03 轻量上下文(免费层):项目状态摘要(目标/进展/关键文件/下一步/
+  阻塞),优先最新接力记录,其次 GOAL/README/CHANGELOG 标题首段,
+  本地确定性提取不耗模型,敏感排除。命令行 `context --project X
+  [--write]`(可选落 `.oph/context.md`),MCP 只读 `project_context`
+  共 21 工具,GUI「轻量上下文」区展示。AI 进项目先读摘要省 token。
+  `test_context.py` 5 项测试。
+
+- Mac 版空间分析(免费层):大文件排行、重复文件检测(同大小才算
+  SHA-256 哈希)、可清理缓存建议(__pycache__/node_modules/Xcode
+  DerivedData/~/Library/Caches 等,只建议不自动删)、项目占用排行,
+  GUI「空间分析」区展示。删除须用户勾选确认后移到废纸篓(可恢复,
+  清单记 `.index/trash-manifest.jsonl`),永不永久删除;系统目录/
+  敏感区/索引/符号链接拒绝。命令行 `space-analyze`/`space-trash
+  [--confirm]`。本地确定性不耗模型,敏感文件跳过。`test_space.py`
+  5 项模拟测试。真实 Mac 大目录耗时待实机验证。
+
+- Mac 版图形界面与磁盘空间监控(免费层):界面新增磁盘空间实时监控
+  (本机+已登记外接盘+/Volumes 卷,总容量/已用/剩余/占比,每 5 秒刷新,
+  剩余低于 15% 提醒、低于 5% 严重提醒,离线盘仍列出不消失)、外接盘
+  自动入口(登记/规则设定/预览/执行/暂停/撤销/生成 launchd 定时模板)、
+  个人文件分类入口(桌面/下载/文稿/用户目录勾选、语言、自动开关、
+  预览/执行/撤销;整盘扫描界面不开放)。命令行 `macos-disks` 空间监控、
+  `macos-status/check` /Volumes 检测与系统通知、`macos-auto-run` 定时
+  顺序执行、`macos-launchd` 一键安装模板(只生成不擅自安装,日志落
+  `.index/`)。`test_macos.py` 6 项模拟测试。真实外接盘拔插与 launchd
+  实机安装待 Mac 验证。
+
+- Mac / Windows 双版本发布:同一核心代码,Release 附件分开
+  `one-project-home-<版本>-macos.zip` / `-windows.zip`;
+  `build-installer.py --platform mac|windows|all`。Mac 包 .command/install.sh,
+  Windows 包 install.bat/install.ps1,各自安装说明与测试矩阵
+  (`docs/platform-macos.md`/`platform-windows.md`)。修复安装脚本漏拷
+  `awm_personal.py`。Windows 真机未验证,仅包结构与路径逻辑模拟测试。
+
+- 个人文件自动分类(免费层):项目外 PPT/Excel/报表等按类型/用途/时间/
+  项目关联自动归类,本地确定性识别只看扩展名/文件名/时间不读内容,敏感
+  文件名跳过。文件夹按用户语言命名(zh 中文/en 英文/auto 检测),AI 索引
+  带双语别名与稳定分类代码,中英文关键词都可查。`personal-config` 一次
+  设规则,`personal-run` 自动执行汇报,`personal-preview` 只读,
+  `personal-undo` 整批撤销,冲突改名不覆盖、重复哈希跳过。扫描范围
+  桌面/下载/文稿/用户目录可选,整盘须用户明确授权并指定盘根;排除
+  系统/应用/隐藏/缓存/敏感,限深限量汇报。Mac/Windows 差异:大小写
+  不敏感判重、Windows 非法字符与保留名清洗、符号链接/快捷方式跳过、
+  iCloud/OneDrive 占位只看元数据不强拉。见 `docs/personal-files.md`。
+
+- 单外接盘自动管理(免费层):用户一次设定规则(多久不用/多大文件/哪些项目
+  自动去外接盘、拉回条件/单批上限),`storage-auto-run` 自动移动拉回并汇报,
+  手动 `storage-move/pull` 只作兜底(默认预览,--confirm 执行)。设备登记写
+  标记认盘,资产位置登记本机/外接盘,护照带 storage 引用并随移动更新;
+  执行前校验在线/空间/哈希,复制校验后删源,冲突/敏感/离线/空间不足整批
+  停下不误删,失败回滚;自动任务可暂停/恢复,`storage-undo` 撤销批次。
+  MCP 新增只读 `storage_list`(共 20 个工具)。NAS 多设备同步与自动冷热
+  分层不在本版。见 `docs/external-storage.md`。
+
 ## 0.1.4 — 2026-12-27
 
 - 修复 `ingest` 只遍历顶层文件(Mac 实机护照验证暴露):改为递归遍历完整

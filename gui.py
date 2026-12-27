@@ -25,6 +25,12 @@ from urllib.parse import parse_qs, urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import awm  # noqa: E402
 import awm_ext  # noqa: E402  # 扩展功能:导入确认/审计一屏/纠正学习
+import awm_macos  # noqa: E402  # Mac:外接盘检测/磁盘空间/launchd 模板
+import awm_personal  # noqa: E402  # 个人文件自动分类
+import awm_space  # noqa: E402  # 空间分析:大文件/重复/缓存建议/项目占用
+import awm_context  # noqa: E402  # F03 轻量上下文:项目状态摘要
+import awm_snapshot  # noqa: E402  # 项目快照与回滚:增量哈希/差异预览/确认回滚
+import awm_tags  # noqa: E402  # 文件标签与收藏:手动/自动标签+收藏
 
 PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
@@ -126,7 +132,7 @@ table tr:hover td{background:rgba(237,237,235,.025)}
 td .muted{font-family:var(--mono);font-size:11.5px}
 
 input,select,button{font-family:var(--sans);font-size:13.5px;border-radius:6px}
-input,select{background:var(--inset);color:var(--text);border:1px solid var(--line2);
+input,select{max-width:100%;background:var(--inset);color:var(--text);border:1px solid var(--line2);
  padding:7px 11px;transition:border-color .15s var(--ease),box-shadow .15s var(--ease)}
 input::placeholder{color:var(--dim)}
 input:focus,select:focus{outline:none;border-color:var(--signal);box-shadow:0 0 0 3px var(--signal-dim)}
@@ -139,6 +145,17 @@ button.plain:hover{background:rgba(237,237,235,.06);opacity:1}
 button.danger{background:transparent;color:var(--err);border-color:rgba(224,101,90,.45)}
 button.danger:hover{background:rgba(224,101,90,.1);opacity:1}
 td button{padding:4px 11px;font-size:12.5px;margin-right:6px}
+.disk{border:1px solid var(--line);border-radius:8px;padding:14px 16px;margin-bottom:10px;background:var(--inset)}
+.disk-head{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+.disk-head b{font-size:15px}
+.disk-head .free{margin-left:auto;font-family:var(--mono);font-size:13px}
+.bar{height:8px;border-radius:4px;background:rgba(237,237,235,.09);margin:10px 0 8px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--ok);border-radius:4px;transition:width .6s var(--ease)}
+.bar.warn i{background:var(--warn)}.bar.critical i{background:var(--err)}
+.disk-meta{font-family:var(--mono);font-size:11.5px;color:var(--dim);display:flex;gap:16px;flex-wrap:wrap}
+label.f{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--dim);min-width:0;max-width:100%}
+label.f input,label.f select{min-width:110px}
+.chk{display:inline-flex;gap:6px;align-items:center;color:var(--muted);font-size:13px;margin-right:14px}
 .muted{color:var(--dim);font-size:12.5px}
 .ok{color:var(--ok)}.warn{color:var(--warn)}.err{color:var(--err)}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
@@ -156,6 +173,11 @@ p{margin:0 0 10px;color:var(--muted)}p:last-child{margin-bottom:0}
  .side-foot{display:none}
  main{margin-left:0;padding:0 16px 48px}
  .topbar .sub{display:none}
+ section{padding:16px 14px}
+ table{display:block;overflow-x:auto;max-width:100%}
+ td{word-break:break-word}
+ input[size]{width:100%}
+ .row>*{max-width:100%}
 }
 @media(prefers-reduced-motion:reduce){
  *,*::before,*::after{animation:none!important;transition:none!important}
@@ -181,6 +203,14 @@ p{margin:0 0 10px;color:var(--muted)}p:last-child{margin-bottom:0}
 <a href="#s-import"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3v11m0 0 4-4m-4 4-4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>首次导入</a>
 <a href="#s-audit"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 4h14v16H5z"/><path d="M9 9h6M9 13h6M9 17h4"/></svg>审计</a>
 <a href="#s-grants"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="8" cy="15" r="4.5"/><path d="m11.2 11.8 8.3-8.3M17 6l3 3M14.5 8.5l2.5 2.5"/></svg>授权确认</a>
+<a href="#s-disks"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><ellipse cx="12" cy="5.5" rx="8" ry="2.8"/><path d="M4 5.5v13c0 1.5 3.6 2.8 8 2.8s8-1.3 8-2.8v-13"/><path d="M4 12c0 1.5 3.6 2.8 8 2.8s8-1.3 8-2.8"/></svg>磁盘空间</a>
+<a href="#s-space"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/></svg>空间分析</a>
+<a href="#s-context"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 6h16M4 12h10M4 18h7"/></svg>轻量上下文</a>
+<a href="#s-snapshot"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></svg>快照回滚</a>
+<a href="#s-storage"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="7" width="18" height="10" rx="2"/><path d="M7 12h4M17.5 12h.01"/></svg>外接盘自动</a>
+<a href="#s-tags"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 2l2.9 6.3 6.9.8-5.1 4.7 1.4 6.8L12 17.3 5.9 20.6l1.4-6.8L2.2 9.1l6.9-.8z"/></svg>标签收藏</a>
+<a href="#s-personal"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 4h16v16H4z"/><path d="M4 9h16M9 9v11"/></svg>个人文件分类</a>
+<a href="#s-feedback"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5z"/></svg>反馈报错</a>
 <a href="#s-doctor"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 12h4l2.5-6 4 12L16 12h5"/></svg>健康检查</a>
 </nav>
 <div class="side-foot"><span class="dot"></span>127.0.0.1 · 本机运行<br>敏感区只显示计数</div>
@@ -218,17 +248,110 @@ p{margin:0 0 10px;color:var(--muted)}p:last-child{margin-bottom:0}
 <h2 style="margin-top:22px">普通字段常用授权</h2>
 <p class="muted">你预设的常用授权(常用普通最长90天、敏感普通最长7天、密码类永不)。可随时撤销。</p>
 <div id="standing">加载中…</div></section>
+<section id="s-disks"><h2>磁盘空间<span class="en">DISK SPACE · 实时</span></h2>
+<p class="muted">本机磁盘与外接盘总容量、已用、剩余和占比,每 5 秒自动刷新。剩余低于 15% 提醒、低于 5% 严重提醒,方便提前调自动移出规则。</p>
+<div id="disks">加载中…</div>
+<div class="row"><button class="plain" onclick="loadDisks()">立即刷新</button>
+<span class="muted" id="disks-updated"></span></div></section>
+<section id="s-space"><h2>空间分析<span class="en">SPACE ANALYSIS</span></h2>
+<p class="muted">大文件排行、重复文件(哈希比对)、可清理缓存建议、项目占用排行。只读分析不删任何文件;缓存建议含工作区内缓存与本机标准缓存位置,只建议不自动删,删除须你勾选确认后移到废纸篓(可恢复),永不永久删除。</p>
+<div class="row"><label class="f">额外扫描目录(可选)<input id="sp-path" placeholder="如 /Users/你/Downloads" size="30"></label>
+<label class="f">大文件门槛(MB)<input id="sp-minmb" type="number" min="0" step="0.1" value="10"></label>
+<button onclick="spaceAnalyze()">开始分析</button>
+<button class="plain" onclick="spaceTrash()">勾选项移到废纸篓</button></div>
+<div id="space-result" style="margin-top:12px">点「开始分析」扫描工作区。</div></section>
+<section id="s-context"><h2>轻量上下文<span class="en">PROJECT CONTEXT</span></h2>
+<p class="muted">项目状态摘要:目标、进展、关键文件、下一步、阻塞。本地提取不耗模型额度,敏感文件排除;AI 进项目先读摘要省 token。</p>
+<div class="row"><label class="f">项目名<input id="ctx-project" placeholder="如 我的项目" size="20"></label>
+<button onclick="loadContext()">生成摘要</button></div>
+<div id="context-result" style="margin-top:12px">输入项目名点「生成摘要」。</div></section>
+<section id="s-snapshot"><h2>项目快照与回滚<span class="en">SNAPSHOT &amp; ROLLBACK</span></h2>
+<p class="muted">增量哈希只存变化,同内容去重;敏感文件不进快照。回滚先预览差异,确认后执行且自动备份回滚前状态,多出文件移入隔离区不永久删除。保留策略只建议清理,不自动删。</p>
+<div class="row"><label class="f">项目名<input id="snap-project" placeholder="如 我的项目" size="18"></label>
+<label class="f">快照说明<input id="snap-label" placeholder="可选" size="16"></label>
+<button onclick="snapCreate()">建快照</button>
+<button class="plain" onclick="snapList()">快照列表</button>
+<label class="f">保留最近几个<input id="snap-keep" type="number" min="1" value="10" style="width:64px"></label>
+<button class="plain" onclick="snapRetention()">清理建议</button></div>
+<div class="row" style="margin-top:10px">
+<label class="f">自动快照<input id="snap-auto-on" type="checkbox"> 开</label>
+<label class="f">间隔(小时)<input id="snap-auto-hours" type="number" min="1" value="24" style="width:72px"></label>
+<button class="plain" onclick="snapAutoConfig()">保存自动规则</button>
+<button class="plain" onclick="snapAutoRun()">立即自动跑一次</button></div>
+<div id="snapshot-result" style="margin-top:12px">输入项目名建快照或看列表。</div></section>
+<section id="s-storage"><h2>外接盘自动<span class="en">EXTERNAL DRIVE AUTO</span></h2>
+<p class="muted">规则一次设定,之后自动移到外接盘、需要时自动拉回并汇报;离线、冲突、敏感、空间不足才停下问你。手动命令仍可兜底。</p>
+<div id="storage-status">加载中…</div>
+<div class="row" style="margin-top:12px">
+<label class="f">卷标<input id="st-label" placeholder="如 移动硬盘" size="14"></label>
+<label class="f">挂载路径<input id="st-path" placeholder="/Volumes/移动硬盘" size="24"></label>
+<button class="plain" onclick="storageRegister()">登记外接盘</button></div>
+<div class="row" style="margin-top:12px">
+<label class="f">多久不用自动移出(天)<input id="st-idle" type="number" min="0" value="30"></label>
+<label class="f">多大文件才移(MB)<input id="st-minmb" type="number" min="0" value="100"></label>
+<label class="f">哪些项目(逗号分隔,空=全部)<input id="st-projects" size="20"></label>
+<label class="f">排除项目<input id="st-exclude" size="16"></label>
+<label class="f">自动拉回项目<input id="st-pull" size="16"></label>
+<label class="f">单批最多文件<input id="st-maxfiles" type="number" min="1" value="100"></label>
+<label class="f">单批最多 GB<input id="st-maxgb" type="number" min="0" step="0.1" value="20"></label>
+<button onclick="storageConfig()">保存自动规则</button></div>
+<div class="row" style="margin-top:12px">
+<button class="plain" onclick="storageRun(true)">预览自动执行</button>
+<button onclick="storageRun(false)">立即自动执行一次</button>
+<button class="plain" onclick="storagePause(true)">暂停自动</button>
+<button class="plain" onclick="storagePause(false)">恢复自动</button>
+<button class="plain" onclick="storageUndo()">撤销最近一批</button>
+<label class="f">定时隔(分钟)<input id="st-interval" type="number" min="5" max="1440" value="60"></label>
+<button class="plain" onclick="launchdTemplate()">生成 macOS 定时任务</button></div>
+<div id="storage-result" style="margin-top:12px"></div></section>
+<section id="s-tags"><h2>标签与收藏<span class="en">TAGS &amp; FAVORITES</span></h2>
+<p class="muted">自动标签按类型、用途、项目、成品生成;手动标签已知词自动双语(报表=Reports)。收藏常用文件一键直达。敏感文件永不打标签、不收藏、不出现在结果里。</p>
+<div id="tags-list">加载中…</div>
+<div class="row" style="margin-top:12px">
+<input id="tag-q" placeholder="标签/文件名/项目,中英文都行" size="26">
+<span class="chk"><input type="checkbox" id="tag-fav-only">只看收藏</span>
+<button onclick="tagSearch()">按标签搜索</button>
+<button class="plain" onclick="tagAuto()">刷新自动标签</button>
+<button class="plain" onclick="loadFavorites()">看收藏列表</button></div>
+<div class="row" style="margin-top:12px">
+<input id="tag-file" placeholder="文件名或文件ID" size="24">
+<input id="tag-name" placeholder="标签名,如 重要 / 报表" size="18">
+<button onclick="tagAdd()">打标签</button>
+<button class="plain" onclick="tagRemove()">去标签</button>
+<button class="plain" onclick="favoriteToggle(true)">收藏</button>
+<button class="plain" onclick="favoriteToggle(false)">取消收藏</button></div>
+<div id="tags-result" style="margin-top:12px"></div></section>
+<section id="s-personal"><h2>个人文件分类<span class="en">PERSONAL FILES</span></h2>
+<p class="muted">项目外的 PPT、Excel、报表等自动分类:文件夹按你的语言命名,AI 索引带双语别名。只看扩展名、文件名和时间,不读内容;敏感文件跳过。整盘扫描须用命令行明确授权,界面不开放。</p>
+<div id="personal-status">加载中…</div>
+<div class="row" style="margin-top:12px">
+<span class="chk"><input type="checkbox" id="pf-desktop" checked>桌面</span>
+<span class="chk"><input type="checkbox" id="pf-downloads" checked>下载</span>
+<span class="chk"><input type="checkbox" id="pf-documents" checked>文稿</span>
+<span class="chk"><input type="checkbox" id="pf-home">整个用户目录</span>
+<label class="f">文件夹语言<select id="pf-lang">
+<option value="auto">自动检测</option><option value="zh">中文</option>
+<option value="en">English</option></select></label>
+<span class="chk"><input type="checkbox" id="pf-auto">开启自动分类</span>
+<button onclick="personalConfig()">保存分类规则</button></div>
+<div class="row" style="margin-top:12px">
+<button class="plain" onclick="personalPreview()">预览分类(不移动)</button>
+<button onclick="personalRun()">立即分类一次</button>
+<button class="plain" onclick="personalUndo()">撤销最近一批</button></div>
+<div id="personal-result" style="margin-top:12px"></div></section>
+<section id="s-feedback"><h2>反馈与报错<span class="en">FEEDBACK</span></h2><p class="muted">遇到报错、归档不对或有功能建议，请到 GitHub Issues 反馈，附系统版本、命令与报错信息，不要贴密码密钥或敏感文件名。</p><p><a href="https://github.com/pengyicai203-gif/one-project-home/issues/new/choose" target="_blank" rel="noopener">提交反馈 / 报错</a></p></section>
 <section id="s-doctor"><h2>健康检查<span class="en">DOCTOR</span></h2>
 <button onclick="doctor()">运行健康检查</button>
 <div id="doctor" style="margin-top:12px"></div></section>
-<section id="s-feedback"><h2>反馈与报错<span class="en">FEEDBACK</span></h2><p class="muted">遇到报错、归档不对或有功能建议，请到 GitHub Issues 反馈，附系统版本、命令与报错信息，不要贴密码密钥或敏感文件名。</p><p><a href="https://github.com/pengyicai203-gif/one-project-home/issues/new/choose" target="_blank" rel="noopener">提交反馈 / 报错</a></p></section>
 </main>
 <script>
 const token=new URLSearchParams(location.search).get('token')||'';
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const size=n=>n>=1073741824?(n/1073741824).toFixed(1)+' GB':n>=1048576?(n/1048576).toFixed(1)+' MB':n>=1024?(n/1024).toFixed(1)+' KB':n+' B';
 async function api(path,opts={}){
-  const r=await fetch(path,{...opts,headers:{'X-AWM-Token':token,'Content-Type':'application/json',...(opts.headers||{})}});
+  let r;
+  try{r=await fetch(path,{...opts,headers:{'X-AWM-Token':token,'Content-Type':'application/json',...(opts.headers||{})}});}
+  catch(e){throw new Error('连不上本地服务,请确认图形界面还在运行后重试');}
   const d=await r.json().catch(()=>({}));
   if(!r.ok) throw new Error(d.error||('请求失败 '+r.status));
   return d;
@@ -258,6 +381,287 @@ async function load(){
     :'<p class="muted">暂无变化。</p>';
   await loadPending(); await loadReports(); await loadRequests();
   await loadGrantRequests(); await loadStanding(); await loadAudit();
+  await loadDisks(); await loadStorage(); await loadPersonal(); await loadTags();
+}
+const kindName={local:'本机',external:'外接盘',volume:'卷'};
+async function loadDisks(){
+  try{
+    const d=await api('/api/disks');
+    document.getElementById('disks').innerHTML=d.disks.map(x=>{
+      if(x.total_bytes==null)return `<div class="disk"><div class="disk-head"><b>${esc(x.name)}</b>
+        <span class="muted">${esc(kindName[x.kind]||x.kind)} · ${esc(x.path)}</span>
+        <span class="free warn">离线/读不到</span></div>
+        <p class="muted" style="margin-top:8px">${esc(x.alert)}</p></div>`;
+      const cls=x.level==='critical'?'critical':x.level==='warn'?'warn':'';
+      return `<div class="disk"><div class="disk-head"><b>${esc(x.name)}</b>
+        <span class="muted">${esc(kindName[x.kind]||x.kind)}${x.registered?' · 已登记':''} · ${esc(x.path)}</span>
+        <span class="free ${cls==='critical'?'err':cls==='warn'?'warn':'ok'}">剩余 ${esc(x.free_human)}(${x.free_percent}%)</span></div>
+        <div class="bar ${cls}"><i style="width:${Math.min(100,Math.max(0,x.used_percent))}%"></i></div>
+        <div class="disk-meta"><span>总容量 ${esc(x.total_human)}</span>
+        <span>已用 ${esc(x.used_human)}(${x.used_percent}%)</span>
+        <span>剩余 ${esc(x.free_human)}(${x.free_percent}%)</span></div>
+        ${x.alert?`<p class="${cls==='critical'?'err':'warn'}" style="margin-top:8px">${esc(x.alert)}</p>`:''}</div>`;
+    }).join('')+`<p class="muted">${esc(d.note)}</p>`;
+    document.getElementById('disks-updated').textContent=
+      '更新于 '+new Date().toLocaleTimeString();
+  }catch(e){document.getElementById('disks').textContent='空间读取失败:'+e.message;}
+}
+setInterval(()=>{if(!document.hidden)loadDisks();},5000);
+const splitList=id=>document.getElementById(id).value.split(/[,，]/).map(s=>s.trim()).filter(Boolean);
+async function loadContext(){
+  const el=document.getElementById('context-result');
+  const pr=document.getElementById('ctx-project').value.trim();
+  if(!pr){el.textContent='先输入项目名。';return;}
+  el.textContent='生成中…';
+  try{const d=await api('/api/context?project='+encodeURIComponent(pr));
+    el.innerHTML='<pre style="white-space:pre-wrap">'+esc(d.summary)+'</pre><p class="muted">'+esc(d.note)+'</p>';
+  }catch(e){el.textContent='生成失败:'+e.message;}
+}
+
+function snapProject(){const pr=document.getElementById('snap-project').value.trim();
+  if(!pr){document.getElementById('snapshot-result').textContent='先输入项目名。';}return pr;}
+async function snapCreate(){const pr=snapProject();if(!pr)return;
+  const el=document.getElementById('snapshot-result');el.textContent='建快照中…';
+  try{const d=await api('/api/snapshots/create',{method:'POST',body:JSON.stringify(
+    {project:pr,label:document.getElementById('snap-label').value.trim()})});
+    showResult('snapshot-result',d);await snapList();
+  }catch(e){el.textContent='建快照失败:'+e.message;}}
+async function snapList(){const pr=snapProject();if(!pr)return;
+  const el=document.getElementById('snapshot-result');
+  try{const d=await api('/api/snapshots?project='+encodeURIComponent(pr));
+    document.getElementById('snap-auto-on').checked=!!d.auto.enabled;
+    document.getElementById('snap-auto-hours').value=d.auto.interval_hours;
+    el.innerHTML='<p class="muted">共 '+d.count+' 个快照,内容存储 '+esc(d.objects_human)
+      +'。'+esc(d.note)+'</p><table>'+(d.snapshots.map(x=>'<tr><td>'+esc(x.created_text)
+      +'</td><td>'+esc(x.label)+'<br><span class="muted">'+esc(x.id)+'</span></td><td>'
+      +x.file_count+' 文件</td><td><button class="plain" onclick="snapDiff(\''+esc(x.id)
+      +'\')">预览差异</button> <button class="plain" onclick="snapRollback(\''+esc(x.id)
+      +'\')">回滚到此</button></td></tr>').join('')||'<tr><td>暂无快照</td></tr>')+'</table>';
+  }catch(e){el.textContent='读取失败:'+e.message;}}
+async function snapDiff(id){const pr=snapProject();if(!pr)return;
+  const el=document.getElementById('snapshot-result');el.textContent='比对中…';
+  try{const d=await api('/api/snapshots/diff?project='+encodeURIComponent(pr)
+      +'&snapshot='+encodeURIComponent(id));
+    const list=(t,a)=>a.length?'<h3>'+t+' ('+a.length+')</h3><pre style="white-space:pre-wrap">'
+      +esc(a.slice(0,50).join('\n'))+'</pre>':'';
+    el.innerHTML='<p>快照 '+esc(id)+' 与当前:未变 '+d.unchanged+'</p>'
+      +list('快照后新增(回滚会移入隔离区)',d.added_since_snapshot)
+      +list('快照后删除(回滚会恢复)',d.removed_since_snapshot)
+      +list('快照后修改(回滚会恢复)',d.changed_since_snapshot)
+      +'<p class="muted">'+esc(d.note)+'</p>';
+  }catch(e){el.textContent='比对失败:'+e.message;}}
+async function snapRollback(id){const pr=snapProject();if(!pr)return;
+  await snapDiff(id);
+  if(!confirm('确认回滚到快照 '+id+'?执行前会自动备份当前状态,多出文件移入隔离区不永久删除。'))return;
+  try{const d=await api('/api/snapshots/rollback',{method:'POST',
+      body:JSON.stringify({project:pr,snapshot:id,confirm:true})});
+    showResult('snapshot-result',d);
+  }catch(e){alert('回滚失败:'+e.message);}}
+async function snapRetention(){const pr=snapProject();if(!pr)return;
+  const keep=document.getElementById('snap-keep').value||10;
+  try{const d=await api('/api/snapshots/retention?project='+encodeURIComponent(pr)
+      +'&keep='+encodeURIComponent(keep));
+    showResult('snapshot-result',d);
+  }catch(e){alert('读取失败:'+e.message);}}
+async function snapAutoConfig(){const pr=snapProject();if(!pr)return;
+  try{const d=await api('/api/snapshots/auto-config',{method:'POST',body:JSON.stringify({
+      enabled:document.getElementById('snap-auto-on').checked,
+      interval_hours:Number(document.getElementById('snap-auto-hours').value||24),
+      projects:[pr]})});
+    showResult('snapshot-result',d);
+  }catch(e){alert('保存失败:'+e.message);}}
+async function snapAutoRun(){
+  try{const d=await api('/api/snapshots/auto-run',{method:'POST',body:'{}'});
+    showResult('snapshot-result',d);
+  }catch(e){alert('执行失败:'+e.message);}}
+async function spaceAnalyze(){
+  const el=document.getElementById('space-result');el.textContent='分析中…';
+  try{
+    const path=document.getElementById('sp-path').value.trim();
+    const minmb=document.getElementById('sp-minmb').value||10;
+    const d=await api('/api/space?min_mb='+encodeURIComponent(minmb)+(path?'&path='+encodeURIComponent(path):''));
+    const row=(c,a,b)=>'<tr><td>'+c+'</td><td>'+a+'</td><td class="muted">'+b+'</td></tr>';
+    const chk=p=>'<input type="checkbox" class="sp-pick" value="'+esc(p)+'">';
+    el.innerHTML='<p class="muted">扫描 '+d.file_count+' 个文件共 '+esc(d.total_human)
+      +(d.truncated?'(已达上限截断)':'')+';重复可省 '+esc(d.duplicate_wasted_human)
+      +';缓存建议共 '+esc(d.cache_total_human)+'。'+esc(d.note)+'</p>'
+      +'<h3>项目占用排行</h3><table>'+d.projects.map(x=>row('',esc(x.size_human)+' ('+x.percent+'%)',esc(x.name)+' · '+x.file_count+' 文件')).join('')+'</table>'
+      +'<h3>大文件排行</h3><table>'+(d.large_files.map(f=>row('',esc(f.size_human),esc(f.path))).join('')||row('','无',''))+'</table>'
+      +'<h3>重复文件(勾选多余副本)</h3><table>'+(d.duplicates.flatMap(g=>g.extra.map(p=>row(chk(p),esc(g.size_human),'保留 '+esc(g.keep)+' · 副本 '+esc(p)))).join('')||row('','无',''))+'</table>'
+      +'<h3>可清理缓存建议(勾选后确认才移废纸篓)</h3><table>'+(d.cache_suggestions.map(c=>row(chk(c.path),esc(c.size_human),esc(c.path)+' · '+esc(c.reason))).join('')||row('','无',''))+'</table>';
+  }catch(e){el.textContent='分析失败:'+e.message;}
+}
+async function spaceTrash(){
+  const paths=[...document.querySelectorAll('.sp-pick:checked')].map(x=>x.value);
+  if(!paths.length){alert('先勾选要移到废纸篓的缓存或重复副本');return;}
+  if(!confirm('把勾选的 '+paths.length+' 项移到废纸篓?可在废纸篓恢复,不会永久删除。'))return;
+  try{const d=await api('/api/space/trash',{method:'POST',body:JSON.stringify({paths,confirm:true})});
+    showResult('space-result',d);await loadDisks();
+  }catch(e){alert('移动失败:'+e.message);}
+}
+async function loadStorage(){
+  const d=await api('/api/storage/status');
+  const r=d.rule,dev=d.device;
+  document.getElementById('storage-status').innerHTML=
+    `<p>自动规则:${r.enabled?(r.paused?'<span class="warn">已启用但暂停</span>':'<span class="ok">已启用</span>'):'未启用'}
+     · 外接盘:${dev?esc(dev.label)+'('+(dev.online?'<span class="ok">在线</span>':'<span class="warn">离线</span>')+')':'还没登记'}
+     · 本机资产 ${d.local_assets} · 外接资产 ${d.external_assets}</p>
+     <p class="muted">${esc(d.note||'')}</p>`;
+  if(dev){document.getElementById('st-label').value=dev.label;
+    document.getElementById('st-path').value=dev.mount_path;}
+  document.getElementById('st-idle').value=r.idle_days;
+  document.getElementById('st-minmb').value=r.min_size_mb;
+  document.getElementById('st-projects').value=(r.projects||[]).join(',');
+  document.getElementById('st-exclude').value=(r.exclude_projects||[]).join(',');
+  document.getElementById('st-pull').value=(r.pull_projects||[]).join(',');
+  document.getElementById('st-maxfiles').value=r.max_batch_files;
+  document.getElementById('st-maxgb').value=r.max_batch_gb;
+}
+const showResult=(id,d)=>{
+  const bits=[];
+  if(typeof d.moved==='number')bits.push('已移动 '+d.moved+' 个');
+  if(typeof d.pulled==='number'&&d.pulled)bits.push('已拉回 '+d.pulled+' 个');
+  if(typeof d.restored==='number')bits.push('已恢复 '+d.restored+' 个');
+  if(typeof d.suggested_count==='number')bits.push('建议清理 '+d.suggested_count+' 个快照,可回收 '+esc(d.reclaimable_human||''));
+  if(Array.isArray(d.plans))bits.push(d.plans.length?d.plans.map(p=>(p.direction==='pull'?'拉回':'移出')+' '+esc(p.project)+' '+p.count+' 个').join('；'):'没有符合规则的文件');
+  if(Array.isArray(d.generated))bits.push('已生成 '+d.generated.length+' 个文件');
+  if(Array.isArray(d.results))bits.push('执行 '+d.results.length+' 批');
+  document.getElementById(id).innerHTML='<p>'+esc(d.note||d.error||'完成')+'</p>'
+   +(bits.length?'<p>'+bits.join(' · ')+'</p>':'')
+   +'<details><summary class="muted">技术详情</summary><p class="muted" style="word-break:break-all">'
+   +esc(JSON.stringify(d).slice(0,1200))+'</p></details>';};
+async function storageRegister(){
+  try{const d=await api('/api/storage/register',{method:'POST',body:JSON.stringify({
+    label:document.getElementById('st-label').value.trim(),
+    path:document.getElementById('st-path').value.trim()})});
+    showResult('storage-result',d);await loadStorage();await loadDisks();
+  }catch(e){alert(e.message);}
+}
+async function storageConfig(){
+  try{const d=await api('/api/storage/config',{method:'POST',body:JSON.stringify({
+    idle_days:Number(document.getElementById('st-idle').value),
+    min_size_mb:Number(document.getElementById('st-minmb').value),
+    projects:splitList('st-projects'),exclude_projects:splitList('st-exclude'),
+    pull_projects:splitList('st-pull'),
+    max_batch_files:Number(document.getElementById('st-maxfiles').value),
+    max_batch_gb:Number(document.getElementById('st-maxgb').value)})});
+    showResult('storage-result',d);await loadStorage();
+  }catch(e){alert(e.message);}
+}
+async function storageRun(dry){
+  try{const d=await api('/api/storage/run',{method:'POST',
+    body:JSON.stringify({dry_run:dry})});
+    showResult('storage-result',d);await loadStorage();await loadDisks();
+  }catch(e){alert(e.message);}
+}
+async function storagePause(paused){
+  try{const d=await api('/api/storage/pause',{method:'POST',
+    body:JSON.stringify({paused})});
+    showResult('storage-result',d);await loadStorage();
+  }catch(e){alert(e.message);}
+}
+async function storageUndo(){
+  try{const d=await api('/api/storage/undo',{method:'POST',body:'{}'});
+    showResult('storage-result',d);await loadStorage();await loadDisks();
+  }catch(e){alert(e.message);}
+}
+async function launchdTemplate(){
+  try{const d=await api('/api/macos/launchd',{method:'POST',body:JSON.stringify({
+    interval_minutes:Number(document.getElementById('st-interval').value)})});
+    showResult('storage-result',d);
+  }catch(e){alert(e.message);}
+}
+async function loadPersonal(){
+  const d=await api('/api/personal/status');
+  const c=d.config;
+  document.getElementById('personal-status').innerHTML=
+    `<p>已分类 ${d.classified_count} 个 · 自动分类:${c.auto?'<span class="ok">开</span>':'关(只预览)'}
+     · 文件夹语言:${esc(d.effective_language)} · 范围:${esc((c.scopes||[]).map(s=>({desktop:'桌面',downloads:'下载',documents:'文稿',home:'整个用户目录'}[s]||s)).join('、')||'未设定(默认勾选桌面/下载/文稿,保存后生效)')}</p>
+     <p class="muted">${d.resolved_roots.map(r=>esc({desktop:'桌面',downloads:'下载',documents:'文稿',home:'用户目录',disk:'整盘',source:'指定目录'}[r.scope]||r.scope)+':'+esc(r.path)+(r.exists?'':' (不存在)')).join('<br>')}</p>
+     <p class="muted">${esc(d.note)}</p>`;
+  const scopes=(c.scopes&&c.scopes.length)?c.scopes:['desktop','downloads','documents'];
+  for(const s of ['desktop','downloads','documents','home'])
+    document.getElementById('pf-'+s).checked=scopes.includes(s);
+  document.getElementById('pf-lang').value=c.language||'auto';
+  document.getElementById('pf-auto').checked=!!c.auto;
+}
+async function personalConfig(){
+  const scopes=['desktop','downloads','documents','home']
+    .filter(s=>document.getElementById('pf-'+s).checked);
+  if(!scopes.length){alert('先勾选至少一个范围:桌面、下载或文稿');return;}
+  try{const d=await api('/api/personal/config',{method:'POST',body:JSON.stringify({
+    scopes,language:document.getElementById('pf-lang').value,
+    auto:document.getElementById('pf-auto').checked})});
+    showResult('personal-result',d);await loadPersonal();
+  }catch(e){alert(e.message);}
+}
+async function personalPreview(){
+  try{const d=await api('/api/personal/preview');
+    document.getElementById('personal-result').innerHTML=
+      `<p>预览:${d.items.length} 个待分类(未移动),跳过 ${d.skipped.length} 个。${esc(d.note)}</p>`+
+      (d.items.length?'<table><tr><th>文件</th><th>将归到</th></tr>'+
+       d.items.slice(0,30).map(x=>`<tr><td>${esc(x.name)}</td><td>${esc(x.folder_zh)} · ${esc(x.folder_en)}</td></tr>`).join('')+'</table>':'');
+  }catch(e){alert(e.message.includes('未设定扫描范围')?'还没保存分类范围:先勾选桌面/下载/文稿,点「保存分类规则」再预览':e.message);}
+}
+async function personalRun(){
+  try{const d=await api('/api/personal/run',{method:'POST',body:'{}'});
+    showResult('personal-result',d);await loadPersonal();
+  }catch(e){alert(e.message);}
+}
+async function personalUndo(){
+  try{const d=await api('/api/personal/undo',{method:'POST',body:'{}'});
+    showResult('personal-result',d);await loadPersonal();
+  }catch(e){alert(e.message);}
+}
+
+async function loadTags(){
+  const d=await api('/api/tags');
+  document.getElementById('tags-list').innerHTML=
+    `<p>收藏 ${d.favorites} 个 · 标签 ${d.tags.length} 种</p>`+
+    (d.tags.length?'<p>'+d.tags.slice(0,40).map(t=>
+      `<button class="plain" onclick="tagQuick('${esc(t.zh)}')">${esc(t.zh)}${t.en&&t.en!==t.zh?' / '+esc(t.en):''} (${t.files})</button>`).join(' ')+'</p>'
+      :'<p class="muted">还没标签,点「刷新自动标签」按类型用途项目生成。</p>');
+}
+function tagQuick(zh){document.getElementById('tag-q').value=zh;tagSearch();}
+function renderTagFiles(d){
+  document.getElementById('tags-result').innerHTML=
+    `<p>查到 ${d.count} 个</p>`+(d.files.length?
+    '<table><tr><th>文件</th><th>项目</th><th>标签</th></tr>'+
+    d.files.map(x=>`<tr><td>${x.favorite?'★ ':''}${esc(x.name)}<br><span class="muted">${esc(x.path)}</span></td><td>${esc(x.project)}</td><td>${x.tags.map(t=>esc(t.zh)).join('、')}</td></tr>`).join('')+'</table>':'');
+}
+async function tagSearch(){
+  try{const q=document.getElementById('tag-q').value;
+    const fav=document.getElementById('tag-fav-only').checked?'1':'';
+    renderTagFiles(await api('/api/tags/search?keyword='+encodeURIComponent(q)+'&favorites='+fav));
+  }catch(e){alert(e.message);}
+}
+async function loadFavorites(){
+  try{renderTagFiles(await api('/api/tags/search?favorites=1'));}catch(e){alert(e.message);}
+}
+async function tagAuto(){
+  try{const d=await api('/api/tags/auto',{method:'POST',body:'{}'});
+    document.getElementById('tags-result').innerHTML=`<p>${d.files} 个文件,${d.auto_tags} 个自动标签。${esc(d.note)}</p>`;
+    await loadTags();
+  }catch(e){alert(e.message);}
+}
+async function tagAdd(){await tagOp('/api/tags/add');}
+async function tagRemove(){await tagOp('/api/tags/remove');}
+async function tagOp(path){
+  const file=document.getElementById('tag-file').value.trim();
+  const tag=document.getElementById('tag-name').value.trim();
+  if(!file||!tag){alert('先填文件名(或文件ID)和标签名,再点打标签/去标签');return;}
+  try{const d=await api(path,{method:'POST',body:JSON.stringify({file,tag})});
+    document.getElementById('tags-result').innerHTML=`<p>${esc(d.note||'')}</p>`;
+    await loadTags();
+  }catch(e){alert(e.message);}
+}
+async function favoriteToggle(on){
+  const file=document.getElementById('tag-file').value.trim();
+  if(!file){alert('先填文件名(或文件ID),再点收藏/取消收藏');return;}
+  try{const d=await api('/api/tags/favorite',{method:'POST',body:JSON.stringify({file,on})});
+    document.getElementById('tags-result').innerHTML=`<p>${esc(d.note)}${esc(d.file.name)}</p>`;
+    await loadTags();
+  }catch(e){alert(e.message);}
 }
 async function loadPending(){
   const d=await api('/api/pending');
@@ -356,15 +760,37 @@ let auditData=null;
 async function loadAudit(){
   auditData=await api('/api/audit?limit=100'); renderAudit();
 }
+const auditActionName={'user-assign':'待归类确认','snapshot-create':'建快照',
+ 'storage-register':'登记外接盘','storage-auto-config':'外接盘自动规则',
+ 'storage-auto-run':'外接盘自动执行','storage-undo':'撤销外接盘批次',
+ 'storage-move':'移到外接盘','storage-pull':'从外接盘拉回',
+ 'storage-auto-pause':'暂停外接盘自动','storage-auto-resume':'恢复外接盘自动',
+ 'passport-export':'导出护照','passport-import':'导入护照','personal-run':'个人文件分类',
+ 'import-apply':'首次导入','import-apply-gui':'首次导入(界面)','grant':'授权取用',
+ 'grant-request':'授权请求','fetch':'凭授权取用','deliver':'密码交付',
+ 'configure':'配置注入','profile':'个人信息取用','fill-request':'代填请求',
+ 'browser-fill-request':'代填请求','macos-launchd-template':'生成定时任务',
+ 'cold-archive':'冷归档','cold-restore':'冷恢复','lock':'加锁','mark-final':'标最终版',
+ 'relay-create':'建接力','relay-accept':'接接力','relay-void':'作废接力',
+ 'adapt-apply':'工具对接','adapt-restore':'恢复对接','model-classify':'本地模型分类',
+ 'model-summarize':'本地模型摘要','model-autoconnect':'模型自动接入',
+ 'finetune-export':'脱敏导出','ingest-secret-shape':'密钥形态拦截',
+ 'project-lifecycle':'项目生命周期','register-source':'登记来源'};
+const auditResultName={ok:'成功',approved:'已批准',rejected:'已拒绝',denied:'已拒绝',
+ error:'失败',failed:'失败'};
+const auditResultText=r=>String(r||'').replace(/^pending->/,'待归类归到 ')
+  .replace(/;batch=.*/,'');
+const auditCounts=(obj,names)=>{const ks=Object.keys(obj||{});
+  return ks.length?ks.map(k=>esc(names[k]||auditResultText(k))+' '+obj[k]+' 次').join('、'):'无';};
 function renderAudit(){
   if(!auditData)return;
   const q=(document.getElementById('audit-q').value||'').toLowerCase();
   const rows=auditData.entries.filter(e=>!q||JSON.stringify(e).toLowerCase().includes(q));
   document.getElementById('audit').innerHTML=
-    '<p>共 '+auditData.total+' 条 · 按动作:'+esc(JSON.stringify(auditData.by_action))+
-    '<br>按结果:'+esc(JSON.stringify(auditData.by_result))+'</p><p class="muted">'+esc(auditData.note)+'</p>'+
+    '<p>共 '+auditData.total+' 条 · 按动作:'+auditCounts(auditData.by_action,auditActionName)+
+    '<br>按结果:'+auditCounts(auditData.by_result,auditResultName)+'</p><p class="muted">'+esc(auditData.note)+'</p>'+
     (rows.length?'<table><tr><th>时间</th><th>动作</th><th>文件</th><th>工具</th><th>结果</th></tr>'+
-     rows.map(e=>`<tr><td>${esc(e.ts)}</td><td>${esc(e.action)}</td><td>${esc(e.file)}</td><td>${esc(e.tool)}</td><td>${esc(e.result)}</td></tr>`).join('')+'</table>'
+     rows.map(e=>`<tr><td>${esc(e.ts)}</td><td>${esc(auditActionName[e.action]||e.action)}</td><td>${esc(e.file)}</td><td>${esc(e.tool)}</td><td>${esc(auditResultName[e.result]||auditResultText(e.result))}</td></tr>`).join('')+'</table>'
      :'<p class="muted">没有匹配的审计记录。</p>');
 }
 let importPlan=null;
@@ -378,7 +804,7 @@ async function importScan(){
       '<p>共 '+d.total_files+' 个文件 · 敏感 '+d.sensitive_count+' 个(只计数) · 安装包 '+
       d.installer_count+' 个 · 重复 '+d.duplicate_count+' 个</p>'+
       '<table><tr><th>顶层目录</th><th>文件</th><th>建议</th><th>导入?</th><th>改名/并入项目</th></tr>'+
-      d.project_candidates.map((c,i)=>`<tr><td>${esc(c.name)}</td><td>${c.files}</td><td>${esc(c.suggested_action)}</td>
+      d.project_candidates.map((c,i)=>`<tr><td>${esc(c.name)}${(c.sample_files&&c.sample_files.length)?'<br><span class="muted">'+c.sample_files.map(esc).join('<br>')+(c.files>c.sample_files.length?'<br>等共 '+c.files+' 个':'')+'</span>':''}</td><td>${c.files}</td><td>${esc(c.suggested_action)}</td>
        <td><input type="checkbox" id="imp-on-${i}" checked></td>
        <td><input id="imp-name-${i}" value="${esc(c.name==='(散文件)'?'':c.name)}" size="18">
        <select id="imp-merge-${i}"><option value="">不并入</option>${projectNames.map(n=>`<option>${esc(n)}</option>`).join('')}</select></td></tr>`).join('')+
@@ -398,7 +824,8 @@ async function importApply(){
     const d=await api('/api/import/apply',{method:'POST',body:JSON.stringify({
       source:document.getElementById('import-src').value.trim(),
       mode:document.getElementById('import-mode').value,decisions})});
-    alert('导入完成:'+JSON.stringify(d.counts)+' 批次='+d.batch+'(可 undo)');
+    const cnt=Object.entries(d.counts||{}).map(([k,v])=>k+' '+v+' 个').join('、');
+    alert('导入完成'+(cnt?':'+cnt:'')+'。批次 '+d.batch+',可撤销(undo)。');
     await load();
   }catch(e){alert(e.message);}
 }
@@ -479,6 +906,11 @@ def assign_pending(root: Path, file_id: str, project: str):
             "note": "已归属;可用 awm undo 撤销这一批"}, ""
 
 
+# 单用户本地界面:请求串行处理。磁盘每 5 秒自动刷新与写操作并发抢
+# SQLite 写锁曾实测 database is locked 空响应,串行后不再并发碰库。
+_REQUEST_LOCK = threading.Lock()
+
+
 def make_handler(root: Path, token: str):
     class Handler(BaseHTTPRequestHandler):
         server_version = "AWM-GUI/0.1.4"
@@ -526,8 +958,13 @@ def make_handler(root: Path, token: str):
                 return self._send(200, PAGE, "text/html; charset=utf-8")
             if not self._guard():
                 return
-            con = awm.connect(root)
+            with _REQUEST_LOCK:
+                return self._do_get(path, qs)
+
+        def _do_get(self, path, qs):
+            con = None
             try:
+                con = awm.connect(root)
                 if path == "/api/status":
                     return self._json(200, awm.status_data(root, con))
                 if path == "/api/projects":
@@ -555,6 +992,49 @@ def make_handler(root: Path, token: str):
                 if path == "/api/audit":
                     limit = max(1, min(int(qs.get("limit", ["100"])[0] or 100), 500))
                     return self._json(200, awm_ext.audit_screen_data(root, limit))
+                if path == "/api/space":
+                    extra = [qs.get("path", [""])[0]] if qs.get("path", [""])[0] else []
+                    return self._json(200, awm_space.space_analyze_data(
+                        root, extra_paths=extra,
+                        min_mb=float(qs.get("min_mb", ["10"])[0] or 10)))
+                if path == "/api/context":
+                    return self._json(200, awm_context.context_data(
+                        root, qs.get("project", [""])[0]))
+                if path == "/api/snapshots":
+                    return self._json(200, awm_snapshot.snapshot_list_data(
+                        root, qs.get("project", [""])[0]))
+                if path == "/api/snapshots/diff":
+                    return self._json(200, awm_snapshot.snapshot_diff_data(
+                        root, qs.get("project", [""])[0],
+                        qs.get("snapshot", [""])[0]))
+                if path == "/api/snapshots/retention":
+                    return self._json(200, awm_snapshot.snapshot_retention_data(
+                        root, qs.get("project", [""])[0],
+                        keep=int(qs.get("keep", ["10"])[0] or 10)))
+                if path == "/api/disks":
+                    return self._json(200, awm_macos.disk_space_data(root))
+                if path == "/api/macos/status":
+                    return self._json(200, awm_macos.macos_status_data(root))
+                if path == "/api/storage/status":
+                    data = awm_ext.storage_auto_status_data(root)
+                    listing = awm_ext.storage_list_data(root)
+                    data["local_assets"] = listing.get("local_assets", 0)
+                    data["external_assets"] = listing.get("external_assets", 0)
+                    data["devices"] = listing.get("devices", [])
+                    if not data.get("device") and data["devices"]:
+                        data["device"] = data["devices"][0]
+                    return self._json(200, data)
+                if path == "/api/tags":
+                    return self._json(200, awm_tags.tag_list_data(root))
+                if path == "/api/tags/search":
+                    return self._json(200, awm_tags.tag_search_data(
+                        root, qs.get("keyword", [""])[0],
+                        qs.get("favorites", [""])[0] in ("1", "true")))
+                if path == "/api/personal/status":
+                    return self._json(200, awm_personal.personal_status_data(root))
+                if path == "/api/personal/preview":
+                    data = awm_personal.personal_preview_data(root)
+                    return self._json(200 if data.get("ok") else 400, data)
                 if path == "/api/import/scan":
                     src = Path(qs.get("source", [""])[0]).expanduser()
                     if not src.is_dir():
@@ -562,11 +1042,25 @@ def make_handler(root: Path, token: str):
                     if awm.source_overlaps_workspace(root, src):
                         return self._json(400, {"error": "导入源与统一工作区重叠,拒绝扫描"})
                     return self._json(200, awm.import_scan_data(root, src.resolve()))
-            except (ValueError, TypeError):
-                return self._json(400, {"error": "参数不对"})
+            except (ValueError, TypeError) as e:
+                msg = str(e)
+                return self._json(400, {"error": msg if any(
+                    '\u4e00' <= ch <= '\u9fff' for ch in msg) else "参数不对"})
+            except Exception as e:  # 不空响应:中文兜底,细节进服务端日志
+                print(f"GUI GET {path} 失败:{type(e).__name__}: {e}",
+                      file=sys.stderr, flush=True)
+                return self._json(500, {"error": "操作失败,请重试;"
+                                        "若反复出现,先看健康检查"})
+            finally:
+                if con is not None:
+                    con.close()
             return self._json(404, {"error": "没有这个接口"})
 
         def do_POST(self):
+            with _REQUEST_LOCK:
+                return self._do_post()
+
+        def _do_post(self):
             if not self._guard():
                 return
             try:
@@ -582,6 +1076,127 @@ def make_handler(root: Path, token: str):
             if not isinstance(body, dict):
                 return self._json(400, {"error": "请求内容必须是 JSON 对象"})
             path = urlparse(self.path).path
+            try:
+                return self._post(path, body)
+            except (ValueError, TypeError) as e:
+                return self._json(400, {"error": str(e) or "参数不对"})
+            except Exception as e:  # 不空响应:中文兜底,细节进服务端日志
+                print(f"GUI POST {path} 失败:{type(e).__name__}: {e}",
+                      file=sys.stderr, flush=True)
+                return self._json(500, {"error": "操作失败,请重试;"
+                                        "若反复出现,先看健康检查"})
+
+        def _post(self, path, body):
+            if path == "/api/storage/register":
+                label = str(body.get("label") or "").strip()
+                mount = str(body.get("path") or "").strip()
+                if not label or not mount:
+                    return self._json(400, {"error": "卷标和挂载路径都要填"})
+                data = awm_ext.storage_register_data(root, label, mount)
+                return self._json(200 if data.get("ok") else 400, data)
+            if path == "/api/storage/config":
+                def num(key, lo, hi):
+                    v = float(body.get(key))
+                    if not lo <= v <= hi:
+                        raise ValueError(f"{key} 超出范围 {lo}–{hi}")
+                    return v
+                def names(key):
+                    v = body.get(key) or []
+                    if not isinstance(v, list) or len(v) > 50:
+                        raise ValueError(f"{key} 须为项目名数组")
+                    return [str(x).strip() for x in v if str(x).strip()]
+                data = awm_ext.storage_auto_config_data(
+                    root, idle_days=num("idle_days", 0, 3650),
+                    min_size_mb=num("min_size_mb", 0, 102400),
+                    projects=names("projects"),
+                    exclude_projects=names("exclude_projects"),
+                    pull_projects=names("pull_projects"),
+                    max_batch_files=int(num("max_batch_files", 1, 10000)),
+                    max_batch_gb=num("max_batch_gb", 0, 10000))
+                return self._json(200 if data.get("ok") else 400, data)
+            if path == "/api/storage/run":
+                data = awm_ext.storage_auto_run_data(
+                    root, dry_run=bool(body.get("dry_run")))
+                return self._json(200 if data.get("ok") else 400, data)
+            if path == "/api/storage/pause":
+                data = awm_ext.storage_auto_pause_data(
+                    root, paused=bool(body.get("paused", True)))
+                return self._json(200, data)
+            if path == "/api/storage/undo":
+                data = awm_ext.storage_undo_data(root)
+                return self._json(200 if data.get("ok") else 400, data)
+            if path == "/api/space/trash":
+                paths = body.get("paths") or []
+                if not isinstance(paths, list) or len(paths) > 200:
+                    return self._json(400, {"error": "paths 须为不超过 200 项的数组"})
+                if body.get("confirm") is not True:
+                    return self._json(400, {"error": "移到废纸篓须用户确认(confirm=true)"})
+                data = awm_space.space_trash_data(root, paths, confirm=True)
+                return self._json(200 if data.get("ok") else 400, data)
+            if path == "/api/macos/launchd":
+                interval = int(body.get("interval_minutes") or 60)
+                data = awm_macos.launchd_template_data(
+                    root, interval_minutes=interval)
+                return self._json(200 if data.get("ok") else 400, data)
+            if path == "/api/tags/auto":
+                return self._json(200, awm_tags.tag_auto_data(root))
+            if path == "/api/tags/add":
+                data = awm_tags.tag_add_data(
+                    root, str(body.get("file") or "")[:200],
+                    str(body.get("tag") or "")[:40])
+                return self._json(200, data)
+            if path == "/api/tags/remove":
+                data = awm_tags.tag_remove_data(
+                    root, str(body.get("file") or "")[:200],
+                    str(body.get("tag") or "")[:40])
+                return self._json(200 if data.get("ok") else 400, data)
+            if path == "/api/tags/favorite":
+                data = awm_tags.favorite_data(
+                    root, str(body.get("file") or "")[:200],
+                    bool(body.get("on", True)))
+                return self._json(200, data)
+            if path == "/api/personal/config":
+                scopes = body.get("scopes") or []
+                allowed = {"desktop", "downloads", "documents", "home"}
+                if (not isinstance(scopes, list)
+                        or not set(scopes) <= allowed):
+                    return self._json(400, {
+                        "error": "界面只开放桌面/下载/文稿/用户目录;"
+                                 "整盘扫描须用命令行明确授权"})
+                data = awm_personal.personal_config_data(
+                    root, language=str(body.get("language") or "auto"),
+                    scopes=scopes, auto=bool(body.get("auto")))
+                return self._json(200, data)
+            if path == "/api/personal/run":
+                data = awm_personal.personal_run_data(root)
+                return self._json(200 if data.get("ok") else 400, data)
+            if path == "/api/personal/undo":
+                data = awm_personal.personal_undo_data(root)
+                return self._json(200 if data.get("ok") else 400, data)
+            if path == "/api/snapshots/create":
+                data = awm_snapshot.snapshot_create_data(
+                    root, str(body.get("project") or ""),
+                    str(body.get("label") or "")[:100])
+                return self._json(200 if data.get("ok") else 400, data)
+            if path == "/api/snapshots/rollback":
+                if body.get("confirm") is not True:
+                    return self._json(400, {"error": "回滚须用户确认(confirm=true)"})
+                data = awm_snapshot.snapshot_rollback_data(
+                    root, str(body.get("project") or ""),
+                    str(body.get("snapshot") or ""), confirm=True)
+                return self._json(200 if data.get("ok") else 400, data)
+            if path == "/api/snapshots/auto-config":
+                projects = body.get("projects") or []
+                if not isinstance(projects, list) or len(projects) > 50:
+                    return self._json(400, {"error": "projects 须为项目名数组"})
+                data = awm_snapshot.snapshot_auto_config_data(
+                    root, enabled=bool(body.get("enabled")),
+                    interval_hours=float(body.get("interval_hours") or 24),
+                    projects=[str(x) for x in projects])
+                return self._json(200, data)
+            if path == "/api/snapshots/auto-run":
+                data = awm_snapshot.snapshot_auto_run_data(root)
+                return self._json(200 if data.get("ok") else 400, data)
             if path == "/api/pending/assign":
                 data, err = assign_pending(
                     root, body.get("file_id", ""), body.get("project", ""))

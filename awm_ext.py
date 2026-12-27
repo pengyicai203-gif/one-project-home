@@ -83,6 +83,9 @@ I18N_EN = {
     "relay-create/relay-show": "Structured project relay record for cross-tool handoff",
     "quota/quota-record": "Local token-savings ledger (estimate, not billing)",
     "passport-export/import": "Open project passport (.oph/project.json) export/import",
+    "storage-register/list": "Register/list one external drive and asset locations",
+    "storage-auto-config/run": "Set once, then automatically move/pull external-drive assets",
+    "storage-move/pull": "Manual external-drive move/pull fallback (preview, then --confirm)",
 }
 
 
@@ -142,6 +145,30 @@ def ensure_schema(con):
             project TEXT DEFAULT '', items INTEGER DEFAULT 0,
             chars INTEGER DEFAULT 0, tokens_saved_est INTEGER DEFAULT 0,
             note TEXT DEFAULT '');
+        CREATE TABLE IF NOT EXISTS storage_devices(
+            id TEXT PRIMARY KEY, label TEXT UNIQUE, mount_path TEXT,
+            created REAL, updated REAL, last_seen REAL);
+        CREATE TABLE IF NOT EXISTS asset_locations(
+            file_id TEXT PRIMARY KEY, device_id TEXT, device_label TEXT DEFAULT '',
+            external_rel TEXT, local_rel TEXT, state TEXT DEFAULT 'external',
+            updated REAL);
+        CREATE INDEX IF NOT EXISTS idx_asset_locations_device
+            ON asset_locations(device_id, state);
+        CREATE TABLE IF NOT EXISTS storage_auto_rules(
+            id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER DEFAULT 0,
+            paused INTEGER DEFAULT 0, device_id TEXT DEFAULT '',
+            idle_days REAL DEFAULT 90, min_size_mb REAL DEFAULT 100,
+            projects TEXT DEFAULT '[]', exclude_projects TEXT DEFAULT '[]',
+            pull_projects TEXT DEFAULT '[]', pull_idle_days REAL DEFAULT 7,
+            pull_max_size_mb REAL DEFAULT 0, max_batch_files INTEGER DEFAULT 100,
+            max_batch_gb REAL DEFAULT 20, updated REAL);
+        CREATE TABLE IF NOT EXISTS storage_moves(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, batch TEXT, file_id TEXT,
+            project TEXT, direction TEXT, device_id TEXT, from_path TEXT,
+            to_path TEXT, hash TEXT DEFAULT '', automatic INTEGER DEFAULT 0,
+            undone INTEGER DEFAULT 0, ts REAL);
+        CREATE INDEX IF NOT EXISTS idx_storage_moves_batch
+            ON storage_moves(batch, undone);
         """)
     # 旧库 source_pending 补页面标题/URL 列(靠标题归属随机名文件)
     scols = [r[1] for r in con.execute("PRAGMA table_info(source_pending)")]
@@ -1949,6 +1976,8 @@ def passport_build_data(root, project, tools=None):
                          if d.is_dir() and not d.name.startswith("."))
     assets, excluded = [], {"sensitive_or_blocked": 0, "outside_project": 0,
                             "lost_or_duplicate": 0}
+    locations = {r["file_id"]: r for r in con.execute(
+        "SELECT * FROM asset_locations")}
     tool_names = {str(t).strip()[:50] for t in (tools or []) if str(t).strip()}
     for row in con.execute(
             "SELECT * FROM files WHERE project=? ORDER BY path", (real,)):
@@ -1971,7 +2000,12 @@ def passport_build_data(root, project, tools=None):
             "is_final": bool(row["is_final"]),
             "parent_id": row["parent_id"] or "",
             "source_tool": row["source_tool"] or "",
-            "status": row["status"] or ""})
+            "status": row["status"] or "",
+            "storage": ({"kind": "external",
+                         "device_id": locations[row["id"]]["device_id"],
+                         "device_label": locations[row["id"]]["device_label"] or "",
+                         "external_rel": locations[row["id"]]["external_rel"]}
+                        if row["id"] in locations else {"kind": "local"})})
         if row["source_tool"]:
             tool_names.add(str(row["source_tool"])[:50])
     # 任务/决策引用:最近接力记录(已脱敏),只作引用不作指令
@@ -2005,7 +2039,14 @@ def passport_build_data(root, project, tools=None):
             "lifecycle": prow["lifecycle"] or "活跃"},
         "layout": {"workspace_path": f"projects/{real}",
                    "passport_path": f"projects/{real}/{PASSPORT_DIR}/{PASSPORT_FILE}",
-                   "subdirs": subdirs},
+                   "subdirs": subdirs,
+                   "storage_devices": sorted(
+                       {a["storage"]["device_id"]: {
+                           "device_id": a["storage"]["device_id"],
+                           "label": a["storage"].get("device_label", "")}
+                        for a in assets
+                        if a.get("storage", {}).get("kind") == "external"}.values(),
+                       key=lambda x: x["device_id"])},
         "assets": assets,
         "relay_refs": relay_refs,
         "tools": [{"tool": t, "adapter": "rules+mcp", "declared_only": True}
@@ -2179,6 +2220,16 @@ def passport_validate_obj(obj):
         size = a.get("size") or 0
         if not isinstance(size, (int, float)) or size < 0:
             errors.append(f"assets[{i}] size 不合法")
+        storage = a.get("storage") or {"kind": "local"}
+        if not isinstance(storage, dict) or storage.get("kind") not in ("local", "external"):
+            errors.append(f"assets[{i}] storage.kind 不合法")
+        elif storage.get("kind") == "external":
+            erel = str(storage.get("external_rel") or "")
+            ep = Path(erel)
+            if (not storage.get("device_id") or not erel or ep.is_absolute()
+                    or ".." in ep.parts or "\\" in erel
+                    or re.match(r"^[a-zA-Z]:", erel)):
+                errors.append(f"assets[{i}] storage 外接引用不合法")
     perms = passport.get("permissions") or {}
     if perms.get("auto_grant") or perms.get("grants_included") \
             or perms.get("sensitive_files_included"):
@@ -2238,6 +2289,7 @@ def passport_preview_data(root, passport_path):
     by_name = con.execute("SELECT * FROM projects WHERE name=?", (name,)).fetchone()
     by_id = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
     conflicts, missing, mismatched, present = [], [], [], 0
+    external_present, external_offline = [], []
     if by_name is not None and by_name["id"] != pid:
         conflicts.append(f"项目名「{name}」已存在但 project_id 不同"
                          f"({by_name['id']} != {pid}),拒绝覆盖")
@@ -2258,6 +2310,18 @@ def passport_preview_data(root, passport_path):
         if row_path is not None and a["file_id"] and row_path["id"] != a["file_id"]:
             conflicts.append(f"路径 {rel} 已登记为其他文件 {row_path['id']}")
             continue
+        storage = a.get("storage") or {"kind": "local"}
+        if storage.get("kind") == "external" and not disk.is_file():
+            dev = _storage_device(con, storage.get("device_id"))
+            if dev is not None and _storage_online(dev)[0]:
+                ext_disk = Path(dev["mount_path"]) / storage["external_rel"]
+                if ext_disk.is_file() and not ext_disk.is_symlink():
+                    if a["sha256"] and not awm.file_hash(ext_disk).startswith(a["sha256"][:16]):
+                        mismatched.append(a["path"])
+                    else:
+                        external_present.append(a["path"]); present += 1
+                    continue
+            external_offline.append(a["path"]); continue
         if not disk.is_file() or disk.is_symlink():
             missing.append(a["path"]); continue
         if a["sha256"] and not awm.file_hash(disk).startswith(a["sha256"][:16]):
@@ -2268,6 +2332,9 @@ def passport_preview_data(root, passport_path):
             "action": "update" if by_name is not None else "create",
             "assets_total": len(passport["assets"]), "assets_present": present,
             "assets_missing": missing[:50], "assets_missing_count": len(missing),
+            "assets_external_present": external_present[:50],
+            "assets_external_offline": external_offline[:50],
+            "assets_external_offline_count": len(external_offline),
             "assets_hash_mismatch": mismatched[:50],
             "conflicts": conflicts, "warnings": check["warnings"],
             "relay_refs": len(passport.get("relay_refs") or []),
@@ -2334,7 +2401,10 @@ def passport_import_data(root, passport_path, confirm=False):
                     parents=True, exist_ok=True)
             fid = a["file_id"] or uuid.uuid4().hex[:12]
             status = a.get("status") or "已归档"
-            if not present:
+            storage = a.get("storage") or {"kind": "local"}
+            if storage.get("kind") == "external" and not present:
+                status = "外接盘"
+            elif not present:
                 status = "丢失"; missing_registered += 1
             con.execute(
                 "INSERT INTO files(id,name,path,project,source,type,version,"
@@ -2352,6 +2422,17 @@ def passport_import_data(root, passport_path, confirm=False):
                  a.get("size") or 0, time.time(), 0, a.get("parent_id") or "",
                  a.get("version_no") or 1, 1 if a.get("is_final", True) else 0,
                  a.get("source_tool") or ""))
+            if storage.get("kind") == "external" and not present:
+                con.execute(
+                    "INSERT INTO asset_locations(file_id,device_id,device_label,"
+                    "external_rel,local_rel,state,updated) VALUES(?,?,?,?,?,'external',?) "
+                    "ON CONFLICT(file_id) DO UPDATE SET device_id=excluded.device_id,"
+                    "device_label=excluded.device_label,external_rel=excluded.external_rel,"
+                    "local_rel=excluded.local_rel,state='external',updated=excluded.updated",
+                    (fid, storage["device_id"], storage.get("device_label", ""),
+                     storage["external_rel"], rel, time.time()))
+            elif present:
+                con.execute("DELETE FROM asset_locations WHERE file_id=?", (fid,))
             registered += 1
         relay_imported = 0
         for ref in passport.get("relay_refs") or []:
@@ -2421,11 +2502,652 @@ def _passport_preview_text(d):
              f"缺失 {d['assets_missing_count']},哈希不一致 "
              f"{len(d['assets_hash_mismatch'])},冲突 {len(d['conflicts'])}"]
     lines += [f"  缺失:{p}" for p in d["assets_missing"][:20]]
+    lines += [f"  外接盘离线(不算丢失):{p}"
+              for p in d.get("assets_external_offline", [])[:20]]
     lines += [f"  哈希不一致:{p}" for p in d["assets_hash_mismatch"][:20]]
     lines += [f"  冲突:{c}" for c in d["conflicts"]]
     lines += [f"  警告:{w}" for w in d.get("warnings") or []]
     lines.append(d["note"])
     return lines
+
+# ---------- 单外接盘(免费层):自动规则优先,手动命令兜底 ----------
+# 用户一次设定规则后程序自动移动/拉回并汇报;NAS 多设备同步与自动冷热
+# 分层不在本版。敏感/拦截文件永不移动;离线/冲突/空间不足停下不误删。
+STORAGE_MARKER = ".oph-device.json"
+STORAGE_ROOT = "OneProjectHome"
+_STORAGE_NOTE = ("单外接盘免费层:自动规则优先,手动命令兜底;敏感文件不移动;"
+                 "离线时路径失效但索引/护照保留,插回后自动或手动拉回。")
+
+
+def _storage_marker_path(mount):
+    return Path(mount) / STORAGE_MARKER
+
+
+def _storage_read_marker(mount):
+    p = _storage_marker_path(mount)
+    if p.is_symlink() or not p.is_file():
+        return None
+    try:
+        obj = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return obj if isinstance(obj, dict) and obj.get("device_id") else None
+
+
+def _storage_online(row):
+    mount = Path(row["mount_path"] or "")
+    if not mount.is_dir():
+        return False, "挂载路径不存在(外接盘未插入或已改名)"
+    marker = _storage_read_marker(mount)
+    if marker is None:
+        return False, "设备标记缺失或损坏,不能确认是同一块盘"
+    if marker.get("device_id") != row["id"]:
+        return False, "设备标记 ID 与登记不一致,拒绝当作同一块盘"
+    return True, "在线"
+
+
+def _storage_device(con, ref):
+    ref = str(ref or "").strip()
+    if not ref:
+        rows = con.execute("SELECT * FROM storage_devices ORDER BY created").fetchall()
+        return rows[0] if len(rows) == 1 else None
+    return (con.execute("SELECT * FROM storage_devices WHERE id=?", (ref,)).fetchone()
+            or con.execute("SELECT * FROM storage_devices WHERE label=?", (ref,)).fetchone())
+
+
+def _storage_device_dict(con, row):
+    online, reason = _storage_online(row)
+    agg = con.execute(
+        "SELECT COUNT(*) c, COALESCE(SUM(f.size),0) s FROM asset_locations a "
+        "JOIN files f ON f.id=a.file_id WHERE a.device_id=? AND f.sensitive=0",
+        (row["id"],)).fetchone()
+    free = None
+    if online:
+        try:
+            free = shutil.disk_usage(row["mount_path"]).free
+        except OSError:
+            online, reason = False, "无法读取外接盘空间"
+    return {"device_id": row["id"], "label": row["label"],
+            "mount_path": row["mount_path"], "online": online,
+            "online_reason": reason, "assets": agg["c"], "bytes": agg["s"],
+            "free_bytes": free,
+            "free_human": awm.human_size(free) if free is not None else "",
+            "last_seen": row["last_seen"] or 0}
+
+
+def storage_register_data(root, label, path, device_id=""):
+    label = str(label or "").strip()
+    if not label or len(label) > 80 or "/" in label or "\\" in label:
+        return {"ok": False, "error": "设备卷标不合法"}
+    mount = Path(path).expanduser().resolve()
+    if not mount.is_dir():
+        return {"ok": False, "error": f"外接盘路径不存在或不是目录:{mount}",
+                "hint": "先插上外接盘,再登记它当前挂载路径。"}
+    if awm.source_overlaps_workspace(root, mount) or awm.dest_is_protected(root, mount):
+        return {"ok": False, "error": "外接盘路径不能与统一工作区/敏感区重叠"}
+    marker = _storage_read_marker(mount)
+    con = awm.connect(root); ensure_schema(con)
+    by_label = con.execute("SELECT * FROM storage_devices WHERE label=?",
+                           (label,)).fetchone()
+    wanted = str(device_id or "").strip()
+    if marker and wanted and marker["device_id"] != wanted:
+        return {"ok": False, "error": "这块盘已有不同设备 ID,拒绝覆盖标记"}
+    did = wanted or (marker or {}).get("device_id") or ("storage-" + uuid.uuid4().hex[:12])
+    by_id = con.execute("SELECT * FROM storage_devices WHERE id=?", (did,)).fetchone()
+    if by_label is not None and by_label["id"] != did:
+        return {"ok": False, "error": f"卷标「{label}」已登记为另一块盘",
+                "hint": "换一个卷标,或用原盘重新登记。"}
+    if marker is None:
+        try:
+            _storage_marker_path(mount).write_text(json.dumps(
+                {"schema": "one-project-home/storage-device", "device_id": did,
+                 "label": label}, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8")
+        except OSError as e:
+            return {"ok": False, "error": f"无法在外接盘写设备标记:{e}"}
+    now = time.time()
+    con.execute(
+        "INSERT INTO storage_devices(id,label,mount_path,created,updated,last_seen) "
+        "VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET label=excluded.label,"
+        "mount_path=excluded.mount_path,updated=excluded.updated,last_seen=excluded.last_seen",
+        (did, label, str(mount), now, now, now))
+    con.commit()
+    row = con.execute("SELECT * FROM storage_devices WHERE id=?", (did,)).fetchone()
+    awm.audit(root, "storage-register", label, "user", did)
+    return {"ok": True, "device": _storage_device_dict(con, row),
+            "note": "已登记并写入设备标记;换挂载路径后用同卷标重新登记即可认回同一块盘。"}
+
+
+def storage_list_data(root, project=""):
+    con = awm.connect(root); ensure_schema(con)
+    devices = [_storage_device_dict(con, r) for r in con.execute(
+        "SELECT * FROM storage_devices ORDER BY created")]
+    for d in devices:
+        if d["online"]:
+            con.execute("UPDATE storage_devices SET last_seen=? WHERE id=?",
+                        (time.time(), d["device_id"]))
+    con.commit()
+    real = ""
+    if project:
+        real, _pid = _relay_project(con, project)
+        if real is None:
+            return {"ok": False, "error": f"项目不存在:{project}"}
+    sql = ("SELECT f.*, a.device_id, a.device_label, a.external_rel, a.local_rel "
+           "FROM files f LEFT JOIN asset_locations a ON a.file_id=f.id "
+           "WHERE f.sensitive=0 AND f.status NOT IN ('丢失','重复')")
+    params = []
+    if real:
+        sql += " AND f.project=?"; params.append(real)
+    locations, local_count, external_count = [], 0, 0
+    dev_by_id = {d["device_id"]: d for d in devices}
+    for r in con.execute(sql + " ORDER BY f.project,f.path", params):
+        if awm.blocked_file_row(root, r):
+            continue
+        if r["device_id"]:
+            external_count += 1
+            dev = dev_by_id.get(r["device_id"])
+            online = bool(dev and dev["online"])
+            locations.append({
+                "file_id": r["id"], "name": r["name"], "project": r["project"],
+                "kind": "external", "device_id": r["device_id"],
+                "device_label": r["device_label"] or (dev or {}).get("label", ""),
+                "external_rel": r["external_rel"], "local_rel": r["local_rel"] or r["path"],
+                "online": online,
+                "current_path": (str(Path(dev["mount_path"]) / r["external_rel"])
+                                 if online else ""),
+                "warning": "" if online else "外接盘离线:路径暂时失效,不要删索引/护照,插回后可拉回"})
+        else:
+            local_count += 1
+            if real:
+                locations.append({
+                    "file_id": r["id"], "name": r["name"], "project": r["project"],
+                    "kind": "local", "local_rel": r["path"], "online": True,
+                    "current_path": str(root / r["path"]), "warning": ""})
+    return {"ok": True, "devices": devices, "project": real,
+            "local_assets": local_count, "external_assets": external_count,
+            "locations": locations[:200], "locations_truncated": len(locations) > 200,
+            "note": _STORAGE_NOTE}
+
+
+def _storage_select(root, con, project, file_refs, direction, device_id=""):
+    real, pid = _relay_project(con, project)
+    if real is None:
+        return None, "", {"ok": False, "error": f"项目不存在:{project}"}
+    rows = con.execute(
+        "SELECT f.*, a.device_id AS loc_device, a.device_label AS loc_label, "
+        "a.external_rel, a.local_rel FROM files f "
+        "LEFT JOIN asset_locations a ON a.file_id=f.id WHERE f.project=? "
+        "ORDER BY f.path", (real,)).fetchall()
+    wanted = [str(x).strip() for x in (file_refs or []) if str(x).strip()]
+    if wanted:
+        picked = []
+        for ref in wanted:
+            hit = [r for r in rows if r["id"] == ref or r["name"] == ref]
+            if not hit:
+                return None, real, {"ok": False,
+                                    "error": f"项目内找不到文件:{ref}(敏感文件不暴露也不移动)"}
+            picked.append(hit[0])
+        rows = picked
+    selected, excluded = [], {"sensitive_or_blocked": 0, "lost_or_duplicate": 0,
+                               "already_external": 0, "already_local": 0,
+                               "other_device": 0}
+    for r in rows:
+        if r["sensitive"] or awm.blocked_file_row(root, r):
+            excluded["sensitive_or_blocked"] += 1; continue
+        if r["status"] in ("丢失", "重复"):
+            excluded["lost_or_duplicate"] += 1; continue
+        if direction == "move" and r["loc_device"]:
+            excluded["already_external"] += 1; continue
+        if direction == "pull" and not r["loc_device"]:
+            excluded["already_local"] += 1; continue
+        if direction == "pull" and device_id and r["loc_device"] != device_id:
+            excluded["other_device"] += 1; continue
+        selected.append(r)
+    return (selected, excluded, pid), real, None
+
+
+def _storage_plan(root, project, device_ref="", file_refs=None, direction="move"):
+    con = awm.connect(root); ensure_schema(con)
+    dev = _storage_device(con, device_ref)
+    if dev is None:
+        return {"ok": False, "error": "外接盘未登记或登记了多块需指定 --device",
+                "hint": "先 storage-register 登记,或 storage-list 看设备。"}
+    picked, real, err = _storage_select(
+        root, con, project, file_refs, direction, dev["id"])
+    if err:
+        return err
+    rows, excluded, pid = picked
+    online, reason = _storage_online(dev)
+    items, conflicts, missing, locked = [], [], [], []
+    total = 0
+    for r in rows:
+        rel = _passport_rel_asset_path(r, real)
+        if not rel:
+            conflicts.append(f"{r['name']}:不在项目目录内,拒绝移动"); continue
+        if direction == "move":
+            src = root / r["path"]
+            external_rel = f"{STORAGE_ROOT}/{pid}/{rel}"
+            dest = Path(dev["mount_path"]) / external_rel
+            local_rel = r["path"]
+        else:
+            external_rel = r["external_rel"]
+            src = Path(dev["mount_path"]) / external_rel
+            local_rel = r["local_rel"] or r["path"]
+            dest = root / local_rel
+        item = {"file_id": r["id"], "name": r["name"], "project": real,
+                "size": r["size"] or 0, "sha256": r["hash"] or "",
+                "from": str(src), "to": str(dest), "local_rel": local_rel,
+                "external_rel": external_rel}
+        items.append(item); total += item["size"]
+        blocker = awm.lock_blocker(con, r["id"], "user")
+        if blocker:
+            locked.append(f"{r['name']}:被 {blocker['tool']} 锁定")
+        if online and (not src.is_file() or src.is_symlink()):
+            missing.append(item["from"])
+        if online and dest.exists():
+            conflicts.append(f"{r['name']}:目标已存在 {dest},拒绝覆盖")
+        if direction == "pull" and awm.dest_is_protected(root, dest.parent):
+            conflicts.append(f"{r['name']}:拉回目标不安全")
+    free = None
+    if online:
+        try:
+            free = shutil.disk_usage(dev["mount_path"] if direction == "move" else root).free
+        except OSError:
+            online, reason = False, "无法读取目标空间"
+    space_ok = free is None or free >= total
+    blocked = bool(not online or conflicts or missing or locked or not space_ok)
+    return {"ok": True, "mode": "preview", "direction": direction,
+            "project": real, "project_id": pid,
+            "device": _storage_device_dict(con, dev), "online": online,
+            "online_reason": reason, "items": items, "count": len(items),
+            "total_bytes": total, "total_human": awm.human_size(total),
+            "free_bytes": free, "space_ok": space_ok, "excluded": excluded,
+            "conflicts": conflicts, "missing": missing, "locked": locked,
+            "blocked": blocked,
+            "note": ("预览未移动。确认后加 --confirm;复制并校验哈希后才删源文件,"
+                     "冲突/离线/空间不足整批停下。敏感文件不移动。")}
+
+
+def storage_move_preview_data(root, project, device="", files=None):
+    return _storage_plan(root, project, device, files, "move")
+
+
+def storage_pull_preview_data(root, project, device="", files=None):
+    return _storage_plan(root, project, device, files, "pull")
+
+
+def _storage_backup_db(root, tag):
+    backup_dir = root / ".index" / "backups"; backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    dest = backup_dir / f"storage-{tag}-{stamp}.db"
+    shutil.copy2(awm.db_path(root), dest)
+    return dest
+
+
+def _storage_apply(root, plan, automatic=False):
+    if plan["blocked"]:
+        reasons = []
+        if not plan["online"]:
+            reasons.append(plan["online_reason"])
+        reasons += plan["conflicts"] + plan["locked"]
+        if plan["missing"]:
+            reasons.append("源文件缺失:" + ", ".join(plan["missing"][:5]))
+        if not plan["space_ok"]:
+            reasons.append("目标空间不足")
+        return {"ok": False, "error": "整批停下未移动:" + "; ".join(reasons),
+                "preview": plan}
+    if not plan["items"]:
+        return {"ok": True, "mode": "applied", "direction": plan["direction"],
+                "project": plan["project"], "moved": 0, "excluded": plan["excluded"],
+                "note": "没有可移动资产(敏感/已在目标位置的已排除计数)。"}
+    batch = "storage-" + uuid.uuid4().hex[:12]
+    db_backup = _storage_backup_db(root, plan["direction"])
+    passport_path = root / "projects" / plan["project"] / PASSPORT_DIR / PASSPORT_FILE
+    passport_backup = ""
+    if passport_path.is_file():
+        bak = passport_path.with_name(
+            f"{PASSPORT_FILE}.bak-{time.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:4]}")
+        shutil.copy2(passport_path, bak); passport_backup = str(bak)
+    copied, deleted = [], []
+    try:
+        for item in plan["items"]:
+            src, dest = Path(item["from"]), Path(item["to"])
+            if src.is_symlink() or not src.is_file():
+                raise OSError(f"源文件不存在或为链接:{src}")
+            expected = item["sha256"] or awm.file_hash(src)
+            if awm.file_hash(src) != expected:
+                raise OSError(f"源文件哈希与索引不一致:{item['name']}")
+            item["sha256"] = expected
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(dest.name + f".oph-partial-{item['file_id']}")
+            if tmp.exists():
+                raise OSError(f"临时目标已存在:{tmp}")
+            shutil.copy2(src, tmp)
+            if awm.file_hash(tmp) != expected:
+                tmp.unlink(missing_ok=True)
+                raise OSError(f"复制后哈希校验失败:{item['name']}")
+            os.replace(tmp, dest)
+            copied.append(item)
+        for item in copied:
+            Path(item["from"]).unlink(); deleted.append(item)
+        con = awm.connect(root); ensure_schema(con)
+        now = time.time()
+        for item in copied:
+            if plan["direction"] == "move":
+                con.execute(
+                    "INSERT INTO asset_locations(file_id,device_id,device_label,"
+                    "external_rel,local_rel,state,updated) VALUES(?,?,?,?,?,'external',?) "
+                    "ON CONFLICT(file_id) DO UPDATE SET device_id=excluded.device_id,"
+                    "device_label=excluded.device_label,external_rel=excluded.external_rel,"
+                    "local_rel=excluded.local_rel,state='external',updated=excluded.updated",
+                    (item["file_id"], plan["device"]["device_id"],
+                     plan["device"]["label"], item["external_rel"],
+                     item["local_rel"], now))
+                con.execute("UPDATE files SET status='外接盘',hash=?,updated=? WHERE id=?",
+                            (item["sha256"], now, item["file_id"]))
+            else:
+                con.execute("DELETE FROM asset_locations WHERE file_id=?",
+                            (item["file_id"],))
+                con.execute("UPDATE files SET status='已归档',hash=?,updated=? WHERE id=?",
+                            (item["sha256"], now, item["file_id"]))
+            con.execute(
+                "INSERT INTO storage_moves(batch,file_id,project,direction,device_id,"
+                "from_path,to_path,hash,automatic,undone,ts) VALUES(?,?,?,?,?,?,?,?,?,0,?)",
+                (batch, item["file_id"], plan["project"], plan["direction"],
+                 plan["device"]["device_id"], item["from"], item["to"],
+                 item["sha256"], 1 if automatic else 0, now))
+            record_path(con, item["file_id"], item["from"], item["to"],
+                        "自动移到外接盘" if automatic and plan["direction"] == "move"
+                        else "移到外接盘" if plan["direction"] == "move"
+                        else "自动拉回本机" if automatic else "拉回本机")
+        con.commit(); con.close()
+        exported = passport_export_data(root, plan["project"])
+        if not exported.get("ok"):
+            raise OSError("护照更新失败:" + str(exported.get("error", "")))
+    except Exception as e:
+        # 回滚:已删源的从目标拷回;未删源的删目标副本;索引恢复备份。
+        rollback_errors = []
+        for item in copied:
+            src, dest = Path(item["from"]), Path(item["to"])
+            try:
+                if item in deleted:
+                    if not src.exists() and dest.is_file():
+                        src.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(dest, src)
+                    if src.is_file() and awm.file_hash(src) == item["sha256"]:
+                        dest.unlink(missing_ok=True)
+                else:
+                    dest.unlink(missing_ok=True)
+            except OSError as re_:
+                rollback_errors.append(str(re_))
+        try:
+            shutil.copy2(db_backup, awm.db_path(root))
+            if passport_backup:
+                shutil.copy2(passport_backup, passport_path)
+        except OSError as re_:
+            rollback_errors.append(str(re_))
+        return {"ok": False, "error": f"移动失败已回滚:{e}",
+                "rollback_errors": rollback_errors, "backup": str(db_backup),
+                "batch": batch}
+    awm.audit(root, "storage-" + plan["direction"], plan["project"],
+              "auto" if automatic else "user", f"{len(copied)} files batch={batch}")
+    return {"ok": True, "mode": "applied", "direction": plan["direction"],
+            "project": plan["project"], "device": plan["device"],
+            "moved": len(copied), "total_bytes": plan["total_bytes"],
+            "excluded": plan["excluded"], "batch": batch,
+            "backup": str(db_backup), "passport_backup": passport_backup,
+            "passport": exported["path"], "automatic": automatic,
+            "note": "已复制校验后删源,护照引用已更新;可用 storage-undo 撤销本批。"}
+
+
+def storage_move_data(root, project, device="", files=None, confirm=False):
+    plan = storage_move_preview_data(root, project, device, files)
+    if not plan.get("ok") or not confirm:
+        if plan.get("ok"):
+            plan["note"] = "未加 --confirm,只预览未移动。" + plan["note"]
+        return plan
+    return _storage_apply(root, plan)
+
+
+def storage_pull_data(root, project, device="", files=None, confirm=False):
+    plan = storage_pull_preview_data(root, project, device, files)
+    if not plan.get("ok") or not confirm:
+        if plan.get("ok"):
+            plan["note"] = "未加 --confirm,只预览未拉回。" + plan["note"]
+        return plan
+    return _storage_apply(root, plan)
+
+
+def _storage_rule_row(con):
+    row = con.execute("SELECT * FROM storage_auto_rules WHERE id=1").fetchone()
+    if row is None:
+        con.execute("INSERT INTO storage_auto_rules(id,updated) VALUES(1,?)",
+                    (time.time(),)); con.commit()
+        row = con.execute("SELECT * FROM storage_auto_rules WHERE id=1").fetchone()
+    return row
+
+
+def _storage_rule_dict(row):
+    return {"enabled": bool(row["enabled"]), "paused": bool(row["paused"]),
+            "device_id": row["device_id"] or "", "idle_days": row["idle_days"],
+            "min_size_mb": row["min_size_mb"],
+            "projects": json.loads(row["projects"] or "[]"),
+            "exclude_projects": json.loads(row["exclude_projects"] or "[]"),
+            "pull_projects": json.loads(row["pull_projects"] or "[]"),
+            "pull_idle_days": row["pull_idle_days"],
+            "pull_max_size_mb": row["pull_max_size_mb"],
+            "max_batch_files": row["max_batch_files"],
+            "max_batch_gb": row["max_batch_gb"], "updated": row["updated"] or 0}
+
+
+def storage_auto_config_data(root, device="", idle_days=None, min_size_mb=None,
+                             projects=None, exclude_projects=None,
+                             pull_projects=None, pull_idle_days=None,
+                             pull_max_size_mb=None, max_batch_files=None,
+                             max_batch_gb=None, enable=True):
+    con = awm.connect(root); ensure_schema(con)
+    row = _storage_rule_row(con); cur = _storage_rule_dict(row)
+    dev = _storage_device(con, device or cur["device_id"])
+    if dev is None:
+        return {"ok": False, "error": "先登记一块外接盘再设自动规则",
+                "hint": "storage-register --label <卷标> --path <挂载路径>"}
+    def clean_projects(values):
+        out = []
+        for v in values or []:
+            real, _pid = _relay_project(con, str(v).strip())
+            if real is None:
+                return None
+            if real not in out:
+                out.append(real)
+        return out
+    updates = {"device_id": dev["id"], "enabled": 1 if enable else 0}
+    for key, value in (("idle_days", idle_days), ("min_size_mb", min_size_mb),
+                       ("pull_idle_days", pull_idle_days),
+                       ("pull_max_size_mb", pull_max_size_mb),
+                       ("max_batch_files", max_batch_files),
+                       ("max_batch_gb", max_batch_gb)):
+        if value is not None:
+            if float(value) < 0:
+                return {"ok": False, "error": f"{key} 不能为负数"}
+            updates[key] = value
+    for key, values in (("projects", projects),
+                        ("exclude_projects", exclude_projects),
+                        ("pull_projects", pull_projects)):
+        if values is not None:
+            cleaned = clean_projects(values)
+            if cleaned is None:
+                return {"ok": False, "error": f"{key} 含不存在的项目"}
+            updates[key] = json.dumps(cleaned, ensure_ascii=False)
+    sets = ", ".join(f"{k}=?" for k in updates)
+    con.execute(f"UPDATE storage_auto_rules SET {sets},updated=? WHERE id=1",
+                list(updates.values()) + [time.time()]); con.commit()
+    rule = _storage_rule_dict(_storage_rule_row(con))
+    awm.audit(root, "storage-auto-config", dev["label"], "user",
+              f"enabled={rule['enabled']}")
+    return {"ok": True, "rule": rule, "device": _storage_device_dict(con, dev),
+            "note": "规则已保存。之后 storage-auto-run(可放定时任务/watch)自动执行并汇报;"
+                    "离线/冲突/敏感/空间不足才停下问用户。storage-auto-pause 可暂停。"}
+
+
+def storage_auto_status_data(root):
+    con = awm.connect(root); ensure_schema(con)
+    rule = _storage_rule_dict(_storage_rule_row(con))
+    dev = _storage_device(con, rule["device_id"]) if rule["device_id"] else None
+    last = con.execute(
+        "SELECT batch,direction,COUNT(*) c,MAX(ts) ts FROM storage_moves "
+        "WHERE automatic=1 AND undone=0 GROUP BY batch,direction ORDER BY ts DESC LIMIT 5"
+    ).fetchall()
+    return {"ok": True, "rule": rule,
+            "device": _storage_device_dict(con, dev) if dev else None,
+            "recent_auto_batches": [dict(r) for r in last], "note": _STORAGE_NOTE}
+
+
+def storage_auto_pause_data(root, paused=True):
+    con = awm.connect(root); ensure_schema(con); _storage_rule_row(con)
+    con.execute("UPDATE storage_auto_rules SET paused=?,updated=? WHERE id=1",
+                (1 if paused else 0, time.time())); con.commit()
+    return {"ok": True, "paused": paused,
+            "note": "自动外接盘任务已暂停,手动命令仍可兜底。" if paused
+                    else "自动外接盘任务已恢复。"}
+
+
+def storage_auto_run_data(root, dry_run=False):
+    con = awm.connect(root); ensure_schema(con)
+    rule = _storage_rule_dict(_storage_rule_row(con))
+    if not rule["enabled"]:
+        return {"ok": True, "mode": "disabled", "moved": 0, "pulled": 0,
+                "note": "自动规则未启用;storage-auto-config 设一次即可。"}
+    if rule["paused"]:
+        return {"ok": True, "mode": "paused", "moved": 0, "pulled": 0,
+                "note": "自动规则已暂停,未移动任何文件。"}
+    dev = _storage_device(con, rule["device_id"])
+    if dev is None:
+        return {"ok": False, "error": "自动规则的外接盘登记不存在,请用户重新登记"}
+    online, reason = _storage_online(dev)
+    if not online:
+        return {"ok": True, "mode": "offline", "moved": 0, "pulled": 0,
+                "device": _storage_device_dict(con, dev),
+                "note": f"外接盘离线({reason});未移动未删除,插回后下次自动执行。"}
+    now = time.time(); max_files = int(rule["max_batch_files"] or 100)
+    max_bytes = float(rule["max_batch_gb"] or 20) * 1024 ** 3
+    # 拉回优先:指定项目,或最近 pull_idle_days 内有更新的项目资产;
+    # pull_max_size_mb>0 时只自动拉回不大于该大小的文件。
+    real_projects = {r[0] for r in con.execute("SELECT name FROM projects")}
+    pull_by_project = {}
+    for r in con.execute(
+            "SELECT f.* FROM files f JOIN asset_locations a ON a.file_id=f.id "
+            "WHERE a.device_id=? AND f.sensitive=0 ORDER BY f.updated DESC",
+            (dev["id"],)):
+        if awm.blocked_file_row(root, r) or r["project"] not in real_projects:
+            continue
+        recent = (now - (r["updated"] or 0)) <= float(rule["pull_idle_days"]) * 86400
+        if r["project"] in rule["pull_projects"] or recent:
+            if rule["pull_max_size_mb"] and (r["size"] or 0) > rule["pull_max_size_mb"] * 1024 ** 2:
+                continue
+            pull_by_project.setdefault(r["project"], []).append(r["id"])
+    move_by_project = {}
+    for r in con.execute(
+            "SELECT f.* FROM files f LEFT JOIN asset_locations a ON a.file_id=f.id "
+            "WHERE a.file_id IS NULL AND f.sensitive=0 "
+            "AND f.status NOT IN ('丢失','重复') ORDER BY f.size DESC"):
+        if awm.blocked_file_row(root, r) or r["project"] not in real_projects:
+            continue  # 软件安装包/待归类等伪项目不自动移动,也不拖垮整批
+        if rule["projects"] and r["project"] not in rule["projects"]:
+            continue
+        if r["project"] in rule["exclude_projects"] or r["project"] in rule["pull_projects"]:
+            continue
+        idle = (now - (r["updated"] or now)) / 86400
+        if idle < float(rule["idle_days"]):
+            continue
+        if (r["size"] or 0) < float(rule["min_size_mb"]) * 1024 ** 2:
+            continue
+        move_by_project.setdefault(r["project"], []).append(r["id"])
+    plans, budget_files, budget_bytes = [], max_files, max_bytes
+    for direction, grouped in (("pull", pull_by_project), ("move", move_by_project)):
+        for project, ids in grouped.items():
+            chosen = ids[:max(0, budget_files)]
+            if not chosen:
+                continue
+            plan = _storage_plan(root, project, dev["id"], chosen, direction)
+            if not plan.get("ok"):
+                return {"ok": False, "error": plan.get("error", "自动计划失败"),
+                        "note": "已停下,未自动移动。"}
+            while plan["items"] and plan["total_bytes"] > budget_bytes:
+                chosen = chosen[:-1]
+                if not chosen:
+                    break
+                plan = _storage_plan(root, project, dev["id"], chosen, direction)
+            if plan["items"]:
+                plans.append(plan); budget_files -= plan["count"]
+                budget_bytes -= plan["total_bytes"]
+    if dry_run:
+        return {"ok": True, "mode": "dry-run", "rule": rule,
+                "plans": [{k: p[k] for k in ("direction", "project", "count",
+                                             "total_bytes", "blocked", "conflicts",
+                                             "missing", "locked", "excluded")}
+                          for p in plans],
+                "note": "只预览未移动。"}
+    results, moved, pulled, stopped = [], 0, 0, []
+    for plan in plans:
+        result = _storage_apply(root, plan, automatic=True)
+        results.append(result)
+        if not result.get("ok"):
+            stopped.append(result.get("error", "自动执行停下")); break
+        if plan["direction"] == "move":
+            moved += result["moved"]
+        else:
+            pulled += result["moved"]
+    return {"ok": not stopped, "mode": "applied", "moved": moved,
+            "pulled": pulled, "results": results, "stopped": stopped,
+            "note": ("自动执行完成并已更新护照;storage-undo 可撤销最近一批。"
+                     if not stopped else "遇到冲突/离线/空间等问题已停下,请用户处理。")}
+
+
+def storage_undo_data(root, batch=""):
+    con = awm.connect(root); ensure_schema(con)
+    if batch:
+        rows = con.execute(
+            "SELECT * FROM storage_moves WHERE batch=? AND undone=0 ORDER BY id DESC",
+            (batch,)).fetchall()
+    else:
+        latest = con.execute(
+            "SELECT batch FROM storage_moves WHERE undone=0 ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        rows = con.execute(
+            "SELECT * FROM storage_moves WHERE batch=? AND undone=0 ORDER BY id DESC",
+            (latest["batch"],)).fetchall() if latest else []
+    if not rows:
+        return {"ok": False, "error": "没有可撤销的外接盘移动批次"}
+    project, direction = rows[0]["project"], rows[0]["direction"]
+    reverse = "pull" if direction == "move" else "move"
+    plan = _storage_plan(root, project, rows[0]["device_id"],
+                         [r["file_id"] for r in rows], reverse)
+    if not plan.get("ok"):
+        return plan
+    result = _storage_apply(root, plan)
+    if result.get("ok"):
+        con = awm.connect(root); ensure_schema(con)
+        con.execute("UPDATE storage_moves SET undone=1 WHERE batch=?",
+                    (rows[0]["batch"],))
+        con.execute("UPDATE storage_moves SET undone=1 WHERE batch=?",
+                    (result["batch"],)); con.commit()
+        result["undone_batch"] = rows[0]["batch"]
+        result["note"] = "已撤销该批移动并更新护照。"
+    return result
+
+
+def _storage_plan_text(d):
+    dev = d["device"]
+    lines = [f"{'移到外接盘' if d['direction'] == 'move' else '拉回本机'}预览:"
+             f"项目{d['project']} 设备{dev['label']} {'在线' if d['online'] else '离线'}",
+             f"资产{d['count']}个共{d['total_human']} 排除{d['excluded']} "
+             f"冲突{len(d['conflicts'])} 缺失{len(d['missing'])} 锁定{len(d['locked'])}"]
+    lines += [f"  {x['name']}: {x['from']} -> {x['to']}" for x in d["items"][:20]]
+    lines += [f"  冲突:{x}" for x in d["conflicts"]]
+    lines.append(d["note"])
+    return lines
+
+
 
 
 # ---------- CLI 注册(awm.py 只加一行 register 调用) ----------
@@ -2772,6 +3494,111 @@ def register(sub):
     p.add_argument("--file", required=True, help="护照 .oph/project.json 或项目目录")
     p.add_argument("--confirm", action="store_true",
                    help="确认应用导入(不加只预览;应用前备份索引)")
+    # 单外接盘:自动规则优先,手动命令兜底
+    p = add("storage-register", "登记一块外接盘(卷标+挂载路径,写设备标记认盘)",
+            lambda r, a: storage_register_data(r, a.label, a.path, a.device_id),
+            lambda d: [f"外接盘已登记:{d['device']['label']} ID {d['device']['device_id']} "
+                       f"{'在线' if d['device']['online'] else '离线'} {d['device']['mount_path']}",
+                       d["note"]])
+    p.add_argument("--label", required=True, help="卷标/好记的名字")
+    p.add_argument("--path", required=True, help="当前挂载路径,如 /Volumes/移动硬盘")
+    p.add_argument("--device-id", default="", help="已有设备ID(护照引用时认回同一块盘)")
+    p = add("storage-list", "看外接盘在线状态与项目资产位置(本机/外接盘)",
+            lambda r, a: storage_list_data(r, a.project),
+            lambda d: [f"设备{len(d['devices'])}块 本机资产{d['local_assets']} "
+                       f"外接资产{d['external_assets']}"]
+            + [f"  {x['label']} {'在线' if x['online'] else '离线'} {x['mount_path']} "
+               f"资产{x['assets']} {x['online_reason']}" for x in d["devices"]]
+            + [f"  [{x['kind']}] {x['project']}/{x['name']} {x['current_path'] or x['warning']}"
+               for x in d["locations"][:30]] + [d["note"]])
+    p.add_argument("--project", default="", help="只看某项目资产位置")
+    for _name, _help, _fn in (
+            ("storage-move-preview", "手动移到外接盘预览(只读兜底)", storage_move_preview_data),
+            ("storage-pull-preview", "手动拉回本机预览(只读兜底)", storage_pull_preview_data)):
+        p = add(_name, _help,
+                lambda r, a, fn=_fn: fn(r, a.project, a.device, a.file),
+                _storage_plan_text)
+        p.add_argument("--project", required=True, help="项目名或别名")
+        p.add_argument("--device", default="", help="设备ID或卷标(只登记一块可省)")
+        p.add_argument("--file", action="append", default=[],
+                       help="只移指定文件ID/文件名,可重复;不填=项目全部可移资产")
+    for _name, _help, _fn in (
+            ("storage-move", "手动移到外接盘(兜底,默认预览,--confirm 执行)", storage_move_data),
+            ("storage-pull", "手动拉回本机(兜底,默认预览,--confirm 执行)", storage_pull_data)):
+        p = add(_name, _help,
+                lambda r, a, fn=_fn: fn(r, a.project, a.device, a.file, a.confirm),
+                lambda d: (_storage_plan_text(d) if d.get("mode") == "preview"
+                           else [f"已{'移到外接盘' if d['direction'] == 'move' else '拉回本机'}"
+                                 f"{d['moved']}个 批次{d.get('batch', '')}", d["note"]]))
+        p.add_argument("--project", required=True, help="项目名或别名")
+        p.add_argument("--device", default="", help="设备ID或卷标(只登记一块可省)")
+        p.add_argument("--file", action="append", default=[],
+                       help="只移指定文件ID/文件名,可重复")
+        p.add_argument("--confirm", action="store_true", help="确认执行(不加只预览)")
+    p = add("storage-auto-config", "一次设定单外接盘自动规则(之后自动移动/拉回)",
+            lambda r, a: storage_auto_config_data(
+                r, device=a.device, idle_days=a.idle_days,
+                min_size_mb=a.min_size_mb,
+                projects=[x.strip() for x in a.projects.split(",") if x.strip()] if a.projects else None,
+                exclude_projects=[x.strip() for x in a.exclude_projects.split(",") if x.strip()] if a.exclude_projects else None,
+                pull_projects=[x.strip() for x in a.pull_projects.split(",") if x.strip()] if a.pull_projects else None,
+                pull_idle_days=a.pull_idle_days,
+                pull_max_size_mb=a.pull_max_size_mb,
+                max_batch_files=a.max_batch_files, max_batch_gb=a.max_batch_gb,
+                enable=not a.disable),
+            lambda d: [f"自动规则已保存:设备{d['device']['label']} "
+                       f"{d['rule']['idle_days']}天不用且>={d['rule']['min_size_mb']}MB自动去外接盘",
+                       d["note"]])
+    p.add_argument("--device", default="", help="设备ID或卷标")
+    p.add_argument("--idle-days", type=float, default=None, help="多久不用自动移出,默认90天")
+    p.add_argument("--min-size-mb", type=float, default=None, help="多大文件自动移出,默认100MB")
+    p.add_argument("--projects", default="", help="只自动处理这些项目,逗号分隔;空=全部")
+    p.add_argument("--exclude-projects", default="", help="永不自动移出的项目,逗号分隔")
+    p.add_argument("--pull-projects", default="", help="这些项目资产自动拉回本机,逗号分隔")
+    p.add_argument("--pull-idle-days", type=float, default=None,
+                   help="最近多少天更新过的外接资产自动拉回,默认7")
+    p.add_argument("--pull-max-size-mb", type=float, default=None,
+                   help="自动拉回大小上限MB,0=不限")
+    p.add_argument("--max-batch-files", type=int, default=None, help="单批最多文件数")
+    p.add_argument("--max-batch-gb", type=float, default=None, help="单批最多GB")
+    p.add_argument("--disable", action="store_true", help="保存规则但禁用自动执行")
+    add("storage-auto-status", "看自动规则/设备在线/最近自动批次",
+        lambda r, a: storage_auto_status_data(r),
+        lambda d: [f"自动规则:{'启用' if d['rule']['enabled'] else '未启用'}"
+                   f"{'/已暂停' if d['rule']['paused'] else ''} {d['rule']}",
+                   f"设备:{d['device']}", d["note"]])
+    p = add("storage-auto-run", "按规则自动移动/拉回并汇报(可放定时任务)",
+            lambda r, a: storage_auto_run_data(r, dry_run=a.dry_run),
+            lambda d: [f"自动执行:{d['mode']} 移出{d.get('moved', 0)} 拉回{d.get('pulled', 0)}",
+                       d["note"]])
+    p.add_argument("--dry-run", action="store_true", help="只预览计划不移动")
+    add("storage-auto-pause", "暂停自动外接盘任务",
+        lambda r, a: storage_auto_pause_data(r, True), lambda d: [d["note"]])
+    add("storage-auto-resume", "恢复自动外接盘任务",
+        lambda r, a: storage_auto_pause_data(r, False), lambda d: [d["note"]])
+    p = add("storage-undo", "撤销最近一批外接盘移动(自动/手动均可)",
+            lambda r, a: storage_undo_data(r, a.batch),
+            lambda d: [f"已撤销批次{d.get('undone_batch', '')} 移回{d['moved']}个", d["note"]])
+    p.add_argument("--batch", default="", help="指定批次;空=最近一批")
+
+    import awm_personal
+    awm_personal.register_personal(sub, add)
+
+    import awm_macos
+    awm_macos.register_macos(sub, add)
+
+    import awm_space
+    awm_space.register_space(sub, add)
+
+    import awm_context
+    awm_context.register_context(sub, add)
+
+    import awm_snapshot
+    awm_snapshot.register_snapshot(sub, add)
+
+    import awm_tags
+    awm_tags.register_tags(sub, add)
+
     def _passport_validate_cmd(args):
         data = passport_validate_file(args.file)
         if data.get("ok") is False:

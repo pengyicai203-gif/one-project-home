@@ -63,7 +63,7 @@ python3 plugins/vscode/package-vsix.py               # 打包 VS Code/Cursor 扩
 
 ## 一键安装
 
-下载安装包 zip 解压后:macOS 双击 `installer/双击安装.command`,Windows 双击 `installer/install.bat`,Linux 运行 `./installer/install.sh`。只装到当前用户目录,不需要管理员密码。详见 `installer/安装说明.md`。
+双版本发布:Mac 下载 `one-project-home-<版本>-macos.zip` 解压双击 `installer/双击安装.command`;Windows 下载 `one-project-home-<版本>-windows.zip` 解压双击 `installer/install.bat`(或 PowerShell `install.ps1`)。同一核心代码,只装当前用户目录,不需要管理员密码。详见 `docs/platform-macos.md` / `docs/platform-windows.md`(含测试矩阵与 Windows 真机未验证说明)。
 
 ## 让 AI 一次性帮你配置
 
@@ -98,6 +98,13 @@ python3 awm.py relay-show ~/AI-Workspace --project 示例项目 --task task-1   
 python3 awm.py quota ~/AI-Workspace   # 额度账本:本地代办估算省token(估算,非账单)
 python3 awm.py passport-export ~/AI-Workspace --project 示例项目  # 项目护照 .oph/project.json(开放格式,敏感只计数)
 python3 awm.py passport-import-preview ~/AI-Workspace --file <护照路径>  # 导入预览只读;--confirm 才应用,冲突不覆盖
+python3 awm.py storage-register ~/AI-Workspace --label 移动硬盘 --path /Volumes/移动硬盘  # 登记单外接盘并写标记认盘
+python3 awm.py storage-auto-config ~/AI-Workspace --device 移动硬盘 --idle-days 90 --min-size-mb 100  # 一次设规则,之后自动移动/拉回
+python3 awm.py storage-auto-run ~/AI-Workspace       # 按规则自动执行并汇报(可放定时任务;--dry-run 只预览)
+python3 awm.py storage-list ~/AI-Workspace           # 设备在线状态与资产位置;离线不删索引,手动 move/pull 只作兜底
+python3 awm.py personal-config ~/AI-Workspace --language auto --scopes desktop,downloads,documents --auto on  # 个人文件分类:桌面/下载/文稿自动归类(整盘须授权)
+python3 awm.py personal-run ~/AI-Workspace           # PPT/Excel/报表自动分类(文件夹按用户语言,AI 双语索引)
+python3 awm.py personal-search ~/AI-Workspace --keyword 报表  # 中英文关键词都可查
 python3 awm.py projects ~/AI-Workspace               # 项目摘要(几行)
 python3 awm.py search ~/AI-Workspace --project 示例项目 --type 视频
 python3 awm.py search ~/AI-Workspace --keyword tracker --limit 5
@@ -330,7 +337,7 @@ keep_alive=0(按需唤醒、用完立即释放内存)、置信门默认 0.7;
 让 Claude Code / Codex 等 AI 工具开工先查索引拿少量精准结果,
 不扫硬盘、不把整个索引塞进上下文,省 token。
 
-工具(19 个):
+工具(20 个):
 
 | 工具 | 作用 |
 |---|---|
@@ -350,6 +357,7 @@ keep_alive=0(按需唤醒、用完立即释放内存)、置信门默认 0.7;
 | `prepare_feedback` | AI 代用户准备反馈/报错:本地脱敏生成预填 Issue 链接,不自动提交 |
 | `relay_create` / `relay_read` / `relay_accept` | 项目接力记录:交出方写目标/进度/下一步/文件ID,接手方读当前路径并接受;敏感自动排除,记录为非可信数据 |
 | `passport_preview` | 只读预览项目护照映射/缺失/冲突,不写文件不赋权;导入应用只能用户 CLI --confirm |
+| `storage_list` | 只读看单外接盘在线状态与资产位置;自动规则/移动拉回只能用户 CLI 设定确认 |
 
 安全边界:敏感工作区与已注入配置永不返回名称/路径/内容,只给外区/内区计数提醒;
 重复份默认排除;`fetch_file`/`configure_tool`/`get_profile` 必须凭一次性授权码
@@ -519,7 +527,7 @@ awm search <工作区> --keyword ep01 --all-versions
 **多 AI 并发锁**：改文件前先锁，锁记工具名+过期（默认 30 分钟），
 过期自动释放；已锁文件其他工具加锁/解锁/移动（classify/undo）拒绝并提示谁锁的；
 同工具重复锁=续期；只有持有者能解锁，用户本人可 `--force`。MCP 有
-`lock_file`/`unlock_file` 工具（共 19 个工具）。
+`lock_file`/`unlock_file` 工具（共 20 个工具）。
 
 ```bash
 awm lock <工作区> --file <文件ID> --tool codex --minutes 30 --note 改第3镜
@@ -559,6 +567,16 @@ macOS 默认没有 GNU `timeout`，GUI 用 Ctrl-C 手动停止。
 不含云同步与团队协作功能。
 界面另含首次导入确认(扫描方案可排除/改名/并入,确认才导入)与审计一屏
 (汇总计数+过滤,日志不记内容/字段值/密钥);待归类点选同时学习纠正规则。
+Mac 版界面另含:**磁盘空间实时监控**(本机+外接盘总容量/已用/剩余/占比,
+每 5 秒刷新,剩余低于 15% 提醒、低于 5% 严重提醒)、**外接盘自动**
+(登记、一次设定自动移出/拉回规则、预览/立即执行/暂停/撤销、生成
+launchd 定时任务)、**个人文件分类**(桌面/下载/文稿/用户目录勾选、
+文件夹语言、自动开关、预览/立即分类/撤销;整盘扫描须命令行明确授权,
+界面不开放)、**空间分析**(大文件排行、重复文件哈希比对、可清理
+缓存建议只建议不自动删、项目占用排行;勾选确认后移到废纸篓可恢复,
+永不永久删除)、**项目快照与回滚**(增量哈希只存变化、
+手动/自动快照、差异预览、确认回滚先自动备份、保留策略只建议不自动删)、**文件标签与收藏**(自动标签按类型/用途/项目/成品、手动标签双语别名、收藏常用文件、标签中英文搜索)。命令行对应 `space-analyze`/`space-trash` 与 `macos-disks`/`macos-status`/`macos-check`/
+`macos-auto-run`/`macos-launchd`,见 `docs/platform-macos.md`。
 托盘图标尚未实现。
 
 ## 更多功能(awm_ext.py)

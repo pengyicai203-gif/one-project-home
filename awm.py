@@ -77,7 +77,15 @@ def connect(root: Path) -> sqlite3.Connection:
     con = sqlite3.connect(p, timeout=10)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA busy_timeout=10000")
-    con.executescript(
+    # 表已齐时跳过建表语句:GUI 每 5 秒刷新与写操作并发时,
+    # 反复 DDL 抢写锁会 database is locked(实测点击测试复现)。
+    _tables = {r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    _need_ddl = not {"projects", "files", "moves", "grants", "fill_requests",
+                     "locks", "grant_requests", "standing_grants",
+                     "injected_configs", "archive_entries", "changes"} <= _tables
+    if _need_ddl:
+        con.executescript(
         """
         CREATE TABLE IF NOT EXISTS projects(
             id TEXT PRIMARY KEY, name TEXT UNIQUE, aliases TEXT, keywords TEXT, created REAL);
@@ -2518,9 +2526,16 @@ def cmd_sync(args):
     updated = lost = added = 0
     known_hashes = set()
     claimed = set()
+    _has_locations = con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='asset_locations'"
+    ).fetchone() is not None
+    _external_ids = ({r[0] for r in con.execute(
+        "SELECT file_id FROM asset_locations")} if _has_locations else set())
     for r in con.execute("SELECT * FROM files").fetchall():
         known_hashes.add(r["hash"])
         cur = root / r["path"]
+        if r["id"] in _external_ids and not cur.exists():
+            continue  # 外接盘资产:本机缺失是正常状态,离线也不标丢失不删索引
         # 敏感文件若被手动挪出保险箱,sync 立即移回内区(最安全),不读内容不算哈希
         if r["sensitive"] and cur.exists() and Path(r["path"]).parts[0] != SENSITIVE_DIR:
             dest = unique_dest(ensure_vault(root) / VAULT_INNER / cur.name)
@@ -5127,8 +5142,16 @@ def doctor_data(root: Path, con):
         add("目录结构", "ok", "项目区/待归类/安装包/重复/敏感外区内区齐全")
 
     rows = con.execute("SELECT * FROM files WHERE status!='丢失'").fetchall()
+    # 外接盘资产本机缺失是正常状态(与 sync 同口径),不算失效路径
+    _has_loc = con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='asset_locations'"
+    ).fetchone() is not None
+    _external_ids = ({r[0] for r in con.execute(
+        "SELECT file_id FROM asset_locations")} if _has_loc else set())
     # 2. 索引路径失效(普通文件列路径;敏感只计数)
-    missing = [r for r in rows if not r["sensitive"] and not (root / r["path"]).exists()]
+    missing = [r for r in rows if not r["sensitive"]
+               and r["id"] not in _external_ids
+               and not (root / r["path"]).exists()]
     missing_sensitive = sum(1 for r in rows if r["sensitive"] and not (root / r["path"]).exists())
     if missing or missing_sensitive:
         detail = f"{len(missing)} 个普通文件索引路径找不到文件"
@@ -5142,7 +5165,10 @@ def doctor_data(root: Path, con):
             "文件可能被手动移动/删除:先运行 awm sync 按内容找回并更新路径;"
             "sync 后仍丢失的,确认是否已删除。")
     else:
-        add("失效路径", "ok", f"索引中 {len(rows)} 个文件路径全部存在")
+        ext_note = (f";其中 {len(_external_ids)} 个在外接盘上,本机缺失属正常"
+                    if _external_ids else "")
+        add("失效路径", "ok",
+            f"索引中 {len(rows)} 个文件路径全部存在{ext_note}")
 
     # 3. 磁盘上有、索引没登记 + 敏感文件误放工作区(只计数不报名称)
     indexed_paths = {r["path"] for r in rows}
@@ -5152,6 +5178,8 @@ def doctor_data(root: Path, con):
         if not base_dir.exists():
             continue
         for p in base_dir.rglob("*"):
+            if ".oph" in p.relative_to(root).parts:
+                continue  # 项目护照等内部文件,不算未登记(与 sync 同口径)
             if any(is_bundle(Path(part)) for part in p.relative_to(root).parts[:-1]):
                 continue  # 应用包内部不展开、不计敏感误报
             if p.is_dir() and is_bundle(p):
@@ -5832,7 +5860,11 @@ def import_scan_data(root: Path, src_dir: Path):
             key = e["top"] or "(散文件)"
         c = candidates.setdefault(key, {"name": key, "files": 0, "bytes": 0,
                                         "sensitive": 0, "duplicates": 0,
-                                        "bundles": 0, "bundle_internal_files": 0})
+                                        "bundles": 0, "bundle_internal_files": 0,
+                                        "sample_files": []})
+        # 给用户看的示例文件名(敏感永不列名,最多 5 个)
+        if not e["sensitive"] and len(c["sample_files"]) < 5:
+            c["sample_files"].append(str(e["rel"]))
         c["files"] += 1
         c["bytes"] += e["size"]
         c["sensitive"] += 1 if e["sensitive"] else 0
