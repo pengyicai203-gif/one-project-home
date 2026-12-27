@@ -16,6 +16,8 @@ for _s in (sys.stdout, sys.stderr):  # Windows cp1252 控制台中文 print 防�
     except Exception:
         pass
 HERE = Path(__file__).parent
+sys.path.insert(0, str(HERE))
+import awm  # noqa: E402  平台权限判断(POSIX 权限位 / Windows ACL)
 AWM = [sys.executable, str(HERE / "awm.py")]
 DEMO = HERE / "demo-workspace"
 DOWNLOADS = HERE / "demo-downloads"
@@ -45,6 +47,16 @@ def run_fail(*args):
     return r.stdout + r.stderr
 
 
+def assert_restricted(path, posix_mode, label):
+    """POSIX 断言 700/600;Windows 无权限位(st_mode 显示 777 是假象),
+    改断言 NTFS ACL 已收紧(无 Everyone/Users 等广泛主体),不放松安全。"""
+    if os.name == "nt":
+        assert awm.path_is_restricted(path), f"{label} Windows ACL 应只给当前用户等,实际过宽"
+    else:
+        mode = stat.S_IMODE(Path(path).stat().st_mode)
+        assert mode == posix_mode, f"{label} 权限应为{oct(posix_mode)},实际{oct(mode)}"
+
+
 def main():
     for d in (DEMO, DOWNLOADS):
         if d.exists():
@@ -56,9 +68,9 @@ def main():
     vault = DEMO / "敏感工作区"
     assert (vault / "外区").is_dir() and (vault / "内区").is_dir(), "敏感工作区未分层"
     for d in (vault, vault / "外区", vault / "内区"):
-        mode = stat.S_IMODE(d.stat().st_mode)
-        assert mode == 0o700, f"{d.name} 权限应为700,实际{oct(mode)}"
-    print("敏感工作区已分层: 外区(可授权)/内区(绝密),权限均为 0o700")
+        assert_restricted(d, 0o700, d.name)
+    print("敏感工作区已分层: 外区(可授权)/内区(绝密),"
+          + ("Windows NTFS ACL 已收紧" if os.name == "nt" else "权限均为 0o700"))
     for rf in ("AGENTS.md", ".ai-workspace-rules.json"):
         assert (DEMO / rf).is_file(), f"规则文件未生成: {rf}"
     assert "禁止进入" in (DEMO / "AGENTS.md").read_text(encoding="utf-8")
@@ -199,8 +211,8 @@ def main():
     env_file = DEMO / "projects" / "数字商品" / "下载归档" / ".env"
     env_text = env_file.read_text(encoding="utf-8")
     assert fake_key in env_text and "DEMOAI_API_KEY=" in env_text, ".env 未注入配置"
-    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600, ".env 权限应为600"
-    print("configure 成功: 输出无密钥、.env 含配置且权限600: OK")
+    assert_restricted(env_file, 0o600, ".env")
+    print("configure 成功: 输出无密钥、.env 含配置且权限已收紧: OK")
     # 二次使用拒绝(一次性)
     run_fail("configure", DEMO, code2, "--tool", "new-ai-tool",
              "--provider", "demoai", "--project", "数字商品")
@@ -297,12 +309,12 @@ def main():
     assert del_data["status"] == "delivered" and del_data["channel"] == "tool-vault", del_data
     pkg = Path(del_data["import_path"])
     assert pkg.is_file() and pkg.parent == import_dir
-    assert stat.S_IMODE(pkg.stat().st_mode) == 0o600, "导入包权限应为600"
+    assert_restricted(pkg, 0o600, "导入包")
     pkg_data = _json.loads(pkg.read_text(encoding="utf-8"))
     assert pkg_data["site"] == "demo.example.invalid"
     assert pkg_data["username"] == "demo@example.invalid"
     assert pkg_data["password"] == fake_pw, "导入包未含凭据(模拟保险箱导入)"
-    print("tool-vault 交付成功: 输出无密码/账号、导入包含凭据且权限600: OK")
+    print("tool-vault 交付成功: 输出无密码/账号、导入包含凭据且权限已收紧: OK")
     # 二次使用同一授权码拒绝(一次性)
     run_fail("deliver", DEMO, code6, "--tool", "vault-ai",
              "--purpose", "登录某平台", "--site", "demo.example.invalid",

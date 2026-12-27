@@ -137,6 +137,11 @@ def sanitize_filename(name, max_len=200):
 
 
 def ensure_schema(con):
+    _t = {r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    if {"personal_config", "personal_files", "personal_moves",
+            "personal_seen"} <= _t:
+        return  # 表已齐不重复 DDL,避免并发抢写锁
     con.executescript(
         """
         CREATE TABLE IF NOT EXISTS personal_config(
@@ -149,6 +154,8 @@ def ensure_schema(con):
         CREATE TABLE IF NOT EXISTS personal_moves(
             id INTEGER PRIMARY KEY AUTOINCREMENT, batch TEXT, file_id TEXT,
             from_path TEXT, to_path TEXT, undone INTEGER DEFAULT 0, ts REAL);
+        CREATE TABLE IF NOT EXISTS personal_seen(
+            path TEXT PRIMARY KEY, size INTEGER, mtime REAL, hash TEXT);
         """)
     con.execute("INSERT OR IGNORE INTO personal_config(id) VALUES(1)")
     # 旧库迁移:多来源/范围/限深限量/整盘授权
@@ -420,8 +427,21 @@ def _plan(root: Path, src=None, roots=None):
             dest_dir = dest_dir / project
         dest_name = sanitize_filename(p.name)
         dest = dest_dir / dest_name
-        h = _sha(p)
+        # 哈希缓存:重复文件留在源目录时,定时自动每轮不再重算哈希
+        _st = p.stat()
+        _seen = con.execute(
+            "SELECT hash FROM personal_seen WHERE path=? AND size=?"
+            " AND mtime=?", (str(p), _st.st_size, _st.st_mtime)).fetchone()
+        if _seen:
+            h = _seen["hash"]
+        else:
+            h = _sha(p)
+            con.execute(
+                "INSERT OR REPLACE INTO personal_seen VALUES(?,?,?,?)",
+                (str(p), _st.st_size, _st.st_mtime, h))
         action = "duplicate" if h in known_hashes else "move"
+        if action == "move":
+            known_hashes.add(h)  # 同批相同内容也算重复,否则索引按哈希互相覆盖
         if dest.exists() and action == "move":
             try:
                 if _sha(dest) == h:
@@ -442,6 +462,7 @@ def _plan(root: Path, src=None, roots=None):
             "folder_en": "/".join([ROOT_NAME["en"], TYPES[type_code][1],
                                    PURPOSES[purpose][1], period]),
         })
+    con.commit()  # 哈希缓存落盘并释放写锁,否则调用方写入被锁
     return cfg, lang, items, skipped, scan_stats
 
 
@@ -567,18 +588,29 @@ def _export_index(root: Path, con):
     return data
 
 
-def _unique_dest_ci(dest: Path):
-    """大小写不敏感判重(APFS/NTFS 默认):Report.xlsx 与 report.xlsx 视为冲突。"""
-    if not dest.parent.is_dir():
-        return dest
-    existing = {p.name.lower() for p in dest.parent.iterdir()}
+def _unique_dest_ci(dest: Path, cache=None):
+    """大小写不敏感判重(APFS/NTFS 默认):Report.xlsx 与 report.xlsx 视为冲突。
+    cache 按目录缓存已有名并随落位更新,避免大批文件逐个扫目录平方级变慢。"""
+    if cache is not None and str(dest.parent) in cache:
+        existing = cache[str(dest.parent)]
+    elif not dest.parent.is_dir():
+        existing = set()
+        if cache is not None:
+            cache[str(dest.parent)] = existing
+    else:
+        existing = {p.name.lower() for p in dest.parent.iterdir()}
+        if cache is not None:
+            cache[str(dest.parent)] = existing
     if dest.name.lower() not in existing:
+        existing.add(dest.name.lower())
         return dest
     stem, suffix = dest.stem, dest.suffix
     i = 2
     while f"{stem}-{i}{suffix}".lower() in existing:
         i += 1
-    return dest.with_name(f"{stem}-{i}{suffix}")
+    out = dest.with_name(f"{stem}-{i}{suffix}")
+    existing.add(out.name.lower())
+    return out
 
 
 def personal_run_data(root, source=""):
@@ -595,11 +627,12 @@ def personal_run_data(root, source=""):
     _cfg, lang, items, skipped, scan = _plan(root, roots=roots)
     batch = uuid.uuid4().hex[:8]
     moved, dupes, failed = [], 0, []
+    _dest_cache = {}
     for it in items:
         if it["action"] == "duplicate":
             dupes += 1
             continue
-        dest = _unique_dest_ci(Path(it["to"]))
+        dest = _unique_dest_ci(Path(it["to"]), _dest_cache)
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(it["from"], dest)
@@ -609,8 +642,9 @@ def personal_run_data(root, source=""):
         except Exception as e:  # 单文件失败不拖垮整批,如实汇报
             failed.append({"name": it["name"], "error": str(e)})
             continue
-        fid = it["hash"][:12]
         rel = str(dest.relative_to(root))
+        # ID 含路径:相同内容不同文件不互相覆盖索引
+        fid = hashlib.sha256((it["hash"] + "|" + rel).encode()).hexdigest()[:12]
         con.execute(
             "INSERT OR REPLACE INTO personal_files VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (fid, dest.name, rel, it["type_code"], it["purpose_code"],
@@ -635,7 +669,15 @@ def personal_search_data(root, keyword, limit=20):
     ensure_schema(con)
     kw = keyword.lower()
     out = []
-    for r in con.execute("SELECT * FROM personal_files ORDER BY updated DESC"):
+    # SQL 先过滤再逐行核对,万级索引不全表进 Python
+    like = "%" + kw.replace("%", "").replace("_", "") + "%"
+    for r in con.execute(
+            "SELECT * FROM personal_files WHERE lower(name) LIKE ?"
+            " OR lower(path) LIKE ? OR lower(type_code) LIKE ?"
+            " OR lower(purpose_code) LIKE ? OR lower(COALESCE(project,''))"
+            " LIKE ? OR lower(COALESCE(aliases,'')) LIKE ?"
+            " ORDER BY updated DESC",
+            (like, like, like, like, like, like)):
         aliases = json.loads(r["aliases"] or "[]")
         hay = " ".join([r["name"], r["path"], r["type_code"],
                         r["purpose_code"], r["project"] or ""] + aliases).lower()

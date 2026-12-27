@@ -97,7 +97,12 @@ def main():
         # 6. doctor 检出:失效路径 + 敏感误放 + 权限过宽(只计数不泄露名称)
         (root / "projects" / "阿福" / "下载归档" / "afu-ep01 (1).mp4").unlink()  # 保留份
         (root / "projects" / "阿福" / "my-password-note.txt").write_text("FAKE", encoding="utf-8")
-        os.chmod(root / "敏感工作区" / "内区", 0o755)
+        if os.name == "nt":  # Windows 无 POSIX 位:给 Everyone 读执行制造 ACL 过宽
+            subprocess.run(["icacls", str(root / "敏感工作区" / "内区"),
+                            "/grant", "*S-1-1-0:(OI)(CI)RX", "/q"],
+                           capture_output=True, check=False)
+        else:
+            os.chmod(root / "敏感工作区" / "内区", 0o755)
         doc2 = json.loads(run("doctor", root, "--json", expect=1).stdout)
         assert not doc2["healthy"] and doc2["summary"]["error"] >= 2
         by_name = {c["name"]: c for c in doc2["checks"]}

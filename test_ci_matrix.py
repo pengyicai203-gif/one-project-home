@@ -105,6 +105,16 @@ def main():
         assert r.returncode == 0, r.stderr
         assert "tools" in r.stdout, r.stdout[:500]
         print("MCP stdio 中文环境 tools/list: OK")
+        # 7. 敏感权限平台正确:POSIX 700/600;Windows 无权限位(st_mode 显示
+        # 777 是假象)必须 NTFS ACL 收紧,不能跳过也不能误报过宽
+        import awm
+        vault = root / "敏感工作区"
+        for d in (vault, vault / "外区", vault / "内区"):
+            assert awm.path_is_restricted(d), f"{d} 权限未收紧(平台={sys.platform})"
+        doc = json.loads(run("doctor", root, "--json").stdout)
+        perm = [c for c in doc["checks"] if c["name"] == "权限"][0]
+        assert perm["status"] == "ok", perm
+        print(f"敏感权限收紧(POSIX 位/Windows ACL)+doctor 不误报: OK(平台={sys.platform})")
     print("test_ci_matrix 全部通过")
 
 

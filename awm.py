@@ -43,6 +43,90 @@ def ensure_utf8_stdio():
         except Exception:
             pass
 
+
+# ---------- 跨平台敏感路径权限 ----------
+# POSIX 用 700/600 权限位;Windows 无 POSIX 权限位(st_mode 常显示 777),
+# 必须用 NTFS ACL:去掉继承,只给当前用户 + SYSTEM + 本机管理员完全控制。
+# 不能因 Windows 显示 777 就跳过保护,也不能把 777 当真实可访问范围。
+_WINDOWS_USER_SID = None
+_RESTRICTED_CACHE = set()
+
+
+def _windows_current_user_sid():
+    global _WINDOWS_USER_SID
+    if _WINDOWS_USER_SID:
+        return _WINDOWS_USER_SID
+    try:
+        r = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"],
+                           capture_output=True, text=True, timeout=10)
+        m = re.search(r"S-1-[0-9-]+", r.stdout or "")
+        if r.returncode == 0 and m:
+            _WINDOWS_USER_SID = m.group(0)
+            return _WINDOWS_USER_SID
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def restrict_path(path, directory=False):
+    """收紧敏感文件/目录:POSIX 600/700;Windows NTFS ACL 仅当前用户等。
+
+    返回是否成功。Windows 上 os.chmod 只影响只读位,不能代替 ACL。
+    """
+    path = Path(path)
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o700 if directory else 0o600)
+            return True
+        except OSError:
+            return False
+    try:
+        cache_key = (str(path.resolve()), path.stat().st_ino)
+    except OSError:
+        cache_key = None
+    if cache_key in _RESTRICTED_CACHE:
+        return True
+    sid = _windows_current_user_sid()
+    if not sid:
+        return False
+    suffix = "(OI)(CI)F" if directory else "F"
+    grants = [f"*{sid}:{suffix}", f"*S-1-5-18:{suffix}",
+              f"*S-1-5-32-544:{suffix}"]  # 当前用户、SYSTEM、本机管理员
+    try:
+        r = subprocess.run(
+            ["icacls", str(path), "/inheritance:r",
+             *[x for g in grants for x in ("/grant:r", g)], "/q"],
+            capture_output=True, text=True, timeout=30)
+        if r.returncode == 0 and cache_key:
+            _RESTRICTED_CACHE.add(cache_key)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def path_is_restricted(path):
+    """敏感路径是否已收紧。POSIX 查组/其他权限位;Windows 查 ACL 广泛主体。
+
+    Windows ACL 读取失败时返回 False(宁可 doctor 报警,不假装安全)。
+    """
+    path = Path(path)
+    if os.name != "nt":
+        try:
+            return not (path.stat().st_mode & 0o077)
+        except OSError:
+            return False
+    try:
+        r = subprocess.run(["icacls", str(path)], capture_output=True,
+                           text=True, errors="replace", timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if r.returncode != 0:
+        return False
+    out = (r.stdout or "") + (r.stderr or "")
+    broad = ("Everyone", "BUILTIN\\Users", "NT AUTHORITY\\Authenticated Users",
+             "S-1-1-0", "S-1-5-32-545", "S-1-5-11")
+    return not any(b.lower() in out.lower() for b in broad)
+
 PROJECT_SUBDIRS = ["素材", "制作文件", "成品", "文档", "下载归档", "归档"]
 TYPE_BY_EXT = {
     ".mp4": "视频", ".mov": "视频", ".mkv": "视频", ".webm": "视频",
@@ -146,9 +230,9 @@ def connect(root: Path) -> sqlite3.Connection:
     )
     # 索引库含授权哈希等元数据:目录 700、库文件 600(Windows 上尽量而为)
     try:
-        os.chmod(p.parent, 0o700)
+        restrict_path(p.parent, directory=True)
         if p.exists():
-            os.chmod(p, 0o600)
+            restrict_path(p)
     except OSError:
         pass
     cols = [r[1] for r in con.execute("PRAGMA table_info(files)")]
@@ -216,7 +300,7 @@ def ensure_vault(root: Path) -> Path:
     for d in (vault, vault / VAULT_OUTER, vault / VAULT_INNER):
         d.mkdir(parents=True, exist_ok=True)
         try:
-            os.chmod(d, 0o700)
+            restrict_path(d, directory=True)
         except OSError:
             pass
     return vault
@@ -233,7 +317,7 @@ def audit(root: Path, action: str, file_label: str, tool: str, result: str):
     with open(log, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     try:
-        os.chmod(log, 0o600)
+        restrict_path(log)
     except OSError:
         pass
 
@@ -264,7 +348,7 @@ def record_change(con, root, kind, file_id="", name="", project="", path="", det
                  "kind": kind, "file_id": file_id, "name": name,
                  "project": project, "path": path, "detail": detail},
                 ensure_ascii=False) + "\n")
-        os.chmod(log, 0o600)
+        restrict_path(log)
     except OSError:
         pass
     return seq
@@ -661,7 +745,7 @@ def write_text_secure(dest: Path, text: str):
     finally:
         os.close(fd)
     try:
-        os.chmod(dest, 0o600)
+        restrict_path(dest)
     except OSError:
         pass
 
@@ -2086,7 +2170,7 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
     dest_dir.mkdir(parents=True, exist_ok=True)
     if sensitive:
         try:
-            os.chmod(dest_dir, 0o700)
+            restrict_path(dest_dir, directory=True)
         except OSError:
             pass
     dest = unique_dest(dest_dir / p.name)
@@ -2094,7 +2178,7 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
     shutil.move(str(p), str(dest))
     if sensitive:
         try:
-            os.chmod(dest, 0o600)
+            restrict_path(dest)
         except OSError:
             pass
     rel = str(dest.relative_to(root))
@@ -2587,7 +2671,7 @@ def cmd_sync(args):
             dest = unique_dest(ensure_vault(root) / VAULT_INNER / cur.name)
             shutil.move(str(cur), str(dest))
             try:
-                os.chmod(dest, 0o600)
+                restrict_path(dest)
             except OSError:
                 pass
             con.execute("UPDATE files SET path=?, name=?, project='', vault_zone=?, updated=? WHERE id=?",
@@ -2652,7 +2736,7 @@ def cmd_sync(args):
                 size = p.stat().st_size
                 shutil.move(str(p), str(dest))
                 try:
-                    os.chmod(dest, 0o600)
+                    restrict_path(dest)
                 except OSError:
                     pass
                 con.execute(
@@ -2707,7 +2791,7 @@ def cmd_vault_put(args):
     dest = unique_dest(vault / zone / src.name)
     shutil.move(str(src), str(dest))
     try:
-        os.chmod(dest, 0o600)
+        restrict_path(dest)
     except OSError:
         pass
     fid = uuid.uuid4().hex[:12]
@@ -2859,7 +2943,7 @@ def cmd_fetch(args):
         return deny("授权码已使用/已失效", label)
     shutil.copy2(str(src), str(dest))
     try:
-        os.chmod(dest, 0o600)
+        restrict_path(dest)
     except OSError:
         pass
     audit(root, "fetch", label, args.tool, "ok")
@@ -3037,7 +3121,7 @@ def cmd_configure(args):
                 kept.append(line)
         write_text_secure(dest, "\n".join(kept + list(new_lines.values())) + "\n")
     try:
-        os.chmod(dest, 0o600)
+        restrict_path(dest)
     except OSError:
         pass
     # 登记注入文件:search/get_file/MCP 读取拦截清单从此包含它
@@ -3546,7 +3630,7 @@ class ToolVaultAdapter:
             dest_dir.mkdir(parents=True, exist_ok=True)
             if not existed:
                 try:
-                    os.chmod(dest_dir, 0o700)
+                    restrict_path(dest_dir, directory=True)
                 except OSError:
                     pass
             stamp = time.strftime("%Y%m%d%H%M%S", time.localtime())
@@ -3566,7 +3650,7 @@ class ToolVaultAdapter:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
             try:
-                os.chmod(dest, 0o600)
+                restrict_path(dest)
             except OSError:
                 pass
         except OSError:
@@ -3908,6 +3992,9 @@ def is_blocked_read_path(root: Path, path) -> bool:
         return False
 
 
+_INJECTED_CACHE = {}
+
+
 def blocked_file_row(root: Path, row) -> bool:
     """索引行是否应从 AI 查询结果中拦截(敏感/注入配置/敏感形态名)。"""
     if row is None:
@@ -3920,10 +4007,19 @@ def blocked_file_row(root: Path, row) -> bool:
     if SENSITIVE_DIR in parts or ".index" in parts or ".oph" in parts:
         return True
     try:
-        con = connect(root)
-        abs_path = str((root / row["path"]).resolve())
-        return con.execute("SELECT path FROM injected_configs WHERE path=?",
-                           (abs_path,)).fetchone() is not None
+        # 注入配置路径集缓存 10 秒:逐行新开连接查表,万级文件时极慢(压力实测)
+        now = time.time()
+        cached = _INJECTED_CACHE.get(str(root))
+        if not cached or now - cached[0] > 10:
+            con = connect(root)
+            paths = {r[0] for r in con.execute(
+                "SELECT path FROM injected_configs")}
+            _INJECTED_CACHE[str(root)] = (now, paths)
+        else:
+            paths = cached[1]
+        if not paths:
+            return False
+        return str((root / row["path"]).resolve()) in paths
     except Exception:
         return False
 
@@ -3936,6 +4032,7 @@ def register_injected_config(root: Path, path: Path, provider="", tool="",
         " VALUES(?,?,?,?,?)",
         (str(Path(path).resolve()), provider, tool, kind, time.time()))
     con.commit()
+    _INJECTED_CACHE.pop(str(root), None)
 
 
 # ---- 内容密钥形态扫描(本地正则,只标记不记值不外发) --------------------------
@@ -4193,7 +4290,7 @@ def vault_encrypt_file(src: Path, dest: Path, password: str) -> dict:
             out.flush()
             os.fsync(out.fileno())
         try:
-            os.chmod(tmp_name, 0o600)
+            restrict_path(tmp_name)
         except OSError:
             pass
         os.replace(tmp_name, dest)
@@ -4301,7 +4398,7 @@ def vault_decrypt_file(src: Path, dest_dir: Path, password: str,
             safe_name = "decrypted"
         dest = unique_dest(dest_dir / safe_name)
         try:
-            os.chmod(tmp_name, 0o600)
+            restrict_path(tmp_name)
         except OSError:
             pass
         os.replace(tmp_name, dest)
@@ -4459,7 +4556,7 @@ def cmd_vault_decrypt(args):
     password = ""
     dest = Path(result["path"])
     try:
-        os.chmod(dest, 0o600)
+        restrict_path(dest)
     except OSError:
         pass
     keep = bool(getattr(args, "keep_encrypted", False))
@@ -5263,13 +5360,13 @@ def doctor_data(root: Path, con):
     wide = []
     for d in (root / SENSITIVE_DIR, root / SENSITIVE_DIR / VAULT_OUTER,
               root / SENSITIVE_DIR / VAULT_INNER):
-        if d.is_dir() and (d.stat().st_mode & 0o077):
+        if d.is_dir() and not path_is_restricted(d):
             wide.append(f"{d.relative_to(root)} 目录权限过宽(应为700)")
     wide_vault_files = 0
     vault = root / SENSITIVE_DIR
     if vault.is_dir():
         for p in vault.rglob("*"):
-            if p.is_file() and (p.stat().st_mode & 0o077):
+            if p.is_file() and not path_is_restricted(p):
                 wide_vault_files += 1
     if wide_vault_files:
         wide.append(f"敏感工作区内 {wide_vault_files} 个文件权限过宽(应为600,不显示名称)")
@@ -5279,16 +5376,16 @@ def doctor_data(root: Path, con):
         if base_dir.exists():
             for p in base_dir.rglob("*"):
                 if p.is_file() and p.name in (".env", "tool-config.json") \
-                        and (p.stat().st_mode & 0o077):
+                        and not path_is_restricted(p):
                     wide_configs += 1
     if wide_configs:
         wide.append(f"{wide_configs} 个配置文件(.env/tool-config.json)权限过宽(应为600)")
     if wide:
         add("权限", "warn", "；".join(wide),
-            "macOS/Linux 可运行 chmod 700 敏感工作区目录、chmod 600 相关文件;"
-            "或重新运行 awm init 收紧保险箱目录权限。")
+            "重新运行 awm init 收紧保险箱权限(macOS/Linux 用 700/600,"
+            "Windows 用 NTFS ACL 只给当前用户/SYSTEM/管理员)。")
     else:
-        add("权限", "ok", "敏感工作区目录700、文件与配置文件600,无过宽")
+        add("权限", "ok", "敏感工作区权限已收紧(POSIX 700/600 或 Windows NTFS ACL),无过宽")
 
     # 5. 过期未清理的授权
     expired = con.execute(
@@ -5313,11 +5410,11 @@ def doctor_data(root: Path, con):
     injected = con.execute("SELECT path FROM injected_configs").fetchall()
     wide_injected = sum(1 for r in injected
                         if Path(r["path"]).is_file()
-                        and (Path(r["path"]).stat().st_mode & 0o077))
+                        and not path_is_restricted(Path(r["path"])))
     if wide_injected:
         add("注入配置", "warn",
             f"{wide_injected} 个已注入配置文件权限过宽(应为600,已登记读取拦截)",
-            "chmod 600 这些文件;AI 查询不会返回它们,但本机其他用户可能读到。")
+            "重新运行相关配置命令收紧权限;AI 查询不会返回它们,但本机其他用户可能读到。")
     else:
         add("注入配置", "ok",
             f"已登记 {len(injected)} 个注入配置文件,读取拦截生效,权限无过宽")
@@ -6068,7 +6165,7 @@ def cmd_import_apply(args):
             shutil.copy2(str(p), str(dest))
         if e["sensitive"]:
             try:
-                os.chmod(dest, 0o600)
+                restrict_path(dest)
             except OSError:
                 pass
         fid = uuid.uuid4().hex[:12]

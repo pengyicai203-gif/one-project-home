@@ -35,6 +35,10 @@ for _code, (_zh, _en) in KNOWN.items():
 
 
 def ensure_schema(con):
+    _t = {r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    if {"file_tags", "favorites"} <= _t:
+        return  # 表已齐不重复 DDL,避免并发抢写锁
     con.executescript(
         """
         CREATE TABLE IF NOT EXISTS file_tags(
@@ -151,20 +155,32 @@ def tag_auto_data(root, project=""):
         params.append(project)
     rows = [r for r in con.execute(sql, params)
             if not awm.blocked_file_row(root, r)]
-    ids = [r["id"] for r in rows]
-    if ids:
-        con.execute(
-            "DELETE FROM file_tags WHERE source='auto' AND file_id IN (%s)"
-            % ",".join("?" * len(ids)), ids)
-    added = 0
+    # 增量刷新:与现有自动标签比对,只写变化的文件。
+    # 旧版每轮全删全插,定时自动跑时万级文件反复写库(压力测试实测)。
+    existing = {}
+    for t in con.execute(
+            "SELECT file_id,tag_code,tag_zh,tag_en FROM file_tags"
+            " WHERE source='auto'"):
+        existing.setdefault(t["file_id"], set()).add(
+            (t["tag_code"], t["tag_zh"], t["tag_en"]))
     now = time.time()
+    to_delete, to_insert, added = [], [], 0
     for r in rows:
-        for code, zh, en in _auto_tags_for(r):
-            cur = con.execute(
-                "INSERT OR IGNORE INTO file_tags"
-                "(file_id,tag_code,tag_zh,tag_en,source,created)"
-                " VALUES(?,?,?,?, 'auto',?)", (r["id"], code, zh, en, now))
-            added += cur.rowcount
+        want = set(_auto_tags_for(r))
+        added += len(want)
+        if existing.get(r["id"], set()) == want:
+            continue
+        to_delete.append((r["id"],))
+        to_insert += [(r["id"], c, zh, en, now) for c, zh, en in want]
+    if to_delete:
+        con.executemany(
+            "DELETE FROM file_tags WHERE source='auto' AND file_id=?",
+            to_delete)
+    if to_insert:
+        con.executemany(
+            "INSERT OR IGNORE INTO file_tags"
+            "(file_id,tag_code,tag_zh,tag_en,source,created)"
+            " VALUES(?,?,?,?, 'auto',?)", to_insert)
     con.commit()
     return {"ok": True, "files": len(rows), "auto_tags": added,
             "note": "自动标签已按类型/用途/项目/成品刷新;手动标签未动。"}

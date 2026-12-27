@@ -96,6 +96,16 @@ def ensure_schema(con):
     """幂等补 B 功能的列与表(不改 awm.connect,避免与安全部分改动冲突)。"""
     if any(c is con for c in _SCHEMA_DONE):
         return
+    _t = {r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    if {"correction_rules", "source_pending", "path_history",
+            "relay_records", "quota_events", "storage_devices",
+            "asset_locations", "storage_auto_rules",
+            "storage_moves"} <= _t:
+        _fc = [r[1] for r in con.execute("PRAGMA table_info(files)")]
+        if "cold_archive" in _fc:
+            _SCHEMA_DONE.append(con)
+            return  # 表列已齐不重复 DDL,避免并发抢写锁
     fcols = [r[1] for r in con.execute("PRAGMA table_info(files)")]
     for col, ddl in (
             ("source_url", "TEXT DEFAULT ''"), ("source_platform", "TEXT DEFAULT ''"),
@@ -1499,7 +1509,7 @@ def import_apply_decisions(root: Path, source_dir, mode: str = "copy",
             shutil.copy2(str(p), str(dest))
         if e["sensitive"]:
             try:
-                os.chmod(dest, 0o600)
+                awm.restrict_path(dest)
             except OSError:
                 pass
         fid = uuid.uuid4().hex[:12]
@@ -2801,15 +2811,17 @@ def _storage_apply(root, plan, automatic=False):
                 "project": plan["project"], "moved": 0, "excluded": plan["excluded"],
                 "note": "没有可移动资产(敏感/已在目标位置的已排除计数)。"}
     batch = "storage-" + uuid.uuid4().hex[:12]
-    db_backup = _storage_backup_db(root, plan["direction"])
     passport_path = root / "projects" / plan["project"] / PASSPORT_DIR / PASSPORT_FILE
     passport_backup = ""
-    if passport_path.is_file():
-        bak = passport_path.with_name(
-            f"{PASSPORT_FILE}.bak-{time.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:4]}")
-        shutil.copy2(passport_path, bak); passport_backup = str(bak)
     copied, deleted = [], []
+    db_backup = None
     try:
+        # 备份也在保护内:移动前拔盘/空间不足不能未捕获崩溃
+        db_backup = _storage_backup_db(root, plan["direction"])
+        if passport_path.is_file():
+            bak = passport_path.with_name(
+                f"{PASSPORT_FILE}.bak-{time.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:4]}")
+            shutil.copy2(passport_path, bak); passport_backup = str(bak)
         for item in plan["items"]:
             src, dest = Path(item["from"]), Path(item["to"])
             if src.is_symlink() or not src.is_file():
@@ -2881,13 +2893,15 @@ def _storage_apply(root, plan, automatic=False):
             except OSError as re_:
                 rollback_errors.append(str(re_))
         try:
-            shutil.copy2(db_backup, awm.db_path(root))
+            if db_backup is not None:
+                shutil.copy2(db_backup, awm.db_path(root))
             if passport_backup:
                 shutil.copy2(passport_backup, passport_path)
         except OSError as re_:
             rollback_errors.append(str(re_))
         return {"ok": False, "error": f"移动失败已回滚:{e}",
-                "rollback_errors": rollback_errors, "backup": str(db_backup),
+                "rollback_errors": rollback_errors,
+                "backup": str(db_backup) if db_backup else "",
                 "batch": batch}
     awm.audit(root, "storage-" + plan["direction"], plan["project"],
               "auto" if automatic else "user", f"{len(copied)} files batch={batch}")
