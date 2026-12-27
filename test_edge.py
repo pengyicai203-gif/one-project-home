@@ -12,22 +12,39 @@ def run(*a,**k):
     k.setdefault("timeout",120)  # 单命令超时由 subprocess.run 自动杀子进程
     return subprocess.run(AWM+list(a),capture_output=True,text=True,**k)
 def communicate_all(ps,timeout=180):
-    """并发子进程总时限等待;超时杀全部并带输出报错(CI#40:旧版
-    communicate 超时不杀进程,TemporaryDirectory 清理被占用掩盖真因)。"""
-    deadline=time.monotonic()+timeout; outs=[None]*len(ps)
-    try:
-        for i,p in enumerate(ps):
-            outs[i]=p.communicate(timeout=max(1,deadline-time.monotonic()))
-    except subprocess.TimeoutExpired:
+    """并发子进程总时限等待;超时杀全部并带输出报错。
+
+    CI#42:旧版顺序 communicate 只读第一个进程管道,其余进程
+    stdout 写满 Windows 小管道缓冲(约4KB)就堵在 print 上,
+    持锁者永不释放、排队者永不结束。改每进程 stdout/stderr
+    各一线程并发排空;超时尾巴放大到 2000 字,含排队提示里
+    的持锁者阶段/心跳,可直接定位卡点。"""
+    import threading
+    bufs=[[ [],[] ] for _ in ps]
+    def drain(stream,buf):
+        try:
+            for line in stream: buf.append(line)
+        except (OSError,ValueError): pass
+    threads=[]
+    for i,p in enumerate(ps):
+        for j,stream in enumerate((p.stdout,p.stderr)):
+            t=threading.Thread(target=drain,args=(stream,bufs[i][j]),daemon=True)
+            t.start(); threads.append(t)
+    deadline=time.monotonic()+timeout
+    for p in ps:
+        try: p.wait(timeout=max(1,deadline-time.monotonic()))
+        except subprocess.TimeoutExpired: break
+    if any(p.poll() is None for p in ps):
         for p in ps:
             if p.poll() is None: p.kill()
-        tails=[]
         for p in ps:
-            try: o,e=p.communicate(timeout=10)
-            except subprocess.TimeoutExpired: o,e="","<kill 后仍未退出>"
-            tails.append((o or "")[-200:]+(e or "")[-200:])
+            try: p.wait(timeout=10)
+            except subprocess.TimeoutExpired: pass
+        for t in threads: t.join(timeout=2)
+        tails=[("".join(o)[-2000:]+"".join(e)[-2000:]) for o,e in bufs]
         raise AssertionError(f"并发子进程 {timeout}s 超时已全部杀掉: {tails}")
-    return outs
+    for t in threads: t.join(timeout=5)
+    return [("".join(o),"".join(e)) for o,e in bufs]
 with tempfile.TemporaryDirectory() as td:
     t=Path(td); ws=t/"ws"; dl=t/"dl"; dl.mkdir()
     # empty workspace
@@ -78,6 +95,10 @@ with tempfile.TemporaryDirectory() as td:
     check("并发 ingest 四进程",all(p.returncode==0 for p in ps)
           and not any("locked" in o[1].lower() for o in outs),
           [o[1][-200:] for o in outs])
+    check("并发 ingest 输出非空含持锁/完成行",
+          all(o[0].strip() and "已取得串行锁" in o[0] and "完成:" in o[0]
+              for o in outs),
+          [o[0][-300:] for o in outs])
     check("并发 ingest 文件无丢失",all(not list(d.iterdir()) for d in cdirs))
     with sqlite3.connect(ws/".index/index.db") as _con:
         _n,_uniq=_con.execute(

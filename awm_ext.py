@@ -949,7 +949,10 @@ def _transcribe_whisper_cpp(root: Path, row, p: Path, cfg: dict,
         argv += ["-m", str(Path(model).expanduser())]
     argv += ["-f", str(p), "-l", language, "-otxt", "-of", str(out_base), "-nt"]
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        # close_fds 防子进程继承 SQLite/锁句柄成孤儿占锁(CI#42)
+        r = subprocess.run(argv, capture_output=True, text=True,
+                           timeout=timeout, close_fds=True,
+                           stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise _TranscribeError(f"whisper.cpp 运行失败:{e}") from e
     txt_path = Path(str(out_base) + ".txt")

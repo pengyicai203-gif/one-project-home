@@ -51,23 +51,50 @@ def ensure_utf8_stdio():
 # 必须用 NTFS ACL:去掉继承,只给当前用户 + SYSTEM + 本机管理员完全控制。
 # 不能因 Windows 显示 777 就跳过保护,也不能把 777 当真实可访问范围。
 _WINDOWS_USER_SID = None
+_WINDOWS_USER_SID_FAILED = False  # 失败也缓存:逐文件重试 whoami 会叠成持锁挂死(CI#42)
 _RESTRICTED_CACHE = set()
 _RESTRICTED_CHECK_CACHE = {}  # path -> (monotonic, bool),doctor 短时复用免反复 icacls
+_RESTRICT_COOLDOWN_UNTIL = 0.0  # icacls 超时熔断:本批不再逐文件重复等(CI#42)
+_RESTRICT_CHECK_COOLDOWN_UNTIL = 0.0
+
+
+def _run_bounded(argv, timeout=10, input_text=None):
+    """有界子进程:绝不继承本进程句柄、绝不无限等(CI#42)。
+
+    close_fds=True 在 Windows 上阻止子进程继承 SQLite 锁库/主库/
+    意图日志句柄——否则 icacls/powershell 卡住或成孤儿时会继续
+    占着 ingest 锁与 index.db,父进程退出也释放不了。stdin 默认
+    DEVNULL 防子进程等控制台输入;CREATE_NO_WINDOW 防无控制台
+    环境下分配控制台卡住。超时由 subprocess.run 杀子进程后抛
+    TimeoutExpired,调用方必须处理。
+    """
+    kwargs = {"capture_output": True, "text": True,
+              "encoding": "utf-8", "errors": "replace",
+              "timeout": timeout, "close_fds": True}
+    if input_text is None:
+        kwargs["stdin"] = subprocess.DEVNULL
+    else:
+        kwargs["input"] = input_text
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.run(argv, **kwargs)
 
 
 def _windows_current_user_sid():
-    global _WINDOWS_USER_SID
+    global _WINDOWS_USER_SID, _WINDOWS_USER_SID_FAILED
     if _WINDOWS_USER_SID:
         return _WINDOWS_USER_SID
+    if _WINDOWS_USER_SID_FAILED:
+        return None
     try:
-        r = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
+        r = _run_bounded(["whoami", "/user", "/fo", "csv", "/nh"], timeout=5)
         m = re.search(r"S-1-[0-9-]+", r.stdout or "")
         if r.returncode == 0 and m:
             _WINDOWS_USER_SID = m.group(0)
             return _WINDOWS_USER_SID
     except (OSError, subprocess.SubprocessError):
         pass
+    _WINDOWS_USER_SID_FAILED = True
     return None
 
 
@@ -76,6 +103,7 @@ def restrict_path(path, directory=False):
 
     返回是否成功。Windows 上 os.chmod 只影响只读位,不能代替 ACL。
     """
+    global _RESTRICT_COOLDOWN_UNTIL
     path = Path(path)
     if os.name != "nt":
         try:
@@ -92,6 +120,8 @@ def restrict_path(path, directory=False):
         cache_key = None
     if cache_key in _RESTRICTED_CACHE:
         return True
+    if time.monotonic() < _RESTRICT_COOLDOWN_UNTIL:
+        return False  # 熔断期内不逐文件重复等 icacls;doctor 会报权限过宽
     sid = _windows_current_user_sid()
     if not sid:
         return False
@@ -99,13 +129,18 @@ def restrict_path(path, directory=False):
     grants = [f"*{sid}:{suffix}", f"*S-1-5-18:{suffix}",
               f"*S-1-5-32-544:{suffix}"]  # 当前用户、SYSTEM、本机管理员
     try:
-        r = subprocess.run(
+        r = _run_bounded(
             ["icacls", str(path), "/inheritance:r",
              *[x for g in grants for x in ("/grant:r", g)], "/q"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+            timeout=10)
         if r.returncode == 0 and cache_key:
             _RESTRICTED_CACHE.add(cache_key)
         return r.returncode == 0
+    except subprocess.TimeoutExpired:
+        _RESTRICT_COOLDOWN_UNTIL = time.monotonic() + 60
+        print("[警告] icacls 收紧权限超时,60 秒内不再逐文件重试;"
+              "请运行 awm doctor 检查敏感区权限", file=sys.stderr, flush=True)
+        return False
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -121,13 +156,18 @@ def path_is_restricted(path):
             return not (path.stat().st_mode & 0o077)
         except OSError:
             return False
+    global _RESTRICT_CHECK_COOLDOWN_UNTIL
     _ck = os.path.normcase(os.path.abspath(path))
     _hit = _RESTRICTED_CHECK_CACHE.get(_ck)
     if _hit and time.monotonic() - _hit[0] < 5:
         return _hit[1]  # 5 秒内复用,doctor 逐目录 icacls 子进程很贵(CI#40)
+    if time.monotonic() < _RESTRICT_CHECK_COOLDOWN_UNTIL:
+        return False  # 熔断:doctor 逐文件 icacls 超时叠加会挂死(CI#42),宁可报警
     try:
-        r = subprocess.run(["icacls", str(path)], capture_output=True,
-                           text=True, errors="replace", timeout=30)
+        r = _run_bounded(["icacls", str(path)], timeout=5)
+    except subprocess.TimeoutExpired:
+        _RESTRICT_CHECK_COOLDOWN_UNTIL = time.monotonic() + 60
+        return False
     except (OSError, subprocess.SubprocessError):
         return False
     if r.returncode != 0:
@@ -257,11 +297,11 @@ def connect(root: Path) -> ClosingConnection:
     p = db_path(root)
     p.parent.mkdir(parents=True, exist_ok=True)
     _db_existed = p.exists()
-    # Windows 并发 ingest 时每文件多查询+icacls 慢,10s busy 不够(CI#34 锁死);
-    # 60s 等待 + WAL 让读写少互斥。WAL 设置失败不致命(旧库/只读介质)。
-    con = sqlite3.connect(p, timeout=60, factory=ClosingConnection)
+    # WAL 让读写少互斥;busy 上限 15s(CI#42:60s 与重试循环叠加
+    # 会让持锁进程静默等数分钟,外部只看到空输出)。WAL 设置失败不致命。
+    con = sqlite3.connect(p, timeout=15, factory=ClosingConnection)
     con.row_factory = sqlite3.Row
-    con.execute("PRAGMA busy_timeout=60000")
+    con.execute("PRAGMA busy_timeout=15000")
     try:
         if str(con.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
             con.execute("PRAGMA journal_mode=WAL")
@@ -1465,6 +1505,7 @@ def classify_data(root: Path, limit=20, file_ref="", threshold=None, dry_run=Fal
     """对待归类文件调本地模型在候选项目中选一;低置信/不可用留待归类。"""
     cfg = load_model_config(root)
     with connect(root) as con:
+        _ingest_stage("load-projects")
         projects = load_projects(con)
         candidates = [p["name"] for p in projects]
         sql = ("SELECT * FROM files WHERE status='待归类' AND sensitive=0")
@@ -2374,6 +2415,7 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
     # 待匹配来源在批次开始时快照一次,逐文件不再重复查询;批次内
     # 外部改动下个批次生效。dest_dirs/journal_fh/changes 同理复用。
     """归档单个文件,返回类别。顺序:敏感 > 安装包 > 重复 > 项目归属。"""
+    _ingest_stage("ingest-one-hash-scan")
     size = p.stat().st_size
     sensitive = is_sensitive(p)
     secret_types = []
@@ -2515,12 +2557,14 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
                                "project": project, "status": status,
                                "hash": h}, batch,
                         fh=ctx.get("journal_fh") if ctx else None)
-    shutil.move(str(p), str(dest))
+    _move_bounded(p, dest)
     if sensitive:
+        _ingest_stage("restrict-sensitive")
         try:
             restrict_path(dest)
         except OSError:
             pass
+    _ingest_stage("db-insert")
     con.execute(
         "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,updated,sensitive,vault_zone,base_name)"
         " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -2533,6 +2577,7 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
         (batch, fid, str(p), str(dest), time.time()),
     )
     if not sensitive:
+        _ingest_stage("archive-index-changes")
         _n = index_archive_entries(con, fid, dest)
         record_change(con, root, "ingest:" + category, fid, dest.name,
                       project, rel,
@@ -2579,37 +2624,58 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
     return category
 
 
-def _commit_retry(con, tries=30):
-    """提交遇 database is locked 时退避重试(并发 ingest,Windows 慢盘)。
-    事务未提交前重试 commit 安全;超时仍锁才抛。"""
-    for i in range(tries):
+def _commit_retry(con, deadline_s=20.0):
+    """提交遇 database is locked 时退避重试,总时限有界(CI#42)。
+
+    旧版 30 次重试 × busy_timeout 60s,持锁进程可静默等 30 分钟,
+    外部只看到空输出。改 busy_timeout 1s + 总时限 20s:超时抛错
+    释放 ingest 锁,而不是整批挂死。事务未提交前重试 commit 安全。"""
+    _ingest_stage("db-commit")
+    deadline = time.monotonic() + deadline_s
+    try:
+        con.execute("PRAGMA busy_timeout=1000")
+    except sqlite3.Error:
+        pass
+    i = 0
+    while True:
         try:
             con.commit()
             return
         except sqlite3.OperationalError as e:
-            if "locked" not in str(e).lower() or i == tries - 1:
+            if "locked" not in str(e).lower() \
+                    or time.monotonic() >= deadline:
                 raise
-            time.sleep(min(0.1 * (i + 1), 2.0))
+            i += 1
+            time.sleep(min(0.1 * i, 1.0))
 
 
-def _begin_immediate_retry(con, tries=30):
+def _begin_immediate_retry(con, deadline_s=20.0):
     """归档单文件前先拿写锁,避免双进程各持读锁再升级写锁互等。
 
     ingest_one 先 SELECT 查重复/锁定/项目,再 INSERT。两个进程若都停在
     读阶段后同时升级,SQLite 为防死锁会直接回 database is locked,
     busy_timeout 也救不了(CI#38 Windows 偶发)。BEGIN IMMEDIATE 把
-    每文件读写串行化:后到者在此等待(busy_timeout 60s + 退避重试),
-    而不是移动文件后才在 INSERT/commit 处失败。"""
+    每文件读写串行化。等待总时限 20s 有界(CI#42),超时抛错释放
+    ingest 锁,不静默挂死。"""
     if con.in_transaction:
         _commit_retry(con)
-    for i in range(tries):
+    _ingest_stage("db-begin-immediate")
+    deadline = time.monotonic() + deadline_s
+    try:
+        con.execute("PRAGMA busy_timeout=1000")
+    except sqlite3.Error:
+        pass
+    i = 0
+    while True:
         try:
             con.execute("BEGIN IMMEDIATE")
             return
         except sqlite3.OperationalError as e:
-            if "locked" not in str(e).lower() or i == tries - 1:
+            if "locked" not in str(e).lower() \
+                    or time.monotonic() >= deadline:
                 raise
-            time.sleep(min(0.1 * (i + 1), 2.0))
+            i += 1
+            time.sleep(min(0.1 * i, 1.0))
 
 
 # ---------- ingest 跨进程串行化(CI#39) ----------
@@ -2622,6 +2688,131 @@ def _begin_immediate_retry(con, tries=30):
 _INGEST_THREAD_LOCKS = {}
 _INGEST_THREAD_LOCKS_GUARD = threading.Lock()
 _INGEST_LOCK_STATE = threading.local()
+
+# 持锁心跳/阶段诊断(CI#42):持锁进程输出全缓冲时外部只看到空输出,
+# 无法判断卡在 connect/icacls/move/commit/changes 哪一步。持锁后写
+# .index/ingest-holder.json(pid/阶段/进度/心跳,不含文件名路径),
+# 心跳线程每 2 秒刷新 heartbeat;主线程卡住时 stage_since 冻结而
+# heartbeat 继续走,等待进程把持锁者阶段打进排队提示,CI 超时
+# 输出尾巴即可定位卡点。阶段日志只写文件不刷 stdout,避免持锁者
+# 管道写满反被测试/调用方顺序读管道堵死。
+_INGEST_HOLDER = None  # dict(root,pid,stage,done,total,started,stage_since,heartbeat)
+_INGEST_HOLDER_GUARD = threading.Lock()
+_INGEST_HOLDER_LAST_WRITE = 0.0
+
+
+def _ingest_holder_path(root: Path) -> Path:
+    return Path(root) / ".index" / "ingest-holder.json"
+
+
+def _ingest_holder_write_locked():
+    global _INGEST_HOLDER_LAST_WRITE
+    h = _INGEST_HOLDER
+    if not h:
+        return
+    _INGEST_HOLDER_LAST_WRITE = time.monotonic()
+    try:
+        p = _ingest_holder_path(h["root"])
+        tmp = p.with_name(f".ingest-holder-{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(
+            {k: h[k] for k in ("pid", "stage", "done", "total",
+                               "started", "stage_since", "heartbeat")},
+            ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def _ingest_stage(stage: str, done=None, total=None):
+    """记录持锁阶段;非持锁调用(其他命令路径)为 no-op。"""
+    with _INGEST_HOLDER_GUARD:
+        h = _INGEST_HOLDER
+        if not h:
+            return
+        now = time.time()
+        if h["stage"] != stage:
+            h["stage"] = stage
+            h["stage_since"] = now
+        if done is not None:
+            h["done"] = done
+        if total is not None:
+            h["total"] = total
+        h["heartbeat"] = now
+        if time.monotonic() - _INGEST_HOLDER_LAST_WRITE >= 0.5:
+            _ingest_holder_write_locked()
+
+
+def _ingest_holder_start(root: Path):
+    global _INGEST_HOLDER
+    with _INGEST_HOLDER_GUARD:
+        now = time.time()
+        _INGEST_HOLDER = {"root": Path(root), "pid": os.getpid(),
+                          "stage": "lock-acquired", "done": 0, "total": 0,
+                          "started": now, "stage_since": now,
+                          "heartbeat": now}
+        _ingest_holder_write_locked()
+    stop = threading.Event()
+
+    def _beat():
+        while not stop.wait(2.0):
+            with _INGEST_HOLDER_GUARD:
+                if _INGEST_HOLDER and _INGEST_HOLDER["pid"] == os.getpid():
+                    _INGEST_HOLDER["heartbeat"] = time.time()
+                    _ingest_holder_write_locked()
+
+    t = threading.Thread(target=_beat, name="awm-ingest-heartbeat",
+                         daemon=True)
+    t.start()
+    return stop
+
+
+def _ingest_holder_stop(root: Path, stop):
+    global _INGEST_HOLDER
+    if stop is not None:
+        stop.set()
+    with _INGEST_HOLDER_GUARD:
+        _INGEST_HOLDER = None
+    try:  # 只删自己写的诊断文件,别删下一个持锁者的
+        p = _ingest_holder_path(root)
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if data.get("pid") == os.getpid():
+            p.unlink()
+    except (OSError, ValueError):
+        pass
+
+
+def _ingest_holder_desc(root: Path) -> str:
+    """等待进程读持锁诊断:pid/阶段/阶段停留/心跳年龄。"""
+    try:
+        d = json.loads(_ingest_holder_path(root).read_text(encoding="utf-8"))
+        now = time.time()
+        return (f"持锁 pid={d.get('pid')} 阶段={d.get('stage')} "
+                f"进度={d.get('done')}/{d.get('total')} "
+                f"阶段停留={max(0, now - float(d.get('stage_since') or now)):.0f}s "
+                f"心跳={max(0, now - float(d.get('heartbeat') or now)):.0f}s前")
+    except (OSError, ValueError, TypeError):
+        return "持锁者阶段未知(无心跳文件)"
+
+
+def _move_bounded(src, dest, deadline_s=10.0):
+    """移动文件,Windows 文件占用(WinError 32/33)有界重试(CI#42)。
+
+    杀毒/索引器短暂占用源或目标时 os.rename 抛 PermissionError;
+    无重试整批失败,无限重试持锁挂死。10 秒内退避重试,超时抛错
+    释放 ingest 锁;阶段文件记录 move-retry 便于诊断。"""
+    _ingest_stage("move")
+    deadline = time.monotonic() + deadline_s
+    delay = 0.1
+    while True:
+        try:
+            shutil.move(str(src), str(dest))
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline or not Path(src).exists():
+                raise
+            _ingest_stage("move-retry-file-occupied")
+            time.sleep(delay)
+            delay = min(delay * 2, 1.0)
 
 
 def _ingest_thread_lock(key: str) -> threading.RLock:
@@ -2670,8 +2861,8 @@ def _ingest_serialized(root: Path, timeout: float = 1800.0):
     try:
         con.execute("PRAGMA busy_timeout=200")
         deadline = time.monotonic() + timeout
-        announced = False
         wait_started = time.monotonic()
+        last_announce = 0.0
         while True:
             try:
                 con.execute("BEGIN IMMEDIATE")
@@ -2683,11 +2874,15 @@ def _ingest_serialized(root: Path, timeout: float = 1800.0):
                 if time.monotonic() >= deadline:
                     raise TimeoutError(
                         "等待其他归档进程超过 30 分钟,本次未开始归档,"
-                        "文件未动;请确认没有卡死的 ingest/watch 后重试")
-                if not announced and time.monotonic() - wait_started >= 1.0:
-                    print("[等待] 另一归档进程正在运行,本进程排队串行执行…",
+                        "文件未动;请确认没有卡死的 ingest/watch 后重试;"
+                        + _ingest_holder_desc(root))
+                waited = time.monotonic() - wait_started
+                if waited >= 1.0 and time.monotonic() - last_announce >= 30.0:
+                    # 带持锁者阶段/心跳:CI 超时尾巴可直接定位卡点(CI#42)
+                    print(f"[等待] 另一归档进程正在运行,本进程排队串行执行…"
+                          f"已等{waited:.0f}s;{_ingest_holder_desc(root)}",
                           flush=True)
-                    announced = True
+                    last_announce = time.monotonic()
                 time.sleep(0.1)
         # 锁内建表写 pid 只作人工诊断(未提交,释放即回滚);
         # 首拿锁时锁库为空文件,建表在写事务内完成无竞态。
@@ -2700,10 +2895,15 @@ def _ingest_serialized(root: Path, timeout: float = 1800.0):
         except sqlite3.Error:
             pass
         depths[key] = 1
+        _beat_stop = _ingest_holder_start(root)
+        print(f"[归档] pid={os.getpid()} 已取得串行锁,开始归档…",
+              flush=True)  # 持锁者不再空输出(CI#42 全缓冲掩盖卡点)
         try:
             yield
         finally:
             depths[key] = 0
+            _ingest_stage("release-lock")
+            _ingest_holder_stop(root, _beat_stop)
     finally:
         try:
             con.rollback()
@@ -2715,6 +2915,8 @@ def _ingest_serialized(root: Path, timeout: float = 1800.0):
 def ingest_dir(root: Path, src_dir: Path, only=None):
     """归档入口:同一工作区跨进程串行,根治并发 database is locked。"""
     root = canon_path(root)
+    if os.name == "nt":
+        _windows_current_user_sid()  # 持锁前预热:whoami 不进持锁段(CI#42)
     with _ingest_serialized(root):
         return _ingest_dir_locked(root, src_dir, only=only)
 
@@ -2724,8 +2926,10 @@ def _ingest_dir_locked(root: Path, src_dir: Path, only=None):
     if source_overlaps_workspace(root, src_dir):
         raise ValueError("源目录与统一工作区重叠(不能把工作区/保险箱/其上级目录"
                          "当下载目录归档),已拒绝,文件未动")
+    _ingest_stage("connect-main-db")
     with connect(root) as con:
         _begin_immediate_retry(con)
+        _ingest_stage("journal-recover")
         try:
             _journal_recover(con, root)
         except BaseException:
@@ -2735,6 +2939,7 @@ def _ingest_dir_locked(root: Path, src_dir: Path, only=None):
         projects = load_projects(con)
         batch = uuid.uuid4().hex[:8]
         counts = {}
+        _ingest_stage("scan-source")
         if only is not None:
             items = [(Path(p), None) for p in only]
         else:
@@ -2765,6 +2970,7 @@ def _ingest_dir_locked(root: Path, src_dir: Path, only=None):
         # 落盘+杀毒扫描,3000 文件 37 秒。每 100 个提交一次,单文件用
         # SAVEPOINT 隔离失败;中途被杀未提交的至多 99 个已移动文件
         # 靠意图日志对账补登记(journal 每条 flush,commit 后截断)。
+        _ingest_stage("ingest-files", done=0, total=len(items))
         ctx = {"dest_dirs": {}, "changes": [], "journal_fh": None}
         _jp = _ingest_journal_path(root, batch)
         _jp.parent.mkdir(parents=True, exist_ok=True)
@@ -2775,8 +2981,10 @@ def _ingest_dir_locked(root: Path, src_dir: Path, only=None):
             nonlocal _pending
             if con.in_transaction:
                 _commit_retry(con)
+            _ingest_stage("flush-changes")
             _flush_deferred_changes(root, ctx["changes"])
             if truncate:
+                _ingest_stage("journal-truncate")
                 try:  # 已提交条目不再需要对账,截断日志只留未提交段
                     ctx["journal_fh"].seek(0)
                     ctx["journal_fh"].truncate()
@@ -2785,6 +2993,7 @@ def _ingest_dir_locked(root: Path, src_dir: Path, only=None):
                     pass
             _pending = 0
 
+        _done = 0
         try:
             for p, rel_dir in items:
                 if is_link_path(p) or not p.is_file() or p.name.startswith("."):
@@ -2814,6 +3023,11 @@ def _ingest_dir_locked(root: Path, src_dir: Path, only=None):
                         pass  # 内部 commit 已结束事务(过期锁清理)
                 counts[cat] = counts.get(cat, 0) + 1
                 _pending += 1
+                _done += 1
+                _ingest_stage("ingest-files", done=_done, total=len(items))
+                if _done % 20 == 0:
+                    print(f"[归档中] pid={os.getpid()} 已处理 {_done}/{len(items)}",
+                          flush=True)
                 if _pending >= 100:
                     _flush_chunk()
             _flush_chunk()
@@ -2826,16 +3040,17 @@ def _ingest_dir_locked(root: Path, src_dir: Path, only=None):
             _jp.unlink()
         except OSError:
             pass
+        _ingest_stage("summary")
         if counts:
             summary = ", ".join(f"{k} {v} 个" for k, v in counts.items())
-            print(f"完成: {summary}。批次={batch}(可用 undo 撤销)")
+            print(f"完成: {summary}。批次={batch}(可用 undo 撤销)", flush=True)
             if counts.get("待归类"):
                 print(f"[待归类] {counts['待归类']} 个文件无法确定归属,已保留相对结构"
                       "移入待归类区,未丢失;可用 classify 指定项目")
             if counts.get("安装包"):
                 print_installer_report(con)
         else:
-            print("没有可归档的新文件")
+            print("没有可归档的新文件", flush=True)
         return counts
 
 
@@ -5158,8 +5373,7 @@ def cmd_vault_decrypt(args):
 
 def _default_runner(argv, input_text=None, timeout=20):
     try:
-        proc = subprocess.run(argv, input=input_text, capture_output=True,
-                              text=True, timeout=timeout)
+        proc = _run_bounded(argv, timeout=timeout, input_text=input_text)
         return proc.returncode, proc.stdout or "", proc.stderr or ""
     except Exception as e:
         return 1, "", type(e).__name__

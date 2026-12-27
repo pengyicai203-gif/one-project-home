@@ -459,7 +459,9 @@ def _make_link(link: Path, target: Path):
             raise
         # Windows 无符号链接权限时用目录联接(junction),不需要管理员
         r = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=10, close_fds=True,
+                           stdin=subprocess.DEVNULL)  # 有界+不继承句柄(CI#42)
         if r.returncode != 0:
             raise OSError(f"创建目录联接失败:{r.stdout} {r.stderr}".strip())
 

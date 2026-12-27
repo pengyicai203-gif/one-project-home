@@ -7,6 +7,25 @@
 
 ## 未发布
 
+- 修 CI#42 Windows test_edge 并发持锁者 180 秒不释放、至少
+  2 进程排队、1 进程空输出:深查持锁段所有可叠加静默等待——
+  whoami 失败不缓存逐文件重试、icacls 30 秒超时逐文件重复
+  (restrict 与 doctor 检查)、begin/commit 重试 30 次 ×
+  busy_timeout 60 秒、子进程默认继承 SQLite 锁库/主库句柄、
+  持锁者输出全缓冲。根治:子进程统一有界运行(close_fds
+  不继承句柄、stdin DEVNULL、CREATE_NO_WINDOW、whoami 5s/
+  icacls 10s/检查 5s 超时、失败负缓存与 60 秒熔断、whoami
+  持锁前预热)、begin/commit 总时限 20 秒、connect busy
+  上限 15 秒、文件占用移动 10 秒有界重试、mklink 子进程
+  补超时。加持锁心跳/阶段诊断(.index/ingest-holder.json
+  记 pid/阶段/进度/心跳不含文件名,心跳线程 2 秒刷新,
+  排队提示带持锁者阶段与停留时长,持锁者开始/每 20 文件/
+  完成 flush 输出不再空输出);test_edge 并发改每进程双
+  管道线程排空(顺序 communicate 会被 Windows 小管道缓冲
+  堵死持锁者)且超时尾巴含阶段诊断。本地四进程 240 文件
+  1.06 秒、test_edge 29/29、stress 18 项全过;Windows
+  icacls/占用重试以 CI 复测为准。
+
 - 修 CI#41 Windows test_edge 四进程并发整批 180 秒超时输出
   全空(stress 已过、perf 4.95 秒):msvcrt.locking 强制字节锁
   与 append 模式打开、持锁后 truncate/写 pid、等待进程
