@@ -10,6 +10,11 @@ import sys
 import zipfile
 from pathlib import Path
 
+for _s in (sys.stdout, sys.stderr):  # Windows cp1252 控制台中文 print 防崩
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 HERE = Path(__file__).parent
 AWM = [sys.executable, str(HERE / "awm.py")]
 DEMO = HERE / "demo-workspace"
@@ -18,7 +23,9 @@ DOWNLOADS = HERE / "demo-downloads"
 
 def run(*args):
     print("$", " ".join(str(a) for a in args))
-    r = subprocess.run(AWM + [str(a) for a in args], capture_output=True, text=True)
+    r = subprocess.run(AWM + [str(a) for a in args], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace",
+                       env={**os.environ, "PYTHONUTF8": "1"})
     print(r.stdout, end="")
     if r.returncode != 0:
         print(r.stderr, file=sys.stderr)
@@ -29,7 +36,9 @@ def run(*args):
 def run_fail(*args):
     """预期失败的命令:断言非零退出,返回 stdout+stderr。"""
     print("$", " ".join(str(a) for a in args), "(预期拒绝)")
-    r = subprocess.run(AWM + [str(a) for a in args], capture_output=True, text=True)
+    r = subprocess.run(AWM + [str(a) for a in args], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace",
+                       env={**os.environ, "PYTHONUTF8": "1"})
     print(r.stdout, end="")
     print(r.stderr, end="", file=sys.stderr)
     assert r.returncode != 0, f"命令应被拒绝却成功: {args}"
@@ -301,12 +310,15 @@ def main():
              "--dest", import_dir)
     print("deliver 二次使用拒绝: OK")
     # 通道全不可用 -> 降级 user-fill 停下提示用户本人填,绝不输出密码兜底(退出码3)
+    # --no-keychain-write:macOS 上 security 真写钥匙串会成功(且污染真实钥匙串),
+    # 本段验的是"全通道不可用"降级路径,故显式禁用真写;安全预期不变。
     g7 = run("grant", DEMO, "--file", prof_fid, "--tool", "vault-ai",
              "--fields", "email,password", "--purpose", "登录某平台",
              "--site", "demo.example.invalid")
     code7 = re.search(r"授权码\(只显示一次\): (\S+)", g7).group(1)
     deg_out = run_fail("deliver", DEMO, code7, "--tool", "vault-ai",
-                       "--purpose", "登录某平台", "--site", "demo.example.invalid")
+                       "--purpose", "登录某平台", "--site", "demo.example.invalid",
+                       "--no-keychain-write")
     assert fake_pw not in deg_out, "降级 user-fill 时输出泄露密码(禁止给 AI 兜底)"
     for ch in ("tool-vault", "keychain", "browser-fill", "user-fill"):
         assert ch in deg_out, f"降级输出未显示通道尝试: {ch}"

@@ -1290,6 +1290,11 @@ def serve(root_arg, port=8765, open_browser=True) -> int:
 
 
 def main(argv=None) -> int:
+    for _s in (sys.stdout, sys.stderr):  # Windows cp1252 中文 print 防崩
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     ap = argparse.ArgumentParser(
         prog="gui.py", description="AI Workspace Manager 图形界面(本地 Web,只绑 127.0.0.1)")
     ap.add_argument("root", help="统一工作区根目录")

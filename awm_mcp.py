@@ -699,6 +699,11 @@ class McpServer:
 
 
 def main():
+    for _s in (sys.stdin, sys.stdout, sys.stderr):  # Windows cp1252 防中文崩/乱码
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     ap = argparse.ArgumentParser(description="AI Workspace Manager MCP 入口(stdio)")
     ap.add_argument("root", nargs="?", default=os.environ.get("AWM_ROOT", ""),
                     help="统一工作区根目录(或用环境变量 AWM_ROOT)")

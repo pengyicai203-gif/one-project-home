@@ -12,7 +12,7 @@ Mac 包只带 .command/install.sh 入口,Windows 包只带 .bat/.ps1 入口,
 各自带平台安装说明;核心 .py 与插件/技能/文档两包一致。
 """
 from __future__ import annotations
-import argparse, hashlib, re, zipfile
+import argparse, hashlib, re, sys, zipfile
 from pathlib import Path
 
 root = Path(__file__).resolve().parent
@@ -70,6 +70,11 @@ def build(platform: str) -> Path:
     return out
 
 if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):  # Windows cp1252 中文 print 防崩
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     ap = argparse.ArgumentParser(description="One Project Home 双版本安装包")
     ap.add_argument("--platform", choices=["mac", "windows", "all"], default="all")
     a = ap.parse_args()

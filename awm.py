@@ -33,6 +33,16 @@ import zipfile
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlparse
 
+
+def ensure_utf8_stdio():
+    """Windows 控制台默认 cp1252 等本地编码,中文 print 会崩溃(UnicodeEncodeError)。
+    所有入口统一把 stdout/stderr 切到 UTF-8(errors=replace 永不因编码崩)。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 PROJECT_SUBDIRS = ["素材", "制作文件", "成品", "文档", "下载归档", "归档"]
 TYPE_BY_EXT = {
     ".mp4": "视频", ".mov": "视频", ".mkv": "视频", ".webm": "视频",
@@ -176,6 +186,26 @@ def connect(root: Path) -> sqlite3.Connection:
     if "site" not in gcols:
         # 密码交付授权绑定目标站点:凭据只能交付给授权时指定的站点,防 AI 转投其他站点
         con.execute("ALTER TABLE grants ADD COLUMN site TEXT DEFAULT ''")
+    # 性能:基准名落列+索引,版本候选查询不再全项目扫描(万级编号文件实测平方级变慢);
+    # parent_id 索引让版本链递归查询走索引。存量空值在此回填一次。
+    if "base_name" not in cols:
+        con.execute("ALTER TABLE files ADD COLUMN base_name TEXT DEFAULT ''")
+    _idx = {r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='index'")}
+    if "idx_files_project_base" not in _idx:
+        con.execute("CREATE INDEX idx_files_project_base"
+                    " ON files(project, base_name, version_no)")
+    if "idx_files_final" not in _idx:
+        # 部分索引:清旧最终版只碰 is_final=1 的行,不扫整条版本链
+        con.execute("CREATE INDEX idx_files_final ON files(project, base_name)"
+                    " WHERE is_final=1")
+    if "idx_files_parent" not in _idx:
+        con.execute("CREATE INDEX idx_files_parent ON files(parent_id)")
+    _empty = con.execute(
+        "SELECT id,name FROM files WHERE base_name='' OR base_name IS NULL").fetchall()
+    if _empty:
+        con.executemany("UPDATE files SET base_name=? WHERE id=?",
+                        [(base_name(r["name"]), r["id"]) for r in _empty])
     con.commit()
     return con
 
@@ -674,45 +704,55 @@ def chain_root_id(con, fid: str) -> str:
     return cur
 
 
+_CHAIN_SQL = (
+    "WITH RECURSIVE up(id,parent_id) AS ("
+    " SELECT id,parent_id FROM files WHERE id=?"
+    " UNION ALL SELECT f.id,f.parent_id FROM files f JOIN up ON f.id=up.parent_id"
+    " WHERE up.parent_id!='' AND up.parent_id IS NOT NULL),"
+    " root(id) AS (SELECT id FROM up WHERE parent_id='' OR parent_id IS NULL),"
+    " down(id) AS (SELECT id FROM root"
+    " UNION ALL SELECT f.id FROM files f JOIN down ON f.parent_id=down.id) ")
+
+
 def chain_members(con, fid: str):
-    """同一版本链全部成员(从根往下收集),按版本号排序。"""
-    root_id = chain_root_id(con, fid)
-    members, frontier = [], [root_id]
-    seen = set()
-    while frontier:
-        cur = frontier.pop()
-        if cur in seen:
-            continue
-        seen.add(cur)
-        row = con.execute("SELECT * FROM files WHERE id=?", (cur,)).fetchone()
-        if row:
-            members.append(row)
-        frontier += [r["id"] for r in con.execute(
-            "SELECT id FROM files WHERE parent_id=?", (cur,))]
-    members.sort(key=lambda r: (r["version_no"] or 1, r["updated"] or 0))
-    return members
+    """同一版本链全部成员,按版本号排序。单条递归查询(旧版逐成员查询,
+    长链归档时平方级变慢,万级编号文件实测卡死)。"""
+    return list(con.execute(
+        _CHAIN_SQL + "SELECT f.* FROM files f JOIN down ON f.id=down.id"
+        " ORDER BY COALESCE(f.version_no,1), COALESCE(f.updated,0)", (fid,)))
 
 
 def set_final(con, fid: str):
     """把 fid 标为所在版本链的最终版,链上其他版本取消最终标记。"""
-    for m in chain_members(con, fid):
-        con.execute("UPDATE files SET is_final=? WHERE id=?",
-                    (1 if m["id"] == fid else 0, m["id"]))
+    con.execute(
+        _CHAIN_SQL + "UPDATE files SET is_final=CASE WHEN id=? THEN 1 ELSE 0 END"
+        " WHERE id IN (SELECT id FROM down)", (fid, fid))
 
 
 def link_as_version(con, fid: str, parent_id: str, source_tool: str = "",
                     make_final: bool = True):
     """把 fid 登记为 parent 的新版本,返回新版本号。"""
     parent = con.execute("SELECT * FROM files WHERE id=?", (parent_id,)).fetchone()
-    members = chain_members(con, parent_id)
-    version_no = max([m["version_no"] or 1 for m in members] + [1]) + 1
+    # 版本号取同项目同基准名最大值(索引末项),不遍历整条链
+    _proj = parent["project"] if parent else ""
+    _base = (parent["base_name"] if parent and "base_name" in parent.keys()
+             and parent["base_name"] else base_name(parent["name"]) if parent else "")
+    row = con.execute(
+        "SELECT MAX(COALESCE(version_no,1)) m FROM files"
+        " WHERE project=? AND base_name=?", (_proj, _base)).fetchone()
+    version_no = max(row["m"] or 1, 1) + 1
     con.execute(
         "UPDATE files SET parent_id=?, version_no=?, source_tool=?,"
         " project=CASE WHEN project='' THEN ? ELSE project END, updated=? WHERE id=?",
-        (parent_id, version_no, source_tool or "", parent["project"] if parent else "",
+        (parent_id, version_no, source_tool or "", _proj,
          time.time(), fid))
     if make_final:
-        set_final(con, fid)
+        # 只清旧最终版(部分索引),不全链更新;父行兜底一并清
+        con.execute("UPDATE files SET is_final=0 WHERE project=? AND base_name=?"
+                    " AND is_final=1 AND id!=?", (_proj, _base, fid))
+        con.execute("UPDATE files SET is_final=0 WHERE id=? AND id!=?",
+                    (parent_id, fid))
+        con.execute("UPDATE files SET is_final=1 WHERE id=?", (fid,))
     else:
         con.execute("UPDATE files SET is_final=0 WHERE id=?", (fid,))
     return version_no
@@ -723,18 +763,23 @@ def version_candidate(con, fid: str, name: str, project: str):
     if not project:
         return None
     base = base_name(name)
-    stem = Path(base).stem
-    # GLOB 前缀走 (project,name) 索引范围;ASCII 字母展开大小写类保持不分大小写
-    glob = "".join(f"[{c}{c.upper()}]" if c.isascii() and c.isalpha()
-                   else ("[[]]" if c == "[" else c) for c in stem) + "*"
+    # 基准名落列走 (project,base_name) 索引,只取链头一行;
+    # 旧版 GLOB 前缀扫全项目逐个算基准名,万级编号文件平方级变慢。
+    row = con.execute(
+        "SELECT * FROM files WHERE project=? AND base_name=? AND sensitive=0"
+        " AND id!=? AND status NOT IN ('丢失','重复','敏感')"
+        " ORDER BY COALESCE(version_no,1) DESC, COALESCE(updated,0) DESC LIMIT 1",
+        (project, base, fid)).fetchone()
+    if row:
+        return row
+    # 兜底:同批刚插入未回填基准名的行(connect 时会回填)
     cands = [r for r in con.execute(
         "SELECT * FROM files WHERE project=? AND sensitive=0 AND id!=?"
         " AND status NOT IN ('丢失','重复','敏感')"
-        " AND name GLOB ?", (project, fid, glob))
+        " AND (base_name='' OR base_name IS NULL)", (project, fid))
         if base_name(r["name"]) == base]
     if not cands:
         return None
-    # 候选父版本取链上版本号最高者(链头)
     return max(cands, key=lambda r: (r["version_no"] or 1, r["updated"] or 0))
 
 
@@ -2054,10 +2099,11 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
             pass
     rel = str(dest.relative_to(root))
     con.execute(
-        "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,updated,sensitive,vault_zone)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,updated,sensitive,vault_zone,base_name)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (fid, dest.name, rel, project, f"下载目录:{p.parent}", detect_type(dest),
-         detect_version(dest.name), status, h, size, time.time(), 1 if sensitive else 0, vault_zone),
+         detect_version(dest.name), status, h, size, time.time(), 1 if sensitive else 0, vault_zone,
+         base_name(dest.name)),
     )
     con.execute(
         "INSERT INTO moves(batch,file_id,from_path,to_path,ts) VALUES(?,?,?,?,?)",
@@ -6146,6 +6192,7 @@ def _add_json(p):
 
 
 def main(argv=None):
+    ensure_utf8_stdio()
     ap = ChineseArgumentParser(
         prog="awm",
         description="AI Workspace Manager:本地文件管家。文件杂活由本地程序干,"

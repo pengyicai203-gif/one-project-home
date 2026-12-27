@@ -29,7 +29,7 @@ def peak_mb():
 
 def run(cmd, **kw):
     t0 = time.perf_counter()
-    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", **kw)
     return time.perf_counter() - t0, r
 
 
@@ -81,7 +81,7 @@ def bench_size(n, tmp):
     ]) + "\n"
     t0 = time.perf_counter()
     r = subprocess.run(MCP + [str(ws)], input=req, capture_output=True,
-                       text=True)
+                       text=True, encoding="utf-8", errors="replace")
     rows["mcp_search"] = {"sec": round(time.perf_counter() - t0, 3),
                           "rc": r.returncode, "out_chars": len(r.stdout),
                           "est_tokens": est_tokens(r.stdout)}
@@ -120,6 +120,11 @@ def bench_big(tmp):
 
 
 def main():
+    for _s in (sys.stdout, sys.stderr):  # Windows cp1252 中文 print 防崩
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     ap = argparse.ArgumentParser(description="one-project-home 性能基准")
     ap.add_argument("--sizes", default="1000,10000")
     ap.add_argument("--json", action="store_true")

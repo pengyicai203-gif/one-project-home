@@ -8,7 +8,12 @@
 ## 未发布
 
 - CI 三系统矩阵:GitHub Actions 免费运行器 windows/macos/ubuntu
-  全量测试 + 对应平台安装包冒烟(Ubuntu 另验 Python 3.9)。
+  全量测试 + 对应平台安装包冒烟(Ubuntu 22.04 另验 Python 3.9);
+  新增 `test_ci_matrix.py` 专项:中文/空格路径、大小写、cp1252 编码、
+  长路径(Windows >260)、GUI 接口、MCP stdio,三系统显式跑。
+  修 tests#24:全入口 stdout/stderr 切 UTF-8(Windows cp1252 中文
+  print 不崩)+ CI `PYTHONUTF8=1`;demo 降级段加 `--no-keychain-write`
+  (macOS 真写钥匙串会成功且污染真实钥匙串,降级预期不变)。
 
 - GUI 实际点击测试修复(2026-12-28 云电脑无头 Chromium 逐区真点击
   75 步):请求串行处理 + 连接跳过重复建表,修磁盘 5 秒刷新与写操作
