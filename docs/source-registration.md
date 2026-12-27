@@ -1,4 +1,4 @@
-# 下载来源登记接口说明(免费层)
+# 下载来源登记接口说明
 
 随机名文件(`asset_8842.mp4`)光看文件名判断不了归属。来源登记把
 「从哪下载的」记进索引,归档时带上来源,并可用项目提示或下载所在
@@ -26,7 +26,7 @@
 1. **浏览器插件自动登记**:插件申请 `downloads` + `storage` + `tabs`
    权限(`tabs` 只为读下载所在页面的标题与网址推断项目,不读页面
    内容;只有 `activeTab` 时下载时未点 popup 读不到标题/网址,
-   第十批实机复现),
+   复现),
    下载完成(`downloads.onChanged` state=complete)时找下载所在页面
    (优先 referrer/下载 URL 同域名标签页,其次活动页),经 Native
    Messaging 发 `{action:"register_source", filename, url, platform,
@@ -37,9 +37,9 @@
    动作/错误类型,不记授权码/字段值),成功不写该日志,文件不存在
    是正常现象。
 2. **手动登记待归档文件**:
-   `awm register-source <工作区> --filename asset_8842.mp4 --url https://example.com/x --project 阿福`
+   `awm register-source <工作区> --filename asset_8842.mp4 --url https://example.com/x --project 视频项目`
    (`--platform` 空则从 URL 域名推;`--project` 是归档项目提示,加分归对;
-   也可只给 `--page-title "麒麟崽阿福素材" --page-url ...` 靠标题推断)
+   也可只给 `--page-title "视频项目素材" --page-url ...` 靠标题推断)
 3. **给已索引文件补登记**:
    `awm register-source <工作区> --file <文件ID> --url ... --platform 即梦 --task <任务ID>`
 
@@ -47,12 +47,12 @@
 云端产物(即梦/豆包等)下载到系统下载目录后走同一路径;平台名填
 生成平台,任务 ID 填云端任务标识,方便日后溯源。敏感文件不登记来源。
 
-## native host 导入路径(第九批修复)
+## native host 导入路径()
 
-`awm_native_host.py` 加载原型根目录的 `awm.py`/`awm_ext.py`:原型根
+`awm_native_host.py` 加载项目根目录的 `awm.py`/`awm_ext.py`:项目根
 来源优先级为环境变量 `AWM_HOME` > 配置文件
 `awm_native_host.config.json` 的 `awm_home` > `AWM_PY` 父目录 >
 相对路径推导;找到后加入 `sys.path`。`install_native_host.py` 写配置
 时自动带 `awm_home`,包装脚本同时设 `AWM_HOME`。此前只加载 `awm.py`、
-原型根不在 `sys.path`,`register_source` 里 `import awm_ext` 失败且
+项目根不在 `sys.path`,`register_source` 里 `import awm_ext` 失败且
 被插件静默吞掉——已修复并加回归用例。
