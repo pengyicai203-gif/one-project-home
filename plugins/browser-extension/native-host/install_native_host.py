@@ -63,7 +63,7 @@ def main():
         return 2
     home = Path(args.home).expanduser() if args.home else Path.home()
 
-    # 配置:只存工作区路径与原型根目录(awm_home,供 native host import awm_ext)
+    # 配置:只存工作区路径与项目根目录(awm_home,供 native host import awm_ext)
     host_dir = Path(args.host_dir).expanduser() if args.host_dir else HERE
     host_dir.mkdir(parents=True, exist_ok=True)
     awm_home = (HERE / ".." / ".." / "..").resolve()  # awm.py/awm_ext.py 所在目录

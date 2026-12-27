@@ -24,10 +24,10 @@ AI 发起的代填请求(request_browser_fill)走另一条路:
 
 工作区根目录来源(按优先级):环境变量 AWM_ROOT >
 同目录 awm_native_host.config.json 的 {"root": "..."}。
-原型根目录(awm.py/awm_ext.py 所在目录,第九批修复导入路径):
+项目根目录(awm.py/awm_ext.py 所在目录,修复导入路径):
 环境变量 AWM_HOME > 配置文件 {"awm_home": "..."} >
-环境变量 AWM_PY 的父目录 > 按相对路径找原型根目录。
-找到后把原型根加入 sys.path,awm_ext 才能 import(此前只加载 awm.py,
+环境变量 AWM_PY 的父目录 > 按相对路径找项目根目录。
+找到后把项目根加入 sys.path,awm_ext 才能 import(此前只加载 awm.py,
 register_source 里 import awm_ext 因目录不在 sys.path 而失败)。
 错误不静默:只在失败时写工作区 .index/native-host.log(权限 600,只记
 动作/错误类型,不记授权码/字段值),成功不写该日志(文件不存在是正常
@@ -58,7 +58,7 @@ def host_config():
 
 
 def awm_home():
-    """原型根目录:awm.py 与 awm_ext.py 所在目录。"""
+    """项目根目录:awm.py 与 awm_ext.py 所在目录。"""
     cands = []
     if os.environ.get("AWM_HOME"):
         cands.append(Path(os.environ["AWM_HOME"]).expanduser())
@@ -67,7 +67,7 @@ def awm_home():
         cands.append(Path(str(cfg_home)).expanduser())
     if os.environ.get("AWM_PY"):
         cands.append(Path(os.environ["AWM_PY"]).expanduser().parent)
-    cands.append(HERE / ".." / ".." / "..")  # plugins/browser-extension/native-host -> 原型根
+    cands.append(HERE / ".." / ".." / "..")  # plugins/browser-extension/native-host -> 项目根
     cands.append(HERE)
     for c in cands:
         c = c.resolve()
@@ -237,7 +237,7 @@ def validate(root, code, site_raw, purpose, consume):
 
 def handle(msg):
     if AWM is None:
-        return {"ok": False, "error": "找不到 awm.py(设置环境变量 AWM_PY 或把本脚本放在原型目录内)"}
+        return {"ok": False, "error": "找不到 awm.py(设置环境变量 AWM_PY 或把本脚本放在项目目录内)"}
     root = workspace_root()
     if root is None or not (root / ".index" / "index.db").is_file():
         return {"ok": False, "error": "未配置统一工作区(运行 install_native_host.py 或设置 AWM_ROOT)"}
