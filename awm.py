@@ -2633,10 +2633,18 @@ def _ingest_thread_lock(key: str) -> threading.RLock:
 def _ingest_serialized(root: Path, timeout: float = 1800.0):
     """同一工作区的 ingest 跨进程/跨线程串行执行(可重入)。
 
-    Windows 用 msvcrt.locking 锁首字节,POSIX 用 fcntl.flock;
-    两者都是 OS 持有的建议锁,进程退出/被杀自动释放。同进程多线程
-    先过 threading.RLock,避免 GUI 线程与 CLI 逻辑互相等文件锁;
-    同一线程嵌套调用只计数不重复拿 OS 锁,防自死锁。
+    跨进程锁用专用 SQLite 锁库的 BEGIN IMMEDIATE(CI#41):旧版
+    Windows msvcrt.locking 字节锁在四进程并发时整批挂死 180 秒
+    且输出全空——强制字节锁与 append 模式打开、持锁后
+    truncate/写 pid、等待进程 seek/tell 的组合在 Windows 上
+    不可靠,且锁区间靠缓冲 IO 的文件位置推导,任一环节位置
+    漂移就锁错字节。SQLite 锁是同一套跨平台逻辑:持锁进程
+    在锁库上开写事务占住 RESERVED 锁,等待进程只做
+    BEGIN IMMEDIATE(无读后升级,不会触发防死锁回 locked),
+    busy_timeout 短等加退避重试排队;进程被杀连接断开,
+    OS/SQLite 自动释放,不留死锁。锁库与主索引分离,持锁
+    期间主库正常读写不受影响。同进程多线程先过 RLock,
+    同线程嵌套只计数不重复拿锁,防自死锁。
     """
     root = canon_path(root)
     key = os.path.normcase(str(root))
@@ -2653,47 +2661,43 @@ def _ingest_serialized(root: Path, timeout: float = 1800.0):
             depths[key] -= 1
             thread_lock.release()
         return
-    lock_path = root / ".index" / "ingest.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fh = open(lock_path, "a+b")
-    locked = False
+    lock_dir = root / ".index"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    # check_same_thread=False:GUI 线程拿锁、另一线程释放的
+    # 场景下连接仍可关闭;实际串行由上面的 RLock 保证。
+    con = sqlite3.connect(lock_dir / "ingest-lock.db", timeout=0.2,
+                          check_same_thread=False)
     try:
-        # msvcrt.locking 锁字节区间,文件至少要有 1 字节
-        fh.seek(0, os.SEEK_END)
-        if fh.tell() == 0:
-            fh.write(b"\0")
-            fh.flush()
+        con.execute("PRAGMA busy_timeout=200")
         deadline = time.monotonic() + timeout
         announced = False
         wait_started = time.monotonic()
         while True:
             try:
-                fh.seek(0)
-                if os.name == "nt":
-                    import msvcrt
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(fh.fileno(),
-                                fcntl.LOCK_EX | fcntl.LOCK_NB)
-                locked = True
+                con.execute("BEGIN IMMEDIATE")
                 break
-            except OSError:
+            except sqlite3.OperationalError as e:
+                if "locked" not in str(e).lower() and \
+                        "busy" not in str(e).lower():
+                    raise
                 if time.monotonic() >= deadline:
                     raise TimeoutError(
                         "等待其他归档进程超过 30 分钟,本次未开始归档,"
                         "文件未动;请确认没有卡死的 ingest/watch 后重试")
                 if not announced and time.monotonic() - wait_started >= 1.0:
-                    print("[等待] 另一归档进程正在运行,本进程排队串行执行…")
+                    print("[等待] 另一归档进程正在运行,本进程排队串行执行…",
+                          flush=True)
                     announced = True
                 time.sleep(0.1)
-        # 锁后写 pid 只作人工诊断;首字节仍是锁区间,不写敏感信息
+        # 锁内建表写 pid 只作人工诊断(未提交,释放即回滚);
+        # 首拿锁时锁库为空文件,建表在写事务内完成无竞态。
         try:
-            fh.seek(1)
-            fh.truncate()
-            fh.write(f"pid={os.getpid()}\n".encode("ascii"))
-            fh.flush()
-        except OSError:
+            con.execute("CREATE TABLE IF NOT EXISTS ingest_lock"
+                        "(pid INTEGER, started REAL)")
+            con.execute("DELETE FROM ingest_lock")
+            con.execute("INSERT INTO ingest_lock VALUES(?,?)",
+                        (os.getpid(), time.time()))
+        except sqlite3.Error:
             pass
         depths[key] = 1
         try:
@@ -2701,20 +2705,12 @@ def _ingest_serialized(root: Path, timeout: float = 1800.0):
         finally:
             depths[key] = 0
     finally:
-        if locked:
-            try:
-                fh.seek(0)
-                if os.name == "nt":
-                    import msvcrt
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
-        fh.close()
+        try:
+            con.rollback()
+        except sqlite3.Error:
+            pass
+        con.close()
         thread_lock.release()
-
 
 def ingest_dir(root: Path, src_dir: Path, only=None):
     """归档入口:同一工作区跨进程串行,根治并发 database is locked。"""

@@ -7,6 +7,17 @@
 
 ## 未发布
 
+- 修 CI#41 Windows test_edge 四进程并发整批 180 秒超时输出
+  全空(stress 已过、perf 4.95 秒):msvcrt.locking 强制字节锁
+  与 append 模式打开、持锁后 truncate/写 pid、等待进程
+  seek/tell 组合不可靠,锁区间靠缓冲 IO 位置推导易漂移。
+  跨进程 ingest 锁改专用 SQLite 锁库(.index/ingest-lock.db)
+  BEGIN IMMEDIATE 占写事务,等待进程只做 BEGIN IMMEDIATE
+  退避排队(无读后升级),三平台同一逻辑;进程被杀自动
+  释放。排队提示 flush 输出便于诊断。本地四进程 240 文件
+  1.1 秒、持锁被杀后 0.3 秒可继续,test_edge 28/28、
+  stress 18 项全过。
+
 - 修 CI#40 Windows 性能与中断对账差 1:归档改每 100 文件批量
   提交(单文件 SAVEPOINT 隔离,意图日志句柄复用每条 flush、
   commit 后截断,changes.jsonl 延后一次追加);扩展表/锁/活跃
