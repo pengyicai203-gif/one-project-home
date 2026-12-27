@@ -6,6 +6,7 @@
 AI 发起代填请求:未批准取字段拒绝、popup 批准后取字段成功且二次拒绝、
 站点不符拒绝、CLI approve 路径;install_native_host.py 在临时 HOME 写 manifest。
 """
+from __future__ import annotations
 import json
 import os
 import re

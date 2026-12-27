@@ -112,7 +112,7 @@ async function handleApproveFill(msg) {
   const site = tab && siteOf(tab);
   if (!site) return { ok: false, error: "当前页面不是普通网页,无法填充" };
   const approved = await nativeCall({
-    action: "approve_request", request_id: msg.requestId,
+    action: "approve_request", request_id: msg.requestId, site,
   });
   if (!approved.ok) return Object.assign({ site }, approved);
   const resp = await nativeCall({

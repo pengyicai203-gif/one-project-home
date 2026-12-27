@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>AWM 填充助手</title>
+<title>One Project Home 填充助手</title>
 <style>
   body { font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
          width: 320px; margin: 0; padding: 14px; color: #1a1a1a; }
@@ -16,9 +16,9 @@
           border: 1px solid #ccc; border-radius: 8px; font-size: 13px; }
   button { width: 100%; padding: 9px; margin-top: 10px; border: 0; border-radius: 8px;
            font-size: 14px; cursor: pointer; }
-  #peekBtn { background: #eef2ff; color: #3730a3; }
-  #fillBtn { background: #2563eb; color: #fff; }
-  #fillBtn:disabled { background: #c7d2fe; cursor: not-allowed; }
+  #peekBtn { background: #f7ecd2; color: #6b4e12; }
+  #fillBtn { background: #d9a441; color: #111; }
+  #fillBtn:disabled { background: #e8d5a8; cursor: not-allowed; }
   #fields { margin: 12px 0 0; padding: 0; list-style: none; display: none; }
   #fields li { font-size: 13px; padding: 6px 10px; background: #f9fafb;
                border: 1px solid #e5e7eb; border-radius: 8px; margin-bottom: 6px;
@@ -36,14 +36,14 @@
   .req .secret { color: #b45309; }
   .req .row { display: flex; gap: 8px; }
   .req button { flex: 1; margin-top: 8px; padding: 7px; font-size: 13px; }
-  .req .approve { background: #2563eb; color: #fff; }
-  .req .approve:disabled { background: #c7d2fe; cursor: not-allowed; }
+  .req .approve { background: #d9a441; color: #111; }
+  .req .approve:disabled { background: #e8d5a8; cursor: not-allowed; }
   .req .reject { background: #f3f4f6; color: #374151; }
   #reqEmpty { font-size: 12px; color: #888; }
 </style>
 </head>
 <body>
-  <h1>AWM 填充助手</h1>
+  <h1>One Project Home 填充助手</h1>
   <p class="sub">AI 发起的代填请求在这里确认:核对站点/字段/用途后点确认,插件才把字段填进当前页面。密码只进页面表单,不显示、不保存,AI 看不到。</p>
   <div class="site">当前站点:<b id="site">读取中…</b></div>
   <div class="site" id="sourceStatus" style="display:none"></div>

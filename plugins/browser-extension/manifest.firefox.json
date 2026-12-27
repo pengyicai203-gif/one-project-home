@@ -1,1 +1,41 @@
-{"action": {"default_popup": "popup.html", "default_title": "AWM 填充助手"}, "background": {"scripts": ["background.js"]}, "browser_specific_settings": {"gecko": {"id": "awm-fill@example.invalid", "strict_min_version": "121.0"}}, "description": "凭用户一次性授权,从本地敏感工作区外区填充邮箱/电话/姓名/密码等个人信息。密码只经本地通道进表单,不进 AI 上下文。", "manifest_version": 3, "name": "AI Workspace Manager 填充助手", "permissions": ["activeTab", "scripting", "nativeMessaging", "downloads", "storage", "tabs"], "version": "0.1.0"}
+{
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "One Project Home 填充助手",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "awm-fill@example.invalid",
+      "strict_min_version": "121.0"
+    }
+  },
+  "description": "经你确认后，从本地 One Project Home 敏感区外区填充个人信息。密码只进表单，不进 AI 上下文。需配合本地程序使用。",
+  "manifest_version": 3,
+  "name": "One Project Home 填充助手",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "nativeMessaging",
+    "downloads",
+    "storage",
+    "tabs"
+  ],
+  "version": "0.1.3",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
