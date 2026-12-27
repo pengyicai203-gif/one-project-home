@@ -104,7 +104,7 @@ async function commandSearch() {
   const keyword = await vscode.window.showInputBox({
     title: 'AI Workspace 查文件',
     prompt: '输入文件名或项目名关键词（留空看最近文件）',
-    placeHolder: '例如 tracker、阿福、invoice',
+    placeHolder: '例如 tracker、示例项目、invoice',
   });
   if (keyword === undefined) return;
 

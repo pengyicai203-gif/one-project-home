@@ -6,6 +6,7 @@
 「扩展 → … → 从 VSIX 安装」离线安装;上架市场需另走官方发布流程
 (账号/签名),本脚本不冒充已上架。
 """
+from __future__ import annotations
 import argparse
 import json
 import zipfile

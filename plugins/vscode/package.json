@@ -69,5 +69,5 @@
   "main": "./extension.js",
   "name": "ai-workspace-manager",
   "publisher": "ai-workspace-manager-prototype",
-  "version": "0.1.0"
+  "version": "0.1.3"
 }
