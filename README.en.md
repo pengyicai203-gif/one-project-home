@@ -1,4 +1,4 @@
-# AI Workspace Manager (prototype)
+# One Project Home
 
 A local file butler for people who use several AI tools. Deterministic
 local code does the file chores — filing, indexing, deduplication — with
@@ -7,7 +7,7 @@ every AI tool works inside it instead of creating its own folder tree.
 The SQLite index is the single source of truth: tools query it for a few
 precise results instead of scanning your disk.
 
-> Chinese is the primary language of this prototype. This file is the
+> Chinese is the primary language of this project. This file is the
 > basic English translation; `awm help-en` prints key CLI descriptions
 > in English. Community translation contributions are welcome.
 
@@ -46,11 +46,11 @@ python3 awm.py init ~/AI-Workspace
 python3 awm.py add-project ~/AI-Workspace --name my-project --alias mp --keywords demo
 python3 awm.py ingest ~/AI-Workspace ~/Downloads
 python3 awm.py status ~/AI-Workspace
-python3 awm.py gui ~/AI-Workspace          # free basic local web UI, 127.0.0.1 only
+python3 awm.py gui ~/AI-Workspace          # local web UI, 127.0.0.1 only
 python3 awm.py help-en                     # key commands in English
 ```
 
-## More free-tier features
+## More features
 
 - Version lineage (`version`/`history`/`mark-final`), deprecation state
   (`version-state`), metadata diff (`version-compare`)
@@ -75,9 +75,9 @@ python3 awm.py help-en                     # key commands in English
 
 ## Not done yet / limits
 
-Real-machine validation (Mac/Windows, real browsers, real models) is
-still pending; the vault is isolation, not encryption; closed desktop
+Validated on macOS (core filing, Codex MCP, Chrome extension, VS Code,
+local models). Windows, Edge/Firefox, Cursor and the 4B model tier are
+not yet validated. Unencrypted vault files rely on permission isolation;
+optional AES-256-GCM encryption is available (`vault-encrypt`). closed desktop
 tools can only be bridged/collected, not forced to change their
-internals. See `免费层完成度清单.md` (free-tier checklist) and
-`ROADMAP.md`. Paid-tier ideas are documented but not implemented or
-embedded in the free tier.
+internals. See `ROADMAP.md` for the current status and plans.

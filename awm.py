@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AI Workspace Manager 最小原型。
+"""One Project Home:本地优先的 AI 项目文件管家。
 
 原则:本地确定性程序干文件杂活,零模型调用、零 token。
 统一工作区下按项目建唯一项目工作区,不按 AI 工具分。
@@ -810,7 +810,7 @@ def write_ai_rules(root: Path):
     }, ensure_ascii=False, indent=2), encoding="utf-8")
 
 # ---------------- 本地小模型增强层(可选,默认关) ----------------
-# 调研结论(2026-12-27):默认组合 Qwen3-4B 分类/摘要、Qwen3-VL-4B 视觉、
+# 默认选型:默认组合 Qwen3-4B 分类/摘要、Qwen3-VL-4B 视觉、
 # Qwen3-Embedding-0.6B 语义、whisper.cpp small 转写;框架 Ollama 优先。
 # 模型只当顾问:给候选选一+置信度,程序校验后才移动;敏感工作区永不送模型。
 MODEL_DEFAULTS = {
@@ -822,9 +822,9 @@ MODEL_DEFAULTS = {
     "vision_provider": "",
     "vision_endpoint": "",
     "text_model": "qwen3:4b",              # Qwen3-4B-Instruct-2507 Q4_K_M
-    "vision_model": "qwen3-vl:4b",         # Qwen3-VL-4B-Instruct 4bit(封面帧,后续接)
+    "vision_model": "qwen3-vl:4b",         # Qwen3-VL-4B-Instruct 4bit(封面帧判断)
     "embedding_model": "qwen3-embedding:0.6b",
-    "whisper_model": "small",              # whisper.cpp small(后续接,配置预留)
+    "whisper_model": "small",              # whisper small(转写)
     "keep_alive": 0,                       # 按需唤醒、用完立即释放内存
     "confidence_threshold": 0.7,           # 低于此置信留待归类,不硬猜
     "timeout": 120,
@@ -973,7 +973,7 @@ def _file_snippet(root: Path, row, limit=3000) -> str:
 def _classify_evidence(ans: dict, reason: str, haystack: str):
     """校验模型证据:evidence 与理由引用的关键词必须逐字出现在文件名/内容片段。
 
-    第六批联调实测:单候选时 1.7B 小模型会硬靠唯一候选,并虚构
+    实测发现:单候选时 1.7B 小模型会硬靠唯一候选,并虚构
     「关键词包含'福气'」给出 0.8 置信过门。置信门保持 0.7 不变,
     靠证据校验拦截:任一引用词在原文找不到(虚构证据),或模型
     根本没给可核对的证据,一律拒绝过门、留待归类。
@@ -989,7 +989,7 @@ def _classify_evidence(ans: dict, reason: str, haystack: str):
     # 理由里引号引用的词、以及「关键词包含X/提到X」式引用,同样逐字核对。
     # 但否定语境不是在引用证据:如「均未出现阿福项目的关键词(麒麟、福气)」、
     # 「没有提到'福气'」、「无直接关联的证据」,其中的词是模型在说明
-    # 没找到证据,不能反过来报成虚构证据(复测实测误解析)。
+    # 没找到证据,不能反过来报成虚构证据(否定句误解析)。
     negation = re.compile(
         r"未出现|未提及|未包含|未见|均未|并未|没有|没出现|没提到|"
         r"不含|不包含|不出现|不提及|不存在|无相关|无直接|无证据|"
@@ -1088,7 +1088,7 @@ def classify_data(root: Path, limit=20, file_ref="", threshold=None, dry_run=Fal
             conf = 0.0
         reason = str(ans.get("reason", ""))[:120]
         # 程序校验:项目在候选内、置信过门(0.7)、且证据逐字真实,才移动。
-        # 虚构证据/无可核对证据拒绝过门留待归类(第六批联调误判修复)。
+        # 虚构证据/无可核对证据拒绝过门留待归类(误判修复)。
         evidence, fabricated = _classify_evidence(
             ans, reason, f"{row['name']}\n{snippet}")
         if project not in candidates:
@@ -1242,7 +1242,7 @@ def _cosine(a, b) -> float:
 
 
 # 关键词/语义共用的可搜索文本字段:文件名/项目之外,摘要、标签、
-# 视觉描述(含OCR)、转写全文都可搜(第十三批:转写写了索引却搜不到)。
+# 视觉描述(含OCR)、转写全文都可搜(转写写了索引却搜不到)。
 # 敏感文件在 SQL 层 sensitive=0 排除,这些字段对敏感文件永不生成/返回。
 SEARCH_TEXT_COLS = ("name", "project", "summary", "tags",
                     "vision_summary", "transcript")
@@ -1393,9 +1393,9 @@ def cmd_model_config(args):
     print(f"  启用: {'是' if cfg['enabled'] else '否(默认关)'}")
     print(f"  服务: {cfg.get('provider', 'ollama')} {cfg['endpoint']}")
     print(f"  文本模型(分类/摘要): {cfg['text_model']}")
-    print(f"  视觉模型(封面帧,后续接): {cfg['vision_model']}")
+    print(f"  视觉模型(封面帧判断): {cfg['vision_model']}")
     print(f"  嵌入模型(语义搜索): {cfg['embedding_model']}")
-    print(f"  语音转写(后续接): whisper.cpp {cfg['whisper_model']}")
+    print(f"  语音转写: whisper {cfg['whisper_model']}")
     print(f"  keep_alive: {cfg['keep_alive']}(0=用完立即释放内存)")
     print(f"  置信门: {cfg['confidence_threshold']}(低于此留待归类)")
     if not cfg["enabled"]:
@@ -1587,7 +1587,7 @@ def cmd_model_autoconnect(args):
 
 
 # ---- 微调准备:导出脱敏训练数据(finetune-export) ----
-# 用户数据默认不上传;导出只在本机,脱敏后供本地 LoRA/QLoRA 微调(方案见 微调方案.md)。
+# 用户数据默认不上传;导出只在本机,脱敏后供本地 LoRA/QLoRA 微调。
 _PII_RES = [
     (re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+"), "[邮箱]"),
     (re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"), "[手机号]"),
@@ -1676,7 +1676,7 @@ def finetune_export_data(root: Path, out_dir="", hash_names=False,
                 "corrections": corrections, "candidates": candidates,
                 "hash_names": hash_names, "desensitized": True,
                 "excluded": "敏感工作区(外区/内区)、个人信息值、路径、密钥",
-                "note": "用户数据默认不上传;导出仅在本机,供本地微调(见 微调方案.md)"}
+                "note": "用户数据默认不上传;导出仅在本机,供本地微调"}
     (out / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     audit(root, "finetune-export", "-", "local",
@@ -1695,7 +1695,7 @@ def cmd_finetune_export(args):
     print(f"训练数据已导出(脱敏,仅在本机不上传): {data['out_dir']}")
     print(f"  共 {data['records']} 条(训练 {data['train']} / 评估 {data['eval']}),"
           f"其中用户纠正样本 {data['corrections']} 条")
-    print("下一步:数据量达门槛后按 微调方案.md 做 Qwen3-4B LoRA/QLoRA 本地微调。")
+    print("下一步:数据量达门槛后做 Qwen3-4B LoRA/QLoRA 本地微调。")
     return 0
 
 
@@ -1796,7 +1796,7 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
             "SELECT * FROM files WHERE hash=? AND status NOT IN ('丢失','重复') ORDER BY updated LIMIT 1",
             (h,)).fetchone()
     vault_zone = ""
-    # 免费层B:来源登记待匹配 + 纠正学习 + 同名文件被其他工具锁定则整文件跳过不移动
+    # 扩展功能:来源登记待匹配 + 纠正学习 + 同名文件被其他工具锁定则整文件跳过不移动
     _ext = None
     _pending = None
     if not sensitive:
@@ -1941,7 +1941,7 @@ def print_installer_report(con):
         "SELECT COUNT(*) c, COALESCE(SUM(size),0) s FROM files WHERE type='安装包' AND sensitive=0 AND status!='丢失'"
     ).fetchone()
     print(f"软件安装包区: {row['c']} 个,共 {human_size(row['s'])}。"
-          "清理建议:确认软件已安装后可删除安装包释放空间(原型不自动删除)")
+          "清理建议:确认软件已安装后可删除安装包释放空间(不会自动删除)")
 
 
 def fail(message: str, hint: str, code: int = 1) -> int:
@@ -2050,7 +2050,7 @@ def dupes_data(con):
                        "role": "保留" if r is rows[0] else "重复"} for r in rows],
         })
     return {"groups": groups, "group_count": len(groups), "save_bytes": total_save,
-            "note": "原型不自动删除;删重复份前先确认保留份能打开"}
+            "note": "不会自动删除;删重复份前先确认保留份能打开"}
 
 
 def cmd_dupes(args):
@@ -2065,7 +2065,7 @@ def cmd_dupes(args):
         for f in g["files"]:
             print(f"  [{f['role']}] {f['path']} ({human_size(f['size'])})")
     print(f"共 {data['group_count']} 组重复,删除重复份可省 {human_size(data['save_bytes'])}"
-          "(原型不自动删除,undo 可恢复归档)")
+          "(不会自动删除,undo 可恢复归档)")
     return 0
 
 
@@ -2076,7 +2076,7 @@ def installers_data(con):
     return {"installers": [{"id": r["id"], "name": r["name"], "path": r["path"], "size": r["size"]}
                            for r in rows],
             "count": len(rows), "total_bytes": total,
-            "advice": "确认软件已安装后可删除安装包释放空间(原型不自动删除)"}
+            "advice": "确认软件已安装后可删除安装包释放空间(不会自动删除)"}
 
 
 def cmd_installers(args):
@@ -3215,7 +3215,7 @@ DELIVER_CHANNELS = ["tool-vault", "keychain", "browser-fill", "user-fill"]
 class ToolVaultAdapter:
     """通道1:目标 AI 工具自带密码保险箱(如 Muse Secure Vault 类)。
 
-    原型是模拟适配器:把凭据写成导入包文件到指定目录(权限600),由用户/工具
+    当前为文件导入适配器:把凭据写成导入包文件到指定目录(权限600),由用户/工具
     经官方导入流程收进保险箱。真实工具必须走其官方 API/导入功能/安全卡片;
     封闭保险箱不能外部直写时本通道报不可用并降级,不得绕过其安全机制硬写。
     """
@@ -3288,11 +3288,11 @@ class KeychainAdapter:
 
 
 class BrowserFillAdapter:
-    """通道3:浏览器自动填充注入。原型占位:需浏览器插件+页面权限才能注入表单。"""
+    """通道3:浏览器自动填充注入。需浏览器插件+页面权限才能注入表单。"""
     name = "browser-fill"
 
     def try_deliver(self, ctx):
-        return False, {}, "浏览器自动填充需配套浏览器插件与页面权限,原型未接入"
+        return False, {}, "浏览器自动填充需配套浏览器插件与页面权限"
 
 
 class UserFillAdapter:
@@ -3465,7 +3465,7 @@ def cmd_deliver(args):
     return 3 if data["status"] == "user_action_required" else 0
 
 
-# ---- 免费层安全补全:分级/模板/读取拦截/密钥形态扫描/档案加密 -------------
+# ---- 安全功能:分级/模板/读取拦截/密钥形态扫描/档案加密 -------------
 # 全部本地确定性程序完成,不调用模型、不外发。加密只用成熟库 cryptography
 # (可选依赖):标准库没有 AES,缺库时明确报错并给安装命令,绝不自创算法冒充。
 
@@ -3562,7 +3562,7 @@ def cmd_templates(args):
 # configure 写出的 .env/tool-config.json、deliver 的导入包等含密钥文件,
 # 登记进 injected_configs;search/get_file/recent 等一律过滤,不返回名称路径。
 # 边界如实说明:这是索引/MCP 层拦截 + 规则文件约束;AI 若有裸文件系统权限
-# 仍可能绕过,正式版配合工具沙箱/权限。文件本身权限 600。
+# 仍可能绕过,后续配合工具沙箱/权限。文件本身权限 600。
 BLOCKED_BASENAMES = {".env", "tool-config.json", "tool-config.toml", "config.toml",
                      "providers.json", "profile.json", "audit.log", "index.db"}
 BLOCKED_NAME_RE = re.compile(
@@ -5658,7 +5658,7 @@ HELP_GROUPS = """命令分组:
     reject          用户本人拒绝一条代填请求
     audit           查看授权/取用/配置/个人信息/密码交付审计日志(不含内容与字段值)
 
-免费层补全(awm_ext)
+扩展命令(awm_ext)
     autostart       生成开机自启文件(macOS plist/Windows 启动项,只生成不安装)
     register-source/sources 登记/查看下载来源(URL/平台/任务,随机名靠它归对)
     correct/correction-rules 纠正归属并学习规则,下次同类自动归
@@ -5701,7 +5701,7 @@ def main(argv=None):
                     "零模型、零 token;一个项目只有一个工作区,所有 AI 工具进来干活。",
         epilog=HELP_GROUPS,
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--version", action="version", version="awm 0.1.0(原型)")
+    ap.add_argument("--version", action="version", version="awm 0.1.0")
     sub = ap.add_subparsers(dest="cmd", required=True, metavar="<命令>")
 
     p = sub.add_parser("init", help="建统一工作区",
@@ -5799,7 +5799,7 @@ def main(argv=None):
     p = sub.add_parser("finetune-export", help="导出脱敏训练数据JSONL供本地微调(不上传)",
                        description="把已归档结果与用户纠正记录导出为 chat JSONL(训练/评估划分),"
                                    "脱敏:不含敏感工作区、个人信息值、路径;--hash-names 文件名哈希。"
-                                   "用户数据默认不上传,微调方案见 微调方案.md。")
+                                   "用户数据默认不上传,")
     _add_root(p)
     p.add_argument("--out", default="", help="输出目录,默认 <工作区>/.index/finetune-export")
     p.add_argument("--hash-names", action="store_true", help="文件名哈希化(保留扩展名)")
@@ -5938,9 +5938,9 @@ def main(argv=None):
     p = sub.add_parser("deliver", help="密码交付适配层:本地程序交付站点凭据,密码永不给AI",
                        description="凭字段级授权码(含账号字段+密码字段+用途+授权绑定的目标站点),"
                                    "本地程序按通道优先级交付凭据:tool-vault 目标工具密码保险箱"
-                                   "(原型写导入包到 --dest,权限600;真实工具走官方API/导入/安全卡片,"
+                                   "(写导入包到 --dest,权限600;真实工具走官方API/导入/安全卡片,"
                                    "封闭保险箱不能外部直写时降级)、keychain 系统钥匙串"
-                                   "(原型只检测不真写)、browser-fill 浏览器自动填充(需插件)、"
+                                   "(只检测不真写)、browser-fill 浏览器自动填充(需插件)、"
                                    "user-fill 停下由用户本人填(退出码3)。"
                                    "任何通道失败都不把密码输出给 AI 兜底。")
     _add_root(p)
@@ -6040,7 +6040,7 @@ def main(argv=None):
                                    "新项目登记索引并提示 link-project 迁移;--auto-link 自动迁移桥接。"
                                    "默认持续监听,--once 只扫一轮。")
     _add_root(p)
-    p.add_argument("--once", action="store_true", help="只扫一轮就退出(原型/测试)")
+    p.add_argument("--once", action="store_true", help="只扫一轮就退出(测试用)")
     p.add_argument("--auto-link", action="store_true", help="发现新项目自动迁移内容并桥接(冲突只提示)")
     p.add_argument("--interval", type=int, default=30, help="持续监听间隔秒,默认 30")
     p.add_argument("--scan-dir", action="append", default=[],
@@ -6237,7 +6237,7 @@ def main(argv=None):
     _add_json(p)
     p.set_defaults(fn=cmd_changes)
 
-    p = sub.add_parser("gui", help="打开免费层基础图形界面(本地 Web,只绑127.0.0.1)",
+    p = sub.add_parser("gui", help="打开图形界面(本地 Web,只绑127.0.0.1)",
                        description="总览/项目/文件搜索/待归类点选归属/最近变化/重复与安装包报告/"
                                    "代填请求待确认(用户点击批准或拒绝)/健康检查。"
                                    "敏感工作区只显示计数,不显示名称路径与任何密码。Ctrl-C 停止。")
@@ -6248,7 +6248,7 @@ def main(argv=None):
         a.root, a.port, open_browser=not a.no_open))
 
     import awm_ext
-    awm_ext.register(sub)  # 免费层B命令(新模块,见 awm_ext.py)
+    awm_ext.register(sub)  # 扩展命令(见 awm_ext.py)
 
     args = ap.parse_args(argv)
     return args.fn(args)

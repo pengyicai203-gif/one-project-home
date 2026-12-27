@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""示例演示:用临时样例实测归档/待归类/移动sync/搜索/undo。只动原型目录内样例。"""
+"""示例演示:用临时样例演示归档/待归类/移动sync/搜索/undo。只动项目目录内样例。"""
 import os
 import re
 import shutil
@@ -275,7 +275,7 @@ def main():
                         "--dest", DOWNLOADS / "vault-import")
     assert fake_pw not in site_out
     print("站点不符拒绝且不泄露密码: OK")
-    # tool-vault 通道交付成功:模拟适配器写导入包,输出无假密码,导入包权限600
+    # tool-vault 通道交付成功:模拟适配器写导入包,输出无示例密码,导入包权限600
     import_dir = DOWNLOADS / "vault-import"
     del_out = run("deliver", DEMO, code6, "--tool", "vault-ai",
                   "--purpose", "登录某平台", "--site", "demo.example.invalid",

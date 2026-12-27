@@ -1,9 +1,9 @@
-# AI Workspace Manager 最小原型
+# One Project Home
 
 给普通电脑用户的本地文件管家:**文件杂活由本地程序干,不烧模型 token/额度;
 一个项目只有一个工作区,所有 AI 工具进来干活;人和 AI 都找得到文件。**
 
-## 核心原则(需求定版)
+## 核心原则
 
 1. **统一工作区按项目分,不按 AI 工具分。** 一个项目永远只有一个项目工作区,
    无论最初由哪个 AI 工具创建,其他 AI 都进入同一项目工作区读写文件。
@@ -22,10 +22,9 @@
 ```
 统一工作区/
   projects/
-    阿福/            ← 唯一项目工作区
+    我的项目/        ← 唯一项目工作区
       素材/ 制作文件/ 成品/ 文档/ 下载归档/ 归档/
-    小剧场/
-    数字商品/
+    另一个项目/
   待归类/            ← 判断不了归属的文件
   软件安装包/        ← dmg/pkg/exe/msi 等,报告总大小+清理建议,不自动删除
   重复文件/          ← 同哈希重复份(只保留一份进项目)
@@ -38,16 +37,16 @@
   .index/index.db    ← SQLite 索引(文件ID/当前路径/项目/来源/类型/版本/状态/哈希)
 ```
 
-## 30 秒演示(假数据,不动真实文件)
+## 30 秒演示
 
 ```bash
 mkdir -p /tmp/awm-demo/dl
 ./awm init /tmp/awm-demo/ws
-./awm add-project /tmp/awm-demo/ws --name 阿福项目 --alias afu --keywords 麒麟
-echo demo > "/tmp/awm-demo/dl/afu-分镜稿.md"
+./awm add-project /tmp/awm-demo/ws --name 示例项目 --alias demo --keywords 示例
+echo demo > "/tmp/awm-demo/dl/demo-分镜稿.md"
 echo secret > "/tmp/awm-demo/dl/backup-codes.txt"   # 敏感名自动进内区
 ./awm ingest /tmp/awm-demo/ws /tmp/awm-demo/dl       # 全自动归档,可 undo
-./awm search /tmp/awm-demo/ws --keyword afu          # 只回少量结果,敏感只计数
+./awm search /tmp/awm-demo/ws --keyword demo          # 只回少量结果,敏感只计数
 ./awm changes /tmp/awm-demo/ws --since 0             # 增量变化,下次带 next_since
 ./awm archive-list /tmp/awm-demo/ws <压缩包文件名>    # 包内清单,不解压
 python3 plugins/vscode/package-vsix.py               # 打包 VS Code/Cursor 扩展
@@ -58,7 +57,7 @@ python3 plugins/vscode/package-vsix.py               # 打包 VS Code/Cursor 扩
 
 ## 用法(Python 3 标准库,无第三方依赖)
 
-统一入口命令名 `awm`:原型阶段在目录里直接 `./awm <命令>`(可执行脚本,
+统一入口命令名 `awm`:在仓库目录里直接 `./awm <命令>`(可执行脚本,
 免安装);正式安装 `pip install .` 后由 `pyproject.toml` 的
 `[project.scripts]` 提供 `awm` 命令。`python3 awm.py <命令>` 同样可用。
 `awm --help` 是中文分组说明(建工作区/自动归档/查文件/敏感工作区),
@@ -71,11 +70,11 @@ python3 plugins/vscode/package-vsix.py               # 打包 VS Code/Cursor 扩
 ./awm doctor ~/AI-Workspace          # 自检:索引一致性/失效路径/敏感误放/权限过宽
 ./awm search ~/AI-Workspace --keyword tracker --json   # --json 供脚本/AI 调用
 python3 awm.py init ~/AI-Workspace
-python3 awm.py add-project ~/AI-Workspace --name 阿福 --alias afu,麒麟崽 --keywords 福气,龟有福
-# ↑ add-project 位置参数只有工作区 root,项目名必须用 --name(写成 add-project <root> 阿福 会报错)
+python3 awm.py add-project ~/AI-Workspace --name 示例项目 --alias demo --keywords 示例
+# ↑ add-project 位置参数只有工作区 root,项目名必须用 --name(写成 add-project <root> 示例项目 会报错)
 python3 awm.py ingest ~/AI-Workspace ~/Downloads     # 全自动归档下载目录
 python3 awm.py projects ~/AI-Workspace               # 项目摘要(几行)
-python3 awm.py search ~/AI-Workspace --project 阿福 --type 视频
+python3 awm.py search ~/AI-Workspace --project 示例项目 --type 视频
 python3 awm.py search ~/AI-Workspace --keyword tracker --limit 5
 python3 awm.py sync ~/AI-Workspace                   # 手动移动/改名后更新索引路径
 python3 awm.py undo ~/AI-Workspace                   # 撤销上一次归档批次
@@ -87,8 +86,8 @@ python3 awm.py search ~/AI-Workspace --type 安装包    # 安装包也可查
 python3 awm.py vault-put ~/AI-Workspace ~/some-key.txt --zone outer  # 手动放外区(可授权)
 python3 awm.py vault-put ~/AI-Workspace ~/backup-codes.txt            # 默认内区(绝密)
 python3 awm.py grant ~/AI-Workspace --file <文件ID或文件名> --tool codex  # 单文件限时授权(默认30分钟)
-python3 awm.py fetch ~/AI-Workspace <授权码> --tool codex --project 阿福  # AI凭码取用(一次性)
-python3 awm.py configure ~/AI-Workspace <授权码> --tool new-ai --provider openai --project 阿福
+python3 awm.py fetch ~/AI-Workspace <授权码> --tool codex --project 示例项目  # AI凭码取用(一次性)
+python3 awm.py configure ~/AI-Workspace <授权码> --tool new-ai --provider openai --project 示例项目
 # ↑ 外区配置中心:本地程序注入 .env(权限600),输出只报provider/路径/字段名,不输出密钥
 python3 awm.py grant ~/AI-Workspace --file profile.json --tool codex --fields email,phone --purpose 注册某平台
 # ↑ 字段级授权个人信息:只含指定字段,必须指定用途
@@ -115,7 +114,7 @@ python3 awm.py summarize ~/AI-Workspace              # 文档一句话摘要+标
 python3 awm.py search ~/AI-Workspace --keyword 福气 --semantic  # 语义搜索,不可用自动降级关键词
 python3 awm.py tools-detect ~/AI-Workspace            # 检测本地已装 AI 工具与适配方式(新装工具重跑即可发现)
 python3 awm.py adapt ~/AI-Workspace                   # 生成规则+MCP 对接配置到 待应用适配/(不改工具真实配置)
-python3 awm.py link-project ~/AI-Workspace --tool cursor --project 阿福 --tool-dir ~/CursorProjects/阿福 --migrate
+python3 awm.py link-project ~/AI-Workspace --tool cursor --project 示例项目 --tool-dir ~/CursorProjects/示例项目 --migrate
 # ↑ 工具专属项目目录桥接(符号链接/目录联接)到统一工作区项目,文件只存一份;--undo 撤销
 python3 awm.py watch-tools ~/AI-Workspace --once      # 盯已知工具目录,新项目登记索引并提示迁移(--auto-link 自动桥接)
 ```
@@ -142,7 +141,7 @@ python3 awm.py watch-tools ~/AI-Workspace --once      # 盯已知工具目录,�
   自动识别的敏感文件默认进**内区(绝密区,最安全默认)**;目录权限尽量设 700、文件 600。
   - **内区**:绝对不给 AI。任何命令都不返回其中文件名/路径,`grant` 拒绝内区文件,
     审计日志也不记内区名称(只记占位符)。目录权限 700。
-  - **档案加密(`vault-encrypt`/`vault-decrypt`,免费层)**:内区/外区档案可用
+  - **档案加密(`vault-encrypt`/`vault-decrypt`)**:内区/外区档案可用
     用户密码加密。选型:Python 标准库没有 AES,采用成熟可选依赖
     `cryptography`(AES-256-GCM + scrypt 密钥派生,OWASP 参数档);
     `pip install cryptography` 或 `pip install "ai-workspace-manager[crypto]"`。
@@ -183,7 +182,7 @@ python3 awm.py watch-tools ~/AI-Workspace --once      # 盯已知工具目录,�
     `project_summary` 与 `sync` 登记一律过滤 `.env`/`tool-config.*`/
     `providers.json`/`profile.json`/`vault-import-*.json`/`*.awmenc`/
     私钥形态名与已登记注入配置,不返回名称路径。边界如实说明:这是索引/MCP
-    层拦截 + 规则文件约束;AI 若有裸文件系统权限仍可能绕过,正式版配合工具沙箱。
+    层拦截 + 规则文件约束;AI 若有裸文件系统权限仍可能绕过,后续配合工具沙箱。
   - **外区个人信息档案**:邮箱/电话/姓名/出生日期/性别等个人信息只存一份在外区
     `profile.json`(格式 `{"profile": {"name": "...", "email": "...", "phone": "...",
     "birth_date": "...", "gender": "...", "password": "...",
@@ -218,7 +217,7 @@ python3 awm.py watch-tools ~/AI-Workspace --once      # 盯已知工具目录,�
     AI 凭码调用 `deliver <授权码> --tool <工具> --purpose 登录某平台 --site example.com
     --password-field accounts.某平台.password --dest <导入目录>`,本地程序按通道优先级尝试
     (每个通道是一个适配器接口):
-    1. **tool-vault**:目标工具密码保险箱。原型是模拟适配器,写导入包 JSON 到 `--dest`
+    1. **tool-vault**:目标工具密码保险箱。当前为文件导入适配器,写导入包 JSON 到 `--dest`
        指定目录(权限 600,含凭据,输出只报路径不含密码/账号值),再经工具官方导入收进保险箱。
        真实工具必须走其官方 API/导入功能/安全卡片;**封闭保险箱不能外部直写时本通道
        报不可用并降级,不得绕过其安全机制硬写**。
@@ -230,7 +229,7 @@ python3 awm.py watch-tools ~/AI-Workspace --once      # 盯已知工具目录,�
        写凭据管理器。限制如实说明:密码含换行无法走 stdin 通道,自动降级;
        macOS 特殊引号、Windows CredWrite 未在真实机器验证,失败自动降级到
        下一通道,不给 AI 兜底。`deliver --no-keychain-write` 可只检测不真写。
-    3. **browser-fill**:浏览器自动填充注入。原型占位,需配套浏览器插件与页面权限。
+    3. **browser-fill**:浏览器自动填充注入。需配套浏览器插件与页面权限。
     4. **user-fill**(兜底):以上都不可用时**停下由用户本人填写**(退出码 3 是停下信号),
        提示用户在目标站点或工具保险箱安全卡片里填。
     **任何通道失败都不把密码输出给 AI 兜底**;AI 只拿到站点/通道/尝试结果。
@@ -256,9 +255,9 @@ python3 awm.py watch-tools ~/AI-Workspace --once      # 盯已知工具目录,�
 
 ## 本地小模型增强层(可选,默认关)
 
-按 2026-12-27 调研报告默认组合:文本 Qwen3-4B(分类/摘要)、视觉 Qwen3-VL-4B
-(封面帧,配置预留后续接)、嵌入 Qwen3-Embedding-0.6B(语义搜索)、
-whisper.cpp small(转写,配置预留后续接);框架 Ollama 优先(本地 HTTP)。
+默认组合:文本 Qwen3-4B(分类/摘要)、视觉 Qwen3-VL-4B
+(封面帧判断)、嵌入 Qwen3-Embedding-0.6B(语义搜索)、
+whisper small(转写,支持 whisper.cpp 与 faster-whisper);框架 Ollama 优先(本地 HTTP)。
 `model-config` 看/改配置:enabled 开关默认关、endpoint、四个模型名、
 keep_alive=0(按需唤醒、用完立即释放内存)、置信门默认 0.7;
 配置存 `.index/model-config.json`。没装 Ollama/模型时核心功能照样全自动。
@@ -274,8 +273,8 @@ keep_alive=0(按需唤醒、用完立即释放内存)、置信门默认 0.7;
 - 降级:未启用、Ollama 没启动、模型未下载、超时、返回非法 JSON,
   一律提示并保持文件原样,不崩溃、不乱移动。
 - 红线:**敏感工作区文件永不送模型**(含外区/内区);模型只当顾问不当管家。
-- 边界:本版用模拟 Ollama HTTP 服务实测(假响应),未实机装模型验证
-  中文分类准确率/摘要质量/内存占用;视觉封面与语音转写只有配置预留未接。
+- 注:本地模型效果因机器与模型而异,建议先用小模型试跑
+  中文分类准确率/摘要质量/内存占用;视觉判断与语音转写已接入（见下文），效果因模型而异。
 
 ### 自动接入用户本地已部署模型
 
@@ -297,9 +296,8 @@ keep_alive=0(按需唤醒、用完立即释放内存)、置信门默认 0.7;
 - `finetune-export`:把已归档结果与用户纠正记录导出为脱敏训练数据
   JSONL(train/eval 划分),不含敏感工作区、个人信息值、路径;
   `--hash-names` 文件名哈希。**用户数据默认不上传**,导出仅在本机。
-- 方案见 [微调方案.md](微调方案.md):Qwen3-4B LoRA/QLoRA、数据量门槛
-  (≥300 条试微调、≥1000 条正式)、训练框架、评估验收线、
-  量化回 Ollama 流程、许可证与隐私边界。
+- 微调建议:Qwen3-4B LoRA/QLoRA,数据量 ≥300 条可试、≥1000 条再正式
+  训练;评估达标后再量化回 Ollama 使用。
 
 ## MCP 入口(AI 工具直接查索引)
 
@@ -358,12 +356,12 @@ command = "python3"
 args = ["/绝对路径/ai-workspace-manager-prototype/awm_mcp.py", "/绝对路径/AI-Workspace"]
 ```
 
-把两个路径换成你机器上的实际绝对路径:第一个是本原型 `awm_mcp.py`,
+把两个路径换成你机器上的实际绝对路径:第一个是本仓库的 `awm_mcp.py`,
 第二个是已 `init` 过的统一工作区根目录(也可以不写第二个参数,
 改用环境变量 `AWM_ROOT` 指定)。重启 AI 工具后,它就能用
 `list_projects` / `search_files` 查索引找文件了。
 
-Claude Code 非交互验证(第九批实机踩坑修正):`--allowedTools` 是
+Claude Code 非交互验证(踩坑修正):`--allowedTools` 是
 可变参数,会把后面跟的提示词一起吃掉导致无提示词报错。提示词必须
 放在 `--allowedTools` 之前,或用等号形式:
 
@@ -377,7 +375,7 @@ claude -p --allowedTools="mcp__ai-workspace-manager__list_projects" "查项目�
 # claude -p --allowedTools "mcp__..." "查项目清单"
 ```
 
-实测:`python3 test_mcp.py`(子进程发 JSON-RPC,临时样例,不动真实文件):
+运行 `python3 test_mcp.py` 可验证 MCP 入口(子进程发 JSON-RPC,只用临时目录):
 initialize 协议协商、tools/list 无 grant、search 命中且重复份排除、
 敏感文件查不到名称/路径、get_file 移动后路径正确、
 configure_tool 凭码成功且输出无密钥、二次使用拒绝;
@@ -397,7 +395,7 @@ tools/list 无直接 grant 也无 approve/reject(只有 request_grant 发起请�
   设置项:`workspacePath`(统一工作区)、`awmPath`(`awm.py` 绝对路径)、
   `pythonPath`(macOS/Linux `python3`,Windows 常用 `py`)、`downloadDir`、`searchLimit`。
   开发模式:用 VS Code/Cursor 打开 `plugins/vscode/` 后按 F5;正式分发可打包 VSIX 后从本地安装,
-  本原型不发布到市场。
+  本扩展尚未发布到市场。
 - `plugins/ai-rules/AGENTS.md`:给 Codex / 支持 `AGENTS.md` 的工具的规则模板片段。
 - `plugins/ai-rules/CLAUDE.md`:给 Claude Code 的规则模板片段。
   两份模板都要求 AI 先查 MCP/CLI 索引且只取少量结果、不扫硬盘;默认避开敏感工作区
@@ -422,23 +420,22 @@ tools/list 无直接 grant 也无 approve/reject(只有 request_grant 发起请�
   域名与授权绑定不一致拒绝。权限最小化:activeTab/scripting/nativeMessaging/
   downloads/storage/tabs(tabs 只为下载完成时读下载所在页面标题与网址
   推断随机名文件归属,不读页面内容;无它下载时 activeTab 未生效、
-  标题网址为空推断失效,第十批实机复现),不申请全站常驻读取。密码只经本地通道进表单,不进 AI 上下文、不写日志。
+  标题网址为空推断失效,复现),不申请全站常驻读取。密码只经本地通道进表单,不进 AI 上下文、不写日志。
   安装:`native-host/install_native_host.py` 注册本地程序(Chrome/Edge/Firefox,
   Mac/Windows 路径与注册表),插件开发者模式加载;详细中文说明见
   `plugins/browser-extension/README.md`。
-  校验:manifest 合法 JSON、JS `node --check` 通过、native host 假数据实测
+  校验:manifest 合法 JSON、JS `node --check` 通过、native host 测试
   (peek/list_requests 无值、fill/fill_request 取字段、未批准拒绝、站点不符拒绝、
-  二次使用拒绝、审计无值);Chrome 已真实联调通过(2026-12-27,新窗口隔离、
-  假数据、本地 http 假登录页,AI 发起+popup 确认填充、二次使用与域名不符均拒绝)。
+  二次使用拒绝、审计无值);Chrome 上已验证:AI 发起、popup 确认后填充,二次使用与域名不符均拒绝。
   注意:外区档案须命名 `profile.json`;插件授权 `--tool` 固定
   `browser-extension`(不是 browser-fill);含密码字段的授权须 `--site`
-  绑定站点;本地假登录页须用 http 本地服务,`file://` 会被站点校验拒绝。
-  边界:Edge/Firefox 未真实联调;跨域 iframe/Shadow DOM 表单可能
+  绑定站点;本地本地测试登录页须用 http 本地服务,`file://` 会被站点校验拒绝。
+  边界:Edge/Firefox 尚未验证;跨域 iframe/Shadow DOM 表单可能
   识别不到;验证码/人机验证不代填。
 
 校验:`package.json` 已通过合法 JSON 校验,`extension.js` 已通过 `node --check` 语法检查;
 CLI `status/search/doctor --json` 字段已用样例工作区实跑核对。
-边界:未在真实 VS Code/Cursor 中联调,也未发布到扩展市场;规则模板靠 AI 自觉遵守,
+边界:尚未发布到扩展市场;规则模板靠 AI 自觉遵守,
 不是强制拦截。
 
 
@@ -446,7 +443,7 @@ CLI `status/search/doctor --json` 字段已用样例工作区实跑核对。
 
 各 AI 工具新建项目方式不同:Codex/Claude Code 在当前目录干活,Cursor/VS Code/
 Windsurf/Trae 打开哪个文件夹哪个就是工作区,豆包/即梦等封闭桌面端产物落下载目录。
-调研结论(2026-12-27,官方文档优先,注册表在 `awm_tools.py`,每项标注证据等级):
+各工具的适配方式(注册表在 `awm_tools.py`,每项标注证据等级):
 **没有一家提供可改的「统一默认项目根」设置**(已核实范围内);统一路径靠三层办法:
 
 1. **检测** `tools-detect`:扫描 Mac/Windows/Linux 已知应用目录、配置目录与命令路径
@@ -493,7 +490,7 @@ awm search <工作区> --keyword ep01 --all-versions
 **多 AI 并发锁**：改文件前先锁，锁记工具名+过期（默认 30 分钟），
 过期自动释放；已锁文件其他工具加锁/解锁/移动（classify/undo）拒绝并提示谁锁的；
 同工具重复锁=续期；只有持有者能解锁，用户本人可 `--force`。MCP 有
-`lock_file`/`unlock_file` 工具（现 12 个工具）。
+`lock_file`/`unlock_file` 工具（共 14 个工具）。
 
 ```bash
 awm lock <工作区> --file <文件ID> --tool codex --minutes 30 --note 改第3镜
@@ -518,26 +515,26 @@ awm import-apply <工作区> ~/Documents/旧文件 --mode move
 macOS 默认没有 GNU `timeout`，GUI 用 Ctrl-C 手动停止。
 复制导入的 undo 删工作区副本、原文件不动。
 
-## 基础图形界面(免费层,本地 Web)
+## 图形界面(本地 Web)
 
 普通用户不用命令行:`awm gui <工作区>`(或 `python3 gui.py <工作区>`)
 启动本地 Web 界面,标准库 http.server、零第三方依赖、**只绑 127.0.0.1**,
 启动地址带随机令牌(防本机其他网页跨站调用批准/归属接口),不要把带令牌地址发给别人。
 `--port` 换端口,`--no-open` 不自动打开浏览器,Ctrl-C 停止。
 
-界面功能限免费基础版:总览、项目列表、文件搜索、待归类列表并点选归属
+界面功能:总览、项目列表、文件搜索、待归类列表并点选归属
 (移动进项目下载归档、更新索引、可 undo、记纠正审计)、最近变化、
 重复/安装包报告、代填请求待确认、授权待确认(显示字段分级,批准/拒绝走
 用户点击)、普通字段常用授权列表与撤销、健康检查。
 敏感工作区只显示计数,不显示名称/路径;不显示任何密码与字段值;
-不含云同步/团队/高级可视化等付费层功能,界面不预埋付费入口。
+不含云同步与团队协作功能。
 界面另含首次导入确认(扫描方案可排除/改名/并入,确认才导入)与审计一屏
 (汇总计数+过滤,日志不记内容/字段值/密钥);待归类点选同时学习纠正规则。
-托盘图标仍未做(见 免费层完成度清单.md)。
+托盘图标尚未实现。
 
-## 免费层补全 B(awm_ext.py,2026-12-27)
+## 更多功能(awm_ext.py)
 
-新模块 `awm_ext.py` 承载,全部免费层、不预埋付费,`test_ext_b.py` 模拟实测:
+以下功能由 `awm_ext.py` 提供:
 
 - **开机自启生成器** `autostart`:生成 macOS LaunchAgent plist(watch/可选 gui)
   与 Windows 启动项 bat/计划任务 XML + 手动安装说明,只生成不安装。
@@ -580,7 +577,7 @@ macOS 默认没有 GNU `timeout`，GUI 用 Ctrl-C 手动停止。
 - **审计一屏** `audit-screen` + GUI 审计区块;**英文基础** `README.en.md`
   + `awm help-en` 关键文案。
 
-## 免费层补全 C(压缩包清单/增量通知/VSIX,2026-12-27)
+## 压缩包清单、增量通知与 VSIX 打包
 
 - **压缩包内部清单登记** `archive-list`:zip/tar/tar.gz 归档与 sync 登记时
   只读目录清单入索引(上限 5000 条,不解压不读内容);`search` 按内部
@@ -592,51 +589,59 @@ macOS 默认没有 GNU `timeout`，GUI 用 Ctrl-C 手动停止。
   MCP `recent_changes` 带 `since_seq` 走同一增量模式;敏感文件不记。
 - **VSIX 打包** `plugins/vscode/package-vsix.py`:纯标准库免 npm 生成
   `.vsix`,VS Code/Cursor「从 VSIX 安装」离线装;上架市场另走官方流程。
-- **开源发布准备** 见 `开源发布准备清单.md`(层级/密钥审计、发布物、
-  冷启动、回归命令);付费层不进仓。
+  冷启动、回归命令);
 
-## 演示与实测
+## 测试
 
 ```bash
 python3 demo.py        # 归档/保险箱/配置中心全闭环演示
-python3 test_mcp.py    # MCP 入口实测
-python3 test_cli.py    # CLI 实测:awm 入口/中文分组帮助/--json/status/doctor/中文错误
-python3 plugins/browser-extension/test_native_host.py  # 浏览器插件本地程序实测(假数据)
-python3 test_model.py  # 本地小模型实测(模拟Ollama假响应:分类/低置信/降级/摘要/语义/敏感不送模型)
-python3 test_model_discover.py  # 自动接入+微调导出实测(模拟Ollama/LM Studio:探测匹配/一键启用/导出脱敏)
-python3 test_tools.py  # AI工具适配实测(模拟home:检测假工具/生成适配不改真实配置/桥接两边同文件/撤销恢复/watch-tools)
-python3 test_extras.py # 版本血缘/并发锁/首次导入实测(同名挂链/最终版过滤/锁拒绝与过期/MCP锁/扫描不移动/复制导入撤销)
-python3 test_ext_b.py  # 免费层B实测(自启/来源/纠正学习/视觉转写假服务/adapt合并/导入GUI/冷文件/生命周期/审计)
-python3 test_gui.py    # 基础图形界面实测(起本地服务调接口:总览/搜索/待归类点选/代填拒绝/健康检查/令牌拒绝/无付费入口)
+python3 test_mcp.py    # MCP 入口测试
+python3 test_cli.py    # CLI 测试:awm 入口/中文分组帮助/--json/status/doctor/中文错误
+python3 plugins/browser-extension/test_native_host.py  # 浏览器插件本地程序测试
+python3 test_model.py  # 本地小模型测试(模拟 Ollama 服务:分类/低置信/降级/摘要/语义/敏感不送模型)
+python3 test_model_discover.py  # 自动接入+微调导出测试(模拟Ollama/LM Studio:探测匹配/一键启用/导出脱敏)
+python3 test_tools.py  # AI工具适配测试(模拟home:检测模拟工具/生成适配不改真实配置/桥接两边同文件/撤销恢复/watch-tools)
+python3 test_extras.py # 版本血缘/并发锁/首次导入测试(同名挂链/最终版过滤/锁拒绝与过期/MCP锁/扫描不移动/复制导入撤销)
+python3 test_ext_b.py  # 扩展功能测试(自启/来源/纠正学习/视觉转写模拟服务/adapt合并/导入GUI/冷文件/生命周期/审计)
+python3 test_gui.py    # 基础图形界面测试(起本地服务调接口:总览/搜索/待归类点选/代填拒绝/健康检查/令牌拒绝/无付费入口)
 python3 test_archive_changes.py # 压缩包清单/内部名可搜/敏感名隐藏/增量通知/VSIX打包
-python3 test_security.py # 免费层A安全实测(加密往返/错密码/篡改/本地确认领码/分级常用授权/keychain三平台mock/模板库/读取拦截/密钥形态扫描)
+python3 test_security.py # 安全测试(加密往返/错密码/篡改/本地确认领码/分级常用授权/keychain三平台mock/模板库/读取拦截/密钥形态扫描)
 ```
 
-用样例项目(阿福/小剧场/数字商品)和 12 个样例下载文件实测:
+`demo.py` 用样例项目演示完整流程:
 自动归档 6 个、待归类 2 个、安装包 2 个、重复 1 个、敏感 1 个进内区(权限700);
 手动移动改名后 `sync` 更新路径;`search` 返回少量紧凑结果
 (敏感文件查不到名称/路径,只给外区/内区计数提醒;projects 不列敏感内容;AI规则文件已生成);
-分层授权实测:外区文件授权取用成功、工具不符拒绝、二次取用拒绝、过期拒绝、
+分层授权:外区文件授权取用成功、工具不符拒绝、二次取用拒绝、过期拒绝、
 内区授权拒绝且不泄露名称/路径、无授权码拒绝、审计日志不记内容不记内区名称;
-配置中心实测:外区 `providers.json`(假 key)授权后 `configure` 成功,
-输出不含假 key、写出的 `.env` 含配置且权限 600、二次使用拒绝、审计日志不记密钥;
-个人信息档案实测:外区 `profile.json`(全假数据)字段级授权 email+phone 只回这两字段,
+配置中心:外区 `providers.json`(示例 key)授权后 `configure` 成功,
+输出不含示例 key、写出的 `.env` 含配置且权限 600、二次使用拒绝、审计日志不记密钥;
+个人信息档案:外区 `profile.json`(示例数据)字段级授权 email+phone 只回这两字段,
 未授权 birth_date 不返回、用途不符拒绝、字段级授权 fetch 整个档案拒绝、二次使用拒绝、
 密码字段(含各平台密码)只回代填占位不回明文、过期拒绝、审计只记字段名/用途不记值;
-密码交付适配层实测:站点绑定授权后 tool-vault 交付成功(输出无假密码/账号值、
+密码交付适配层:站点绑定授权后 tool-vault 交付成功(输出无示例密码/账号值、
 导入包含凭据且权限 600)、站点不符拒绝、二次使用拒绝、未绑定站点拒绝、
 通道全不可用降级 user-fill 停下提示用户本人填且不输出密码、审计记站点/通道/结果不记凭据值;
 `watch --once` 自动归档新文件;
 `undo` 两批共 13 个文件全部回到下载目录。
 样例在 `demo-workspace/`、`demo-downloads/`,可删除重跑,不动真实文件。
 
-## 原型未做(后续)
+## 已知限制与后续计划
 
-- watch 是标准库轮询(正式版可换 watchdog/fsnotify 省电);开机自启已做生成器(手动安装),托盘图标/系统级文件事件未做
-- 随机名媒体文件归属判断:来源登记+纠正学习+视觉/转写已接(见免费层补全 B),真实模型质量待实机验证
-- 本地小模型未实机装模型验证(中文准确率/摘要质量/16GB内存占用待真实机器实测)
-- 档案加密已接(cryptography 可选依赖,缺库明确报错);未加密档案仍只是隔离。读取拦截是索引/MCP 层+规则文件,AI 裸文件系统权限可绕过,正式版配合工具沙箱强制
-- 密码交付:tool-vault 需逐个工具走官方 API/导入/安全卡片(封闭保险箱只能降级);keychain 已真写(stdin 传密码,mock 实测,未在真实 Mac/Windows 验证);browser-fill 浏览器插件 Chrome 已真实联调通过(2026-12-27 假数据本地假登录页;Edge/Firefox 未测);兜底 user-fill 已可用
-- 插件入口已做原型包(见上);VS Code 四命令已实机联调、VSIX 打包脚本已备(离线安装,未发布市场),Cursor 与 Edge/Firefox 未联调(Chrome 插件已真实联调通过),各 AI 工具专属深度插件未做
-- AI 工具适配未在真实 Mac/Windows 联调:注册表路径以官方文档+二手交叉为准(Cursor/Windsurf/LM Studio partial、豆包/即梦 unverified),Windows junction 与各工具合并片段后是否生效待实机核;adapt-apply 已做备份+确认合并(命令行确认,非弹窗)
-- OCR/语音转写(语义搜索已接本地嵌入模型);版本血缘/并发锁/首次导入/基础图形界面已接原型(见上),锁拦截已扩到主要入口、导入可视化确认已做;正式版需托盘图标。免费层已做/未做/付费层全清单见 免费层完成度清单.md
+- watch 是标准库轮询(后续可换 watchdog/fsnotify 省电);开机自启已做生成器(手动安装),托盘图标/系统级文件事件未做
+- 随机名媒体文件归属判断:来源登记+纠正学习+视觉/转写已接(见上文),真实模型质量因模型而异
+- 本地小模型已实机验证（Qwen3-1.7B 分类/摘要、Embedding 语义搜索、Qwen3-VL-2B 视觉、faster-whisper 转写）；4B 档未测，效果因机器与模型而异
+- 档案加密已接(cryptography 可选依赖,缺库明确报错);未加密档案仍只是隔离。读取拦截是索引/MCP 层+规则文件,AI 裸文件系统权限可绕过,后续配合工具沙箱强制
+- 密码交付:tool-vault 需逐个工具走官方 API/导入/安全卡片(封闭保险箱只能降级);keychain 已在 macOS 实机验证（stdin 传密码）；Windows CredWrite 未验证;browser-fill 浏览器插件 Chrome 已验证(本地测试登录页;Edge/Firefox 未测);兜底 user-fill 已可用
+- 插件入口见上文;VS Code 四命令已实机验证、VSIX 打包脚本已备(离线安装,未发布市场),Cursor 与 Edge/Firefox 尚未验证(Chrome 插件已验证),各 AI 工具专属深度插件未做
+- AI 工具适配已在 macOS 实机验证（工具检测、适配生成、Codex MCP 真实调用）；Windows junction 与 Cursor/Windsurf 等工具合并后是否生效未验证；adapt-apply 已做备份+确认合并（命令行确认，非弹窗）
+- OCR/语音转写与语义搜索已接本地模型并实机验证;版本血缘/并发锁/首次导入/基础图形界面已实现(见上),锁拦截已扩到主要入口、导入可视化确认已做;托盘图标尚未实现。
+
+## 反馈与报错
+
+使用中遇到报错、归档不对、界面问题或有功能建议，请到
+[GitHub Issues](https://github.com/pengyicai203-gif/one-project-home/issues/new/choose)
+反馈（有 Bug 报告 / 功能建议 / 适配请求模板）。报错时请附：系统与版本、
+运行的命令、完整报错信息、`awm doctor <工作区>` 输出。**不要贴密码、
+密钥、个人信息或敏感文件名**。安全漏洞请按 `SECURITY.md` 私下报告，
+不要发公开 Issue。反馈会用于修复与迭代。

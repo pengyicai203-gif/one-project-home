@@ -1,6 +1,6 @@
-# AI Workspace Manager 原型打包配置(核心标准库零依赖;档案加密为可选依赖)
+# One Project Home 打包配置(核心标准库零依赖;档案加密为可选依赖)
 # 正式安装:pip install .  后即可直接运行 awm <命令>
-# 原型阶段免安装:./awm <命令> 或 python3 awm.py <命令>
+# 免安装运行:./awm <命令> 或 python3 awm.py <命令>
 [build-system]
 requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""免费层 B 功能补全模块(与安全/授权部分解耦,新增模块避免改同一函数)。
+"""扩展功能模块(与核心归档/授权部分解耦)。
 
 覆盖:开机自启生成器、下载来源登记、纠正学习、视觉/转写本地调用、
 adapt 合并备份确认、后台检测新工具、项目上下文模板、旧路径记录、
 版本废弃/对比、并发锁扩入口、导入可视化确认数据层、大文件/冷文件
-策略、项目生命周期、审计一屏数据、英文关键文案。全部免费层,不预埋付费。
+策略、项目生命周期、审计一屏数据、英文关键文案。
 
 原则不变:本地确定性程序干活;模型只当顾问(视觉/转写可选,默认不启用
 或缺失时优雅降级);敏感文件永不送模型、不进本模块任何列表输出;
@@ -117,7 +117,7 @@ def ensure_schema(con):
             id INTEGER PRIMARY KEY AUTOINCREMENT, file_id TEXT,
             old_path TEXT, new_path TEXT, reason TEXT DEFAULT '', ts REAL);
         """)
-    # 旧库 source_pending 补页面标题/URL 列(第九批:靠标题归属随机名文件)
+    # 旧库 source_pending 补页面标题/URL 列(靠标题归属随机名文件)
     scols = [r[1] for r in con.execute("PRAGMA table_info(source_pending)")]
     for col in ("page_title", "page_url"):
         if col not in scols:
@@ -695,7 +695,7 @@ def _evidence_bad_terms(evidence, hay: str) -> list:
 
 def _vision_project_gate(projects_full, description, ocr_text, proj, confidence,
                          evidence=None):
-    """视觉项目建议证据门(第十一批实机误判修复)。
+    """视觉项目建议证据门(误判修复)。
 
     模型说属于某项目不算数:描述/OCR 文字必须逐字含该项目名/别名/
     关键词,且命中须唯一最高(并列不硬归);置信门多候选 0.7。
@@ -877,7 +877,7 @@ def _transcribe_whisper_cpp(root: Path, row, p: Path, cfg: dict,
 
 def _decode_wav_16k(p: Path):
     """faster-whisper 路径解码失败时的 WAV 兜底:标准库读 WAV 转
-    16kHz 单声道 float32 数组(第十二批 av 版本兼容问题的绕法)。
+    16kHz 单声道 float32 数组( av 版本兼容问题的绕法)。
     numpy 是 faster-whisper 的既有依赖,这里才导入。"""
     import wave
     import numpy as np
@@ -935,7 +935,7 @@ def _transcribe_faster_whisper(p: Path, cfg: dict, model_path: str,
     except Exception as e:
         if p.suffix.lower() != ".wav":
             raise _TranscribeError(f"faster-whisper 转写失败:{e}") from e
-        try:  # PyAV 解码兼容问题时改喂波形数组(第十二批实机绕法)
+        try:  # PyAV 解码兼容问题时改喂波形数组(绕法)
             text = run(_decode_wav_16k(p))
         except _TranscribeError:
             raise

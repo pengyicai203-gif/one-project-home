@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""AI Workspace Manager 免费层基础图形界面(本地 Web)。
+"""AI Workspace Manager 图形界面(本地 Web)。
 
 标准库 http.server,零第三方依赖,只绑 127.0.0.1。
 功能限免费基础版:总览/项目/搜索/待归类点选归属/最近变化/
 重复与安装包报告/代填请求待确认(用户点击批准或拒绝)/健康检查。
 敏感工作区只显示计数,不显示名称/路径;不显示任何密码或字段值。
-不含云同步/团队/高级可视化等付费层功能,界面不预埋付费入口。
+不含云同步/团队/高级可视化等高级功能,界面不预埋付费入口。
 
 安全:随机令牌(启动 URL 带 ?token=,接口须带 X-AWM-Token 头),
 防本机其他网页跨站调用批准/归属接口;Host 只接受本机地址。
@@ -23,66 +23,204 @@ from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import awm  # noqa: E402
-import awm_ext  # noqa: E402  # 免费层B:导入确认/审计一屏/纠正学习
+import awm_ext  # noqa: E402  # 扩展功能:导入确认/审计一屏/纠正学习
 
 PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AI Workspace Manager · 本地文件管家</title>
+<title>One Project Home · 本地文件管家</title>
 <style>
-body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;margin:0;background:#f6f7f9;color:#1c1e21}
-header{background:#fff;border-bottom:1px solid #e3e5e8;padding:16px 24px}
-header h1{font-size:20px;margin:0} header p{margin:4px 0 0;color:#666;font-size:13px}
-main{max-width:1080px;margin:0 auto;padding:20px 16px 48px}
-section{background:#fff;border:1px solid #e3e5e8;border-radius:10px;padding:16px 20px;margin-bottom:16px}
-h2{font-size:16px;margin:0 0 12px}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
-.card{background:#f6f7f9;border-radius:8px;padding:14px}.card b{font-size:24px;display:block}
-.card span{color:#666;font-size:13px}
-table{width:100%;border-collapse:collapse;font-size:14px}
-td,th{text-align:left;padding:7px 8px;border-bottom:1px solid #eef0f2;vertical-align:top}
-input,select,button{font-size:14px;padding:7px 10px;border:1px solid #c9ccd1;border-radius:6px}
-button{background:#1c1e21;color:#fff;cursor:pointer;border-color:#1c1e21}
-button.plain{background:#fff;color:#1c1e21}
-button.danger{background:#fff;color:#b3261e;border-color:#b3261e}
-.muted{color:#666;font-size:13px}.ok{color:#137333}.warn{color:#b06000}.err{color:#b3261e}
+/* 设计语言:档案馆夜班 × 精密仪器。暖石墨黑多级表面 + 发丝边框承载层次,
+   单一档案琥珀作信号色;等宽字体只给路径/数字/状态。无渐变、无玻璃拟态、
+   无发光描边——科幻感来自定位角标、坐标刻度与克制的动效。 */
+:root{
+ --bg:#080908;--panel:#0e0f0e;--panel2:#131413;--inset:#0a0b0a;
+ --line:rgba(237,237,235,.08);--line2:rgba(237,237,235,.16);
+ --text:#ededeb;--muted:#a6a8a3;--dim:#868982;
+ --signal:#d9a441;--signal-dim:rgba(217,164,65,.14);
+ --ok:#93c572;--warn:#d9a441;--err:#e0655a;
+ --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif;
+ --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+ --ease:cubic-bezier(.2,.8,.2,1);
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{font-family:var(--sans);margin:0;background:var(--bg);color:var(--text);
+ font-size:14px;line-height:1.55;-webkit-font-smoothing:antialiased;
+ font-variant-numeric:tabular-nums}
+::selection{background:var(--signal-dim);color:var(--text)}
+a{color:inherit;text-decoration:none}
+:focus-visible{outline:2px solid var(--signal);outline-offset:2px;border-radius:4px}
+
+/* 左栏:仪器面板的索引列 */
+aside{position:fixed;inset:0 auto 0 0;width:228px;padding:22px 14px 16px;
+ border-right:1px solid var(--line);display:flex;flex-direction:column;gap:26px;
+ background:linear-gradient(180deg,#0b0c0b,#080908 40%)}
+.brand{display:flex;gap:11px;align-items:center;padding:0 8px}
+.brand svg{flex:none}
+.brand b{font-size:14px;white-space:nowrap;font-weight:600;letter-spacing:-.01em;display:block;line-height:1.25}
+.brand span{font-size:11.5px;color:var(--dim)}
+nav{display:flex;flex-direction:column;gap:1px}
+nav a{display:flex;align-items:center;gap:10px;padding:7px 9px;border-radius:6px;
+ color:var(--muted);font-size:13.5px;position:relative;
+ transition:background .15s var(--ease),color .15s var(--ease),transform .15s var(--ease)}
+nav a svg{flex:none;opacity:.75}
+nav a:hover{background:rgba(237,237,235,.05);color:var(--text);transform:translateX(2px)}
+nav a.on{background:rgba(237,237,235,.07);color:var(--text)}
+nav a.on::before{content:"";position:absolute;left:-14px;top:8px;bottom:8px;width:2px;background:var(--signal)}
+.side-foot{margin-top:auto;padding:12px 8px 0;border-top:1px solid var(--line);
+ font-family:var(--mono);font-size:11px;color:var(--dim);line-height:1.9}
+.dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--ok);
+ margin-right:7px;vertical-align:1px;animation:pulse 2.6s var(--ease) infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+
+/* 主区 */
+main{margin-left:228px;padding:0 34px 64px;max-width:1180px}
+.topbar{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:16px;
+ padding:15px 0 13px;background:rgba(8,9,8,.88);backdrop-filter:blur(10px);
+ border-bottom:1px solid var(--line);margin-bottom:26px;overflow:hidden}
+.topbar h1{font-size:15px;font-weight:600;letter-spacing:-.01em;margin:0;white-space:nowrap}
+.topbar .sub{color:var(--dim);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.topbar .clock{margin-left:auto;font-family:var(--mono);font-size:12px;color:var(--muted);white-space:nowrap}
+.scan{position:absolute;left:0;bottom:-1px;height:1px;width:120px;
+ background:linear-gradient(90deg,transparent,var(--signal),transparent);
+ opacity:.55;animation:scan 7s linear infinite}
+@keyframes scan{from{transform:translateX(-140px)}to{transform:translateX(1100px)}}
+
+section{background:var(--panel);border:1px solid var(--line);border-radius:10px;
+ padding:20px 22px;margin-bottom:14px;scroll-margin-top:76px;position:relative;
+ box-shadow:inset 0 1px 0 rgba(237,237,235,.03);
+ animation:rise .55s var(--ease) both}
+section:nth-of-type(2){animation-delay:.05s}section:nth-of-type(3){animation-delay:.1s}
+section:nth-of-type(4){animation-delay:.15s}section:nth-of-type(5){animation-delay:.2s}
+section:nth-of-type(n+6){animation-delay:.25s}
+@keyframes rise{from{opacity:0;transform:translateY(7px)}to{opacity:1;transform:none}}
+/* 定位角标:只给总览,全页一个强瞬间 */
+section.hero::before,section.hero::after{content:"";position:absolute;width:14px;height:14px;
+ border-color:var(--signal);border-style:solid;opacity:.8}
+section.hero::before{top:-1px;left:-1px;border-width:1px 0 0 1px;border-top-left-radius:10px}
+section.hero::after{bottom:-1px;right:-1px;border-width:0 1px 1px 0;border-bottom-right-radius:10px}
+h2{font-size:13.5px;font-weight:600;letter-spacing:.01em;margin:0 0 14px;
+ display:flex;align-items:center;gap:9px}
+h2::before{content:"";width:5px;height:5px;background:var(--signal);flex:none}
+h2 .en{font-family:var(--mono);font-size:10.5px;font-weight:400;color:var(--dim);letter-spacing:.08em}
+
+/* 指标条:发丝线分隔,不用等大卡片 */
+.cards{display:grid;grid-template-columns:repeat(3,1fr);
+ border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--inset)}
+.card{padding:16px 18px 14px;border-right:1px solid var(--line);border-bottom:1px solid var(--line);transition:background .15s var(--ease)}
+.card:nth-child(3n){border-right:0}.card:nth-last-child(-n+3){border-bottom:0}
+.card:hover{background:var(--panel2)}
+.card b{font-size:27px;font-weight:500;letter-spacing:-.03em;display:block;line-height:1.15}
+.card span{color:var(--dim);font-size:12px}
+#ws{font-family:var(--mono);font-size:11.5px;color:var(--dim);margin:12px 0 0;word-break:break-all}
+
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+th{text-align:left;font-size:11px;font-weight:500;color:var(--dim);letter-spacing:.06em;
+ padding:6px 10px 8px 0;border-bottom:1px solid var(--line2);white-space:nowrap}
+td{padding:8px 10px 8px 0;border-bottom:1px solid var(--line);vertical-align:top;color:var(--muted)}
+td:first-child{color:var(--text)}
+tbody tr,table tr{transition:background .12s var(--ease)}
+table tr:hover td{background:rgba(237,237,235,.025)}
+td .muted{font-family:var(--mono);font-size:11.5px}
+
+input,select,button{font-family:var(--sans);font-size:13.5px;border-radius:6px}
+input,select{background:var(--inset);color:var(--text);border:1px solid var(--line2);
+ padding:7px 11px;transition:border-color .15s var(--ease),box-shadow .15s var(--ease)}
+input::placeholder{color:var(--dim)}
+input:focus,select:focus{outline:none;border-color:var(--signal);box-shadow:0 0 0 3px var(--signal-dim)}
+input[type=checkbox]{accent-color:var(--signal);width:15px;height:15px;padding:0}
+button{background:var(--text);color:#0a0b0a;border:1px solid var(--text);font-weight:550;
+ padding:7px 14px;cursor:pointer;transition:opacity .15s var(--ease),transform .1s var(--ease),background .15s var(--ease)}
+button:hover{opacity:.86}button:active{transform:scale(.98)}
+button.plain{background:transparent;color:var(--text);border-color:var(--line2)}
+button.plain:hover{background:rgba(237,237,235,.06);opacity:1}
+button.danger{background:transparent;color:var(--err);border-color:rgba(224,101,90,.45)}
+button.danger:hover{background:rgba(224,101,90,.1);opacity:1}
+td button{padding:4px 11px;font-size:12.5px;margin-right:6px}
+.muted{color:var(--dim);font-size:12.5px}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.err{color:var(--err)}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+p{margin:0 0 10px;color:var(--muted)}p:last-child{margin-bottom:0}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-thumb{background:#262725;border-radius:5px;border:2px solid var(--bg)}
+
+@media(max-width:880px){
+ .cards{grid-template-columns:repeat(2,1fr)}
+ .card:nth-child(3n){border-right:1px solid var(--line)}
+ .card:nth-child(2n){border-right:0}
+ aside{position:static;width:auto;border-right:0;border-bottom:1px solid var(--line);padding:16px}
+ nav{flex-direction:row;overflow-x:auto;padding-bottom:2px}
+ nav a{white-space:nowrap}nav a.on::before{display:none}
+ .side-foot{display:none}
+ main{margin-left:0;padding:0 16px 48px}
+ .topbar .sub{display:none}
+}
+@media(prefers-reduced-motion:reduce){
+ *,*::before,*::after{animation:none!important;transition:none!important}
+ html{scroll-behavior:auto}
+}
 </style></head><body>
-<header><h1>AI Workspace Manager</h1>
-<p>本地文件管家 · 只在本机运行 · 敏感工作区只显示计数,不显示名称和路径</p></header>
+<aside>
+<div class="brand">
+<svg width="30" height="30" viewBox="0 0 30 30" fill="none" aria-hidden="true">
+<rect x="1" y="1" width="28" height="28" rx="6" stroke="#d9a441" stroke-width="1.2"/>
+<path d="M7 15.5 15 8l8 7.5" stroke="#ededeb" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M10.5 14v7h9v-7" stroke="#ededeb" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="15" cy="17.5" r="1.4" fill="#d9a441"/></svg>
+<div><b>One Project Home</b><span>本地文件管家</span></div></div>
+<nav id="nav">
+<a href="#s-overview"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>总览</a>
+<a href="#s-projects"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>项目</a>
+<a href="#s-search"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg>文件搜索</a>
+<a href="#s-pending"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 13h4l2 3h4l2-3h4"/><path d="M5 5h14l1.5 8v5a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 18v-5z"/></svg>待归类</a>
+<a href="#s-recent"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>最近变化</a>
+<a href="#s-reports"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M8 3h8l4 4v14H8z"/><path d="M16 3v4h4M4 7v14h4"/></svg>重复与安装包</a>
+<a href="#s-requests"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 9h18M7 15h4"/></svg>代填确认</a>
+<a href="#s-import"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3v11m0 0 4-4m-4 4-4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>首次导入</a>
+<a href="#s-audit"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 4h14v16H5z"/><path d="M9 9h6M9 13h6M9 17h4"/></svg>审计</a>
+<a href="#s-grants"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="8" cy="15" r="4.5"/><path d="m11.2 11.8 8.3-8.3M17 6l3 3M14.5 8.5l2.5 2.5"/></svg>授权确认</a>
+<a href="#s-doctor"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 12h4l2.5-6 4 12L16 12h5"/></svg>健康检查</a>
+</nav>
+<div class="side-foot"><span class="dot"></span>127.0.0.1 · 本机运行<br>敏感区只显示计数</div>
+</aside>
 <main>
-<section><h2>总览</h2><div class="cards" id="cards">加载中…</div>
+<div class="topbar"><h1>工作区</h1>
+<span class="sub">一个项目一个家 · 文件自动归位 · 索引先行</span>
+<span class="clock" id="clock"></span><span class="scan"></span></div>
+<section class="hero" id="s-overview"><h2>总览<span class="en">OVERVIEW</span></h2><div class="cards" id="cards">加载中…</div>
 <p class="muted" id="ws"></p></section>
-<section><h2>项目</h2><div id="projects">加载中…</div></section>
-<section><h2>文件搜索</h2>
+<section id="s-projects"><h2>项目<span class="en">PROJECTS</span></h2><div id="projects">加载中…</div></section>
+<section id="s-search"><h2>文件搜索<span class="en">SEARCH</span></h2>
 <div class="row"><input id="q" placeholder="文件名关键词" size="28">
 <select id="qproject"><option value="">全部项目</option></select>
 <button onclick="search()">搜索</button></div>
-<div id="results" style="margin-top:10px"></div></section>
-<section><h2>待归类(点选归属)</h2><div id="pending">加载中…</div></section>
-<section><h2>最近变化</h2><div id="recent">加载中…</div></section>
-<section><h2>重复文件与软件安装包</h2><div id="reports">加载中…</div></section>
-<section><h2>代填请求待确认</h2>
+<div id="results" style="margin-top:12px"></div></section>
+<section id="s-pending"><h2>待归类(点选归属)<span class="en">INBOX</span></h2><div id="pending">加载中…</div></section>
+<section id="s-recent"><h2>最近变化<span class="en">RECENT</span></h2><div id="recent">加载中…</div></section>
+<section id="s-reports"><h2>重复文件与软件安装包<span class="en">REPORTS</span></h2><div id="reports">加载中…</div></section>
+<section id="s-requests"><h2>代填请求待确认<span class="en">FILL REQUESTS</span></h2>
 <p class="muted">AI 发起的浏览器代填请求只显示站点、字段名、用途和工具,不显示任何字段值。批准或拒绝只能由你本人点击。</p>
 <div id="requests">加载中…</div></section>
-<section><h2>首次导入确认</h2>
+<section id="s-import"><h2>首次导入确认<span class="en">IMPORT</span></h2>
 <p class="muted">填旧文件目录先扫描出方案:可排除、改名、并入已有项目,确认后才导入(默认复制,可 undo;敏感文件只计数进内区)。</p>
 <div class="row"><input id="import-src" placeholder="旧文件目录,如 /Users/你/Documents/旧项目" size="42">
 <button onclick="importScan()">扫描出方案</button></div>
-<div id="import-plan" style="margin-top:10px"></div></section>
-<section><h2>审计一屏</h2>
-<div class="row"><button onclick="loadAudit()">刷新审计</button>
+<div id="import-plan" style="margin-top:12px"></div></section>
+<section id="s-audit"><h2>审计一屏<span class="en">AUDIT</span></h2>
+<div class="row"><button class="plain" onclick="loadAudit()">刷新审计</button>
 <input id="audit-q" placeholder="过滤:动作/工具/文件" size="24" oninput="renderAudit()"></div>
-<div id="audit" style="margin-top:10px">加载中…</div></section>
-<section><h2>授权待确认(本地确认)</h2>
+<div id="audit" style="margin-top:12px">加载中…</div></section>
+<section id="s-grants"><h2>授权待确认(本地确认)<span class="en">GRANTS</span></h2>
 <p class="muted">AI 发起的授权请求只显示类型、工具、用途、字段名与分级,不显示任何字段值。批准后 AI 一次性拿到授权码,不用经聊天传码。核对无误再批准。</p>
 <div id="grantRequests">加载中…</div>
-<h2 style="margin-top:20px">普通字段常用授权</h2>
+<h2 style="margin-top:22px">普通字段常用授权</h2>
 <p class="muted">你预设的常用授权(常用普通最长90天、敏感普通最长7天、密码类永不)。可随时撤销。</p>
 <div id="standing">加载中…</div></section>
-<section><h2>健康检查</h2>
+<section id="s-doctor"><h2>健康检查<span class="en">DOCTOR</span></h2>
 <button onclick="doctor()">运行健康检查</button>
-<div id="doctor" style="margin-top:10px"></div></section>
+<div id="doctor" style="margin-top:12px"></div></section>
+<section id="s-feedback"><h2>反馈与报错<span class="en">FEEDBACK</span></h2><p class="muted">遇到报错、归档不对或有功能建议，请到 GitHub Issues 反馈，附系统版本、命令与报错信息，不要贴密码密钥或敏感文件名。</p><p><a href="https://github.com/pengyicai203-gif/one-project-home/issues/new/choose" target="_blank" rel="noopener">提交反馈 / 报错</a></p></section>
 </main>
 <script>
 const token=new URLSearchParams(location.search).get('token')||'';
@@ -263,6 +401,15 @@ async function importApply(){
     await load();
   }catch(e){alert(e.message);}
 }
+const tick=()=>{const d=new Date(),p=n=>String(n).padStart(2,'0');
+ document.getElementById('clock').textContent=
+  d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());};
+tick();setInterval(tick,1000);
+const navLinks=[...document.querySelectorAll('#nav a')];
+const spy=new IntersectionObserver(es=>{es.forEach(e=>{if(e.isIntersecting)
+ navLinks.forEach(a=>a.classList.toggle('on',a.hash==='#'+e.target.id));});},
+ {rootMargin:'-30% 0px -60% 0px'});
+document.querySelectorAll('main section').forEach(sec=>spy.observe(sec));
 load().catch(e=>{document.getElementById('cards').textContent='加载失败:'+e.message;});
 </script></body></html>
 """
@@ -313,7 +460,7 @@ def assign_pending(root: Path, file_id: str, project: str):
         (batch, row["id"], str(src), str(dest), awm.time.time()))
     awm.auto_link_version(con, row["id"], dest.name, project, "user")
     con.commit()
-    # 免费层B:界面点选即纠正学习 + 旧路径记录,下次同类自动归
+    # 扩展功能:界面点选即纠正学习 + 旧路径记录,下次同类自动归
     try:
         awm_ext.record_path(con, row["id"], str(src), rel, "界面点选归属")
         _plat = row["source_platform"] if "source_platform" in row.keys() else ""
@@ -485,7 +632,7 @@ def serve(root_arg, port=8765, open_browser=True) -> int:
     # SIGTERM(kill/服务管理器停机)与 SIGINT(Ctrl-C)都优雅退出:
     # handler 只另起线程调 shutdown()(不能在 serve_forever 所在线程里调,
     # 会死锁),serve_forever 返回后关监听端口,进程以 0 退出,不需 SIGKILL。
-    # 真实联调发现无 handler 时某些环境下 SIGTERM 不结束进程,故显式处理。
+    # 实测发现无 handler 时某些环境下 SIGTERM 不结束进程,故显式处理。
     stopped_by = []
 
     def _on_signal(signum, _frame):
@@ -519,7 +666,7 @@ def serve(root_arg, port=8765, open_browser=True) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
-        prog="gui.py", description="AI Workspace Manager 免费层基础图形界面(本地 Web,只绑 127.0.0.1)")
+        prog="gui.py", description="AI Workspace Manager 图形界面(本地 Web,只绑 127.0.0.1)")
     ap.add_argument("root", help="统一工作区根目录")
     ap.add_argument("--port", type=int, default=8765, help="本机端口,默认 8765")
     ap.add_argument("--no-open", action="store_true", help="不自动打开浏览器")
