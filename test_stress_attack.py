@@ -260,7 +260,11 @@ def main():
         time.sleep(0.3)
         if proc.poll() is None:
             proc.kill()
-        proc.wait(timeout=30)
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill(); proc.wait(timeout=10)
+            raise AssertionError("被杀 ingest 子进程 30 秒未退出")
         con = sqlite3.connect(str(awm.db_path(root)))
         integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
         con.close()
@@ -273,6 +277,25 @@ def main():
         ).fetchone()[0]
         con.close()
         check("interrupt-resume-complete", cnt == 2000, f"count={cnt}")
+        # 新鲜日志对账(CI#40 差1):被杀进程日志 mtime 刚写也不能跳过;
+        # 手工造死 pid 日志+已移动文件,空目录 ingest 应补登记
+        orphan = root / "待归类" / "stresskw-orphan.txt"
+        orphan.parent.mkdir(parents=True, exist_ok=True)
+        orphan.write_text("orphan", encoding="utf-8")
+        import hashlib as _hl
+        _oh = _hl.sha256(b"orphan").hexdigest()
+        (root / ".index" / "ingest-journal-999999-deadbeef.jsonl").write_text(
+            json.dumps({"fid": "orphanfid123", "rel": "待归类/stresskw-orphan.txt",
+                        "src": str(tmp / "gone.txt"), "project": "",
+                        "status": "待归类", "hash": _oh}) + "\n",
+            encoding="utf-8")
+        empty_dl = tmp / "emptydl"; empty_dl.mkdir()
+        r = cli("ingest", root, empty_dl)
+        assert r.returncode == 0, r.stdout + r.stderr
+        con = awm.connect(root)
+        _oc = con.execute("SELECT COUNT(*) FROM files WHERE id='orphanfid123'").fetchone()[0]
+        con.close()
+        check("interrupt-fresh-journal-recover", _oc == 1, f"count={_oc}")
         # 损坏索引文件:doctor/search 不崩溃(报错须可读,无 Traceback 亦可接受非零)
         r = cli("doctor", root)
         check("doctor-after-stress", "Traceback" not in r.stderr,

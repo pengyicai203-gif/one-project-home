@@ -52,6 +52,7 @@ def ensure_utf8_stdio():
 # 不能因 Windows 显示 777 就跳过保护,也不能把 777 当真实可访问范围。
 _WINDOWS_USER_SID = None
 _RESTRICTED_CACHE = set()
+_RESTRICTED_CHECK_CACHE = {}  # path -> (monotonic, bool),doctor 短时复用免反复 icacls
 
 
 def _windows_current_user_sid():
@@ -83,7 +84,10 @@ def restrict_path(path, directory=False):
         except OSError:
             return False
     try:
-        cache_key = (str(path.resolve()), path.stat().st_ino)
+        # abspath+inode 作缓存键:resolve() 在 Windows 上逐段 stat 很贵,
+        # 同一敏感目录逐文件收紧时缓存命中应只剩一次 stat(CI#40)
+        cache_key = (os.path.normcase(os.path.abspath(path)),
+                     path.stat().st_ino)
     except OSError:
         cache_key = None
     if cache_key in _RESTRICTED_CACHE:
@@ -117,6 +121,10 @@ def path_is_restricted(path):
             return not (path.stat().st_mode & 0o077)
         except OSError:
             return False
+    _ck = os.path.normcase(os.path.abspath(path))
+    _hit = _RESTRICTED_CHECK_CACHE.get(_ck)
+    if _hit and time.monotonic() - _hit[0] < 5:
+        return _hit[1]  # 5 秒内复用,doctor 逐目录 icacls 子进程很贵(CI#40)
     try:
         r = subprocess.run(["icacls", str(path)], capture_output=True,
                            text=True, errors="replace", timeout=30)
@@ -127,7 +135,9 @@ def path_is_restricted(path):
     out = (r.stdout or "") + (r.stderr or "")
     broad = ("Everyone", "BUILTIN\\Users", "NT AUTHORITY\\Authenticated Users",
              "S-1-1-0", "S-1-5-32-545", "S-1-5-11")
-    return not any(b.lower() in out.lower() for b in broad)
+    ok = not any(b.lower() in out.lower() for b in broad)
+    _RESTRICTED_CHECK_CACHE[_ck] = (time.monotonic(), ok)
+    return ok
 
 def canon_path(path) -> Path:
     """路径规范化:展开 ~ 并 resolve。macOS /var->/private/var、Windows
@@ -139,19 +149,37 @@ def is_link_path(path) -> bool:
     """符号链接或 Windows junction/reparse 点。junction 的 is_symlink()
     为 False 且免管理员可建,是真实穿越路径,遍历必须一并跳过。"""
     p = Path(path)
-    if p.is_symlink():
+    try:
+        st = p.lstat()  # 一次 stat 同时判 symlink 与 junction(CI#40 逐文件多次 stat)
+    except OSError:
+        return False
+    import stat as _stat
+    if _stat.S_ISLNK(st.st_mode):
         return True
-    if os.name == "nt":
-        try:
-            return bool(getattr(p.lstat(), "st_file_attributes", 0) & 0x400)
-        except OSError:
-            return False
-    return False
+    return bool(getattr(st, "st_file_attributes", 0) & 0x400)
 
 
 def rel_posix(path, root) -> str:
-    """相对路径统一 POSIX 形式存索引/护照:两端先规范化再 relative_to,
-    Windows 不存反斜杠,跨机迁移与 LIKE '%/成品/%' 查询才一致。"""
+    """相对路径统一 POSIX 形式存索引/护照:Windows 不存反斜杠,
+    跨机迁移与 LIKE '%/成品/%' 查询才一致。
+
+    快路径:两端绝对且词法上 path 在 root 内、且相对段无链接组件时
+    直接词法相对(逐文件双 resolve 是 Windows 归档主瓶颈之一,CI#40);
+    任一条件不满足回退双 resolve,语义不变。"""
+    p, r = Path(path), Path(root)
+    if p.is_absolute() and r.is_absolute():
+        try:
+            rel = p.relative_to(r)
+        except ValueError:
+            rel = None
+        if rel is not None and str(rel) != ".":
+            cur = r
+            for part in rel.parts:
+                cur = cur / part
+                if is_link_path(cur):
+                    break
+            else:
+                return rel.as_posix()
     return canon_path(path).relative_to(canon_path(root)).as_posix()
 
 
@@ -358,12 +386,19 @@ def connect(root: Path) -> ClosingConnection:
                     " WHERE is_final=1")
     if "idx_files_parent" not in _idx:
         con.execute("CREATE INDEX idx_files_parent ON files(parent_id)")
+    if "idx_files_base_empty" not in _idx:
+        # 部分索引:connect 回填检查不再全表扫 base_name(CI#40)
+        con.execute("CREATE INDEX idx_files_base_empty ON files(base_name)"
+                    " WHERE base_name='' OR base_name IS NULL")
     _empty = con.execute(
         "SELECT id,name FROM files WHERE base_name='' OR base_name IS NULL").fetchall()
     if _empty:
         con.executemany("UPDATE files SET base_name=? WHERE id=?",
                         [(base_name(r["name"]), r["id"]) for r in _empty])
-    con.commit()
+    if con.in_transaction:
+        # 无迁移/回填时不 commit:只读连接也写 WAL 在 Windows 上徒增
+        # 文件占用与清理冲突(CI#40)
+        con.commit()
     return con
 
 
@@ -401,7 +436,7 @@ ARCHIVE_EXTS = {".zip", ".tar", ".gz", ".tgz"}
 ARCHIVE_ENTRY_CAP = 5000
 
 
-def record_change(con, root, kind, file_id="", name="", project="", path="", detail=""):
+def record_change(con, root, kind, file_id="", name="", project="", path="", detail="", _defer=None):
     """增量变化通知:写 changes 表 + 追加 .index/changes.jsonl(只读增量游标 seq)。
 
     敏感文件绝不调用本函数(不记名称/路径);AI 开工用 changes --since <seq>
@@ -413,6 +448,13 @@ def record_change(con, root, kind, file_id="", name="", project="", path="", det
         " VALUES(?,?,?,?,?,?,?)",
         (ts, kind, file_id, name, project, path, detail))
     seq = cur.lastrowid
+    if _defer is not None:
+        # 批量归档:changes.jsonl 延到本批 commit 后一次追加(CI#40 逐文件
+        # 开文件很贵);commit 前被杀则 DB 与 jsonl 都没有,seq 不复用错位
+        _defer.append({"seq": seq, "ts": ts, "kind": kind,
+                       "file_id": file_id, "name": name, "project": project,
+                       "path": path, "detail": detail})
+        return seq
     try:
         log = Path(root) / ".index" / "changes.jsonl"
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -429,6 +471,31 @@ def record_change(con, root, kind, file_id="", name="", project="", path="", det
     except OSError:
         pass
     return seq
+
+
+def _flush_deferred_changes(root, entries):
+    """批量归档 commit 后把延后的 changes 一次追加进 changes.jsonl。"""
+    if not entries:
+        return
+    try:
+        log = Path(root) / ".index" / "changes.jsonl"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        _existed = log.exists()
+        with open(log, "a", encoding="utf-8") as f:
+            for e in entries:
+                f.write(json.dumps(
+                    {"seq": e["seq"],
+                     "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z",
+                                         time.localtime(e["ts"])),
+                     "kind": e["kind"], "file_id": e["file_id"],
+                     "name": e["name"], "project": e["project"],
+                     "path": e["path"], "detail": e["detail"]},
+                    ensure_ascii=False) + "\n")
+        if not _existed:
+            restrict_path(log)
+    except OSError:
+        pass
+    entries.clear()
 
 
 def changes_data(con, since=0, limit=20, project=""):
@@ -697,13 +764,13 @@ def detect_version(name: str) -> str:
 
 
 def unique_dest(dest: Path) -> Path:
-    if not dest.exists() and not is_link_path(dest):
+    if not os.path.lexists(dest):  # lexists 一次 stat 含断链(CI#40)
         return dest
     stem, suffix = dest.stem, dest.suffix
     i = 2
     while True:
         cand = dest.with_name(f"{stem}-{i}{suffix}")
-        if not cand.exists() and not is_link_path(cand):
+        if not os.path.lexists(cand):
             return cand
         i += 1
 
@@ -759,7 +826,9 @@ def safe_project_dir(root: Path, name):
         return None
     base = _resolve_cached(Path(root) / "projects")
     cand = base / n
-    if is_link_path(cand) or not is_within(cand, base):
+    # n 已校验为单个安全组件、base 已 resolve:cand 非链接即必在 base 内,
+    # 无需逐文件 resolve(cand)(CI#40);cand 是链接/junction 仍拒绝
+    if is_link_path(cand):
         return None
     return cand
 
@@ -2140,8 +2209,9 @@ def _text_head_cached(p: Path) -> str:
     if key not in _TEXT_HEAD_CACHE:
         _TEXT_HEAD_CACHE.clear()
         try:
-            _TEXT_HEAD_CACHE[key] = p.read_text(
-                encoding="utf-8", errors="ignore")[:65536].lower()
+            with open(p, "rb") as _f:  # 只读头部,不整文件读入(CI#40)
+                _TEXT_HEAD_CACHE[key] = _f.read(65536).decode(
+                    "utf-8", errors="ignore").lower()
         except OSError:
             _TEXT_HEAD_CACHE[key] = ""
     return _TEXT_HEAD_CACHE[key]
@@ -2182,26 +2252,53 @@ def _ingest_journal_path(root: Path, batch: str = "") -> Path:
     return root / ".index" / name
 
 
-def _journal_append(root: Path, entry: dict, batch: str = ""):
+def _journal_append(root: Path, entry: dict, batch: str = "", fh=None):
     """归档意图日志:移动前落盘,进程被杀后下次 ingest 对账补登记。
 
     只记非敏感文件;敏感文件不写名称/路径进日志(孤儿留在内区,安全优先)。
+    批量归档传 fh 复用已打开句柄:逐文件 open/close 在 Windows 上
+    触发杀毒扫描,是 3000 文件 37 秒的主因之一(CI#40);每条仍
+    flush 到操作系统,进程被杀不丢(不 fsync,断电级靠 DB WAL 语义)。
     """
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
     try:
+        if fh is not None:
+            fh.write(line)
+            fh.flush()
+            return
         jp = _ingest_journal_path(root, batch)
         jp.parent.mkdir(parents=True, exist_ok=True)
         with open(jp, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            f.write(line)
             f.flush()
     except OSError:
         pass
 
 
 def _pid_alive(pid: int) -> bool:
+    """日志所属进程是否仍活着。调用方已持 ingest 跨进程锁,当前进程
+    自己的 pid 只可能是上一世被杀进程的 pid 复用,按已死处理。"""
     if pid <= 0 or pid == os.getpid():
-        return pid == os.getpid()
+        return False
     if sys.platform == "win32":
-        return False  # Windows 无可靠探活:靠日志新旧判断(见 recover)
+        # OpenProcess+GetExitCodeProcess 真探活(CI#40):旧版 Windows
+        # 无法探活只能靠日志 mtime<5s 跳过,续跑紧跟被杀时新鲜日志
+        # 被跳过,已移动未登记文件差 1 个(1999/2000)
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            handle = k32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return False
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return False
     try:
         os.kill(pid, 0)
         return True
@@ -2212,9 +2309,11 @@ def _pid_alive(pid: int) -> bool:
 def _journal_recover(con, root: Path) -> int:
     """对账:已结束批次日志里已移动但未入索引的文件补登记。
 
-    仍在运行的批次(pid 存活,或 Windows 上日志 5 秒内刚写)不碰,
-    防并发 ingest 误删对方意图;补登记用 INSERT OR IGNORE 防竞态重复。
-    """
+    调用方已持 ingest 跨进程锁,不会有另一 ingest 正在写日志;
+    仅 pid 仍存活的旧版进程日志不碰。补登记 INSERT OR IGNORE
+    防竞态重复;rel 必须在工作区内(防日志被篡改穿越);
+    dest 哈希与日志不符且源文件还在 = 跨盘复制中途被杀的残片,
+    删残片让续跑重新归档源文件,不登记残片。"""
     idx = root / ".index"
     if not idx.exists():
         return 0
@@ -2223,12 +2322,6 @@ def _journal_recover(con, root: Path) -> int:
         m = re.match(r"ingest-journal-(\d+)-", jp.name)
         if m and _pid_alive(int(m.group(1))):
             continue
-        if sys.platform == "win32":
-            try:
-                if time.time() - jp.stat().st_mtime < 5:
-                    continue
-            except OSError:
-                continue
         try:
             lines = jp.read_text(encoding="utf-8",
                                  errors="replace").splitlines()
@@ -2239,13 +2332,28 @@ def _journal_recover(con, root: Path) -> int:
                 e = json.loads(line)
             except ValueError:
                 continue
-            dest = root / e.get("rel", "")
-            if not e.get("rel") or not dest.is_file() or is_link_path(dest):
+            rel = norm_rel(e.get("rel", ""))
+            if (not rel or rel.startswith("/") or ":" in rel.split("/")[0]
+                    or ".." in rel.split("/")):
+                continue
+            dest = root / rel
+            if not dest.is_file() or is_link_path(dest):
+                continue
+            if con.execute("SELECT 1 FROM files WHERE id=? OR path=?",
+                           (e.get("fid", ""), rel)).fetchone():
+                continue  # 已登记,不必再算哈希
+            if e.get("hash") and file_hash(dest) != e["hash"]:
+                src = Path(e.get("src", ""))
+                if e.get("src") and src.is_file() and not is_link_path(src):
+                    try:
+                        dest.unlink()  # 复制残片:源还在,续跑会重新归档
+                    except OSError:
+                        pass
                 continue
             cur = con.execute(
                 "INSERT OR IGNORE INTO files(id,name,path,project,source,type,version,status,hash,size,updated,sensitive,vault_zone,base_name)"
                 " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (e["fid"], dest.name, e["rel"], e.get("project", ""),
+                (e["fid"], dest.name, rel, e.get("project", ""),
                  "中断恢复", detect_type(dest), detect_version(dest.name),
                  e.get("status", "已归档"), e.get("hash", ""),
                  dest.stat().st_size, time.time(), 0, "",
@@ -2261,7 +2369,10 @@ def _journal_recover(con, root: Path) -> int:
     return recovered
 
 def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str = "",
-               rel_dir: Path = None):
+               rel_dir: Path = None, ctx: dict = None):
+    # ctx:批量归档上下文缓存(CI#40)。扩展表/锁/活跃项目/纠正规则/
+    # 待匹配来源在批次开始时快照一次,逐文件不再重复查询;批次内
+    # 外部改动下个批次生效。dest_dirs/journal_fh/changes 同理复用。
     """归档单个文件,返回类别。顺序:敏感 > 安装包 > 重复 > 项目归属。"""
     size = p.stat().st_size
     sensitive = is_sensitive(p)
@@ -2288,14 +2399,33 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
         try:
             import awm_ext as _ext
             _ext.ensure_schema(con, commit=False)
-            _pending = _ext.pending_source(con, p.name)
-            for _r in con.execute(
-                    "SELECT f.id,f.name FROM locks l CROSS JOIN files f ON f.id=l.file_id"  # CROSS JOIN 固定先扫小 locks 表
+            if ctx is not None and not ctx.get("ext_ready"):
+                ctx["pending"] = {}
+                for _r in con.execute(
+                        "SELECT * FROM source_pending WHERE matched_file_id=''"
+                        " ORDER BY created ASC"):
+                    ctx["pending"][_r["filename"]] = _r  # 最新一条覆盖
+                ctx["locks"] = [(r["id"], r["name"]) for r in con.execute(
+                    "SELECT f.id,f.name FROM locks l CROSS JOIN files f ON f.id=l.file_id"
                     " WHERE f.sensitive=0 AND f.status NOT IN ('丢失','重复')"
-                    " AND (l.expires IS NULL OR l.expires>?)", (time.time(),)):
-                if base_name(_r["name"]) != base_name(p.name):
+                    " AND (l.expires IS NULL OR l.expires>?)", (time.time(),))]
+                ctx["active"] = _ext.active_projects(con, projects)
+                ctx["rules"] = {}
+                for _r in con.execute("SELECT * FROM correction_rules"):
+                    ctx["rules"].setdefault(_r["project"], []).append(_r)
+                ctx["ext_ready"] = True
+            _pending = (ctx["pending"].get(p.name) if ctx is not None
+                        else _ext.pending_source(con, p.name))
+            _lock_rows = (ctx["locks"] if ctx is not None else
+                          [(r["id"], r["name"]) for r in con.execute(
+                              "SELECT f.id,f.name FROM locks l CROSS JOIN files f ON f.id=l.file_id"
+                              " WHERE f.sensitive=0 AND f.status NOT IN ('丢失','重复')"
+                              " AND (l.expires IS NULL OR l.expires>?)",
+                              (time.time(),))])
+            for _lid, _lname in _lock_rows:
+                if base_name(_lname) != base_name(p.name):
                     continue  # 同基准名(含 -2/最终版改名)才算同一文件的写入冲突
-                _blocker = lock_blocker(con, _r["id"], source_tool or "user")
+                _blocker = lock_blocker(con, _lid, source_tool or "user")
                 if _blocker:
                     print(f"[跳过-锁定] {p.name} 的同名已索引文件被 {_blocker['tool']} 锁定,"
                           "本次不归档不移动,等 unlock/过期后重跑 ingest")
@@ -2304,7 +2434,12 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
             _ext, _pending = None, None
     if sensitive:
         # 自动识别的敏感文件默认进内区(绝密,最安全默认);外区只能用户手动放
-        dest_dir = ensure_vault(root) / VAULT_INNER
+        if ctx is not None and ctx.get("vault_inner"):
+            dest_dir = ctx["vault_inner"]  # 批次内不重复 mkdir+icacls 三目录
+        else:
+            dest_dir = ensure_vault(root) / VAULT_INNER
+            if ctx is not None:
+                ctx["vault_inner"] = dest_dir
         project, status, category, vault_zone = "", "敏感", "敏感", VAULT_INNER
     elif canonical is not None:
         dest_dir = root / "重复文件"
@@ -2312,12 +2447,28 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
     elif p.suffix.lower() in INSTALLER_EXTS:
         dest_dir, project, status, category = root / "软件安装包", "软件安装包", "已归类", "安装包"
     else:
-        _active = _ext.active_projects(con, projects) if _ext else projects
+        _active = (ctx["active"] if (ctx is not None and _ext)
+                   else _ext.active_projects(con, projects) if _ext else projects)
         def _score(proj):
             v = score_project(p, proj)
             if _ext:
-                v += _ext.learned_boost(con, p, proj["name"],
-                                        _pending["platform"] if _pending else "")
+                if ctx is not None:
+                    # 纠正规则批次快照打分,与 learned_boost 同口径免逐项目查询
+                    _toks = set(_ext.filename_tokens(p.name))
+                    _plat = _pending["platform"] if _pending else ""
+                    for _r in ctx["rules"].get(proj["name"], ()):
+                        _w = min(3, _r["hits"] or 1)
+                        if _r["pattern_type"] == "token" and _r["pattern"] in _toks:
+                            v += 4 + _w
+                        elif (_r["pattern_type"] == "platform" and _plat
+                              and _r["pattern"] == _plat.lower()):
+                            v += 3 + _w
+                        elif (_r["pattern_type"] == "ext"
+                              and _r["pattern"] == p.suffix.lower()):
+                            v += 1
+                else:
+                    v += _ext.learned_boost(con, p, proj["name"],
+                                            _pending["platform"] if _pending else "")
                 if _pending and _pending["project_hint"] == proj["name"]:
                     v += 10  # 来源登记的项目提示:随机名文件靠它归对
                 if _pending:
@@ -2335,25 +2486,41 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
     # 递归归档保留相对结构(项目/待归类);敏感/安装包/重复平铺,不暴露原树
     if rel_dir is not None and str(rel_dir) != "." and category in ("归档", "待归类"):
         dest_dir = dest_dir / rel_dir
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    if sensitive:
-        try:
-            restrict_path(dest_dir, directory=True)
-        except OSError:
-            pass
+    _dest_rel = None
+    if ctx is not None:
+        _dest_rel = ctx["dest_dirs"].get(str(dest_dir))
+    if _dest_rel is None:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        # 目标目录真实位置校验一次并缓存:下载归档等子目录若是链接
+        # 指向工作区外/保险箱,拒绝归档(旧版未查此层)
+        _resolved = dest_dir.resolve()
+        if not is_within(_resolved, root):
+            raise ValueError(f"归档目标目录不在工作区内,拒绝移动:{dest_dir}")
+        if not sensitive and (is_within(_resolved, Path(root) / SENSITIVE_DIR)
+                              or is_within(_resolved, Path(root) / ".index")):
+            raise ValueError(f"归档目标目录指向敏感区/索引区,拒绝移动:{dest_dir}")
+        _dest_rel = rel_posix(_resolved, root)
+        if ctx is not None:
+            ctx["dest_dirs"][str(dest_dir)] = _dest_rel
+        if sensitive:
+            try:
+                restrict_path(dest_dir, directory=True)
+            except OSError:
+                pass
     dest = unique_dest(dest_dir / p.name)
     fid = uuid.uuid4().hex[:12]
+    rel = f"{_dest_rel}/{dest.name}" if _dest_rel else dest.name
     if not sensitive:
-        _journal_append(root, {"fid": fid, "rel": rel_posix(dest, root),
+        _journal_append(root, {"fid": fid, "rel": rel, "src": str(p),
                                "project": project, "status": status,
-                               "hash": h}, batch)
+                               "hash": h}, batch,
+                        fh=ctx.get("journal_fh") if ctx else None)
     shutil.move(str(p), str(dest))
     if sensitive:
         try:
             restrict_path(dest)
         except OSError:
             pass
-    rel = rel_posix(dest, root)
     con.execute(
         "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,updated,sensitive,vault_zone,base_name)"
         " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -2369,7 +2536,8 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
         _n = index_archive_entries(con, fid, dest)
         record_change(con, root, "ingest:" + category, fid, dest.name,
                       project, rel,
-                      f"压缩包内部清单 {_n} 条已登记" if _n else "")
+                      f"压缩包内部清单 {_n} 条已登记" if _n else "",
+                      _defer=ctx["changes"] if ctx is not None else None)
     if _ext and not sensitive:
         _ext.record_path(con, fid, str(p), rel, "自动归档")
         if _pending:
@@ -2381,6 +2549,8 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
                          _pending["page_title"] if "page_title" in _pk else "",
                          _pending["page_url"] if "page_url" in _pk else "", fid))
             _ext.consume_pending(con, _pending["id"], fid)
+            if ctx is not None:
+                ctx["pending"].pop(p.name, None)
     # 版本血缘:同项目同基准名(去 v2/最终版/-2 后缀)自动识别为新版本候选并挂链,
     # 新版本成为当前最终版,旧版保留可查 history,search 默认只回最终版。
     linked = None
@@ -2595,19 +2765,69 @@ def _ingest_dir_locked(root: Path, src_dir: Path, only=None):
                     items.append((p, p.parent.relative_to(src_dir)))
             if skipped:
                 counts["跳过"] = skipped
-        for p, rel_dir in items:
-            if is_link_path(p) or not p.is_file() or p.name.startswith("."):
-                continue
-            _begin_immediate_retry(con)
-            try:
-                cat = ingest_one(con, root, p, batch, projects, rel_dir=rel_dir)
-            except BaseException:
-                con.rollback()  # 已移动文件靠意图日志下次对账补登记
-                raise
-            counts[cat] = counts.get(cat, 0) + 1
-            _commit_retry(con)  # 逐文件提交:中途被杀只丢当前一个,由意图日志对账补登记
+        # 批量提交(CI#40):逐文件 commit 在 Windows 上每文件一次 WAL
+        # 落盘+杀毒扫描,3000 文件 37 秒。每 100 个提交一次,单文件用
+        # SAVEPOINT 隔离失败;中途被杀未提交的至多 99 个已移动文件
+        # 靠意图日志对账补登记(journal 每条 flush,commit 后截断)。
+        ctx = {"dest_dirs": {}, "changes": [], "journal_fh": None}
+        _jp = _ingest_journal_path(root, batch)
+        _jp.parent.mkdir(parents=True, exist_ok=True)
+        ctx["journal_fh"] = open(_jp, "a", encoding="utf-8")
+        _pending = 0
+
+        def _flush_chunk(truncate=True):
+            nonlocal _pending
+            if con.in_transaction:
+                _commit_retry(con)
+            _flush_deferred_changes(root, ctx["changes"])
+            if truncate:
+                try:  # 已提交条目不再需要对账,截断日志只留未提交段
+                    ctx["journal_fh"].seek(0)
+                    ctx["journal_fh"].truncate()
+                    ctx["journal_fh"].flush()
+                except OSError:
+                    pass
+            _pending = 0
+
         try:
-            _ingest_journal_path(root, batch).unlink()
+            for p, rel_dir in items:
+                if is_link_path(p) or not p.is_file() or p.name.startswith("."):
+                    continue
+                if not con.in_transaction:
+                    _begin_immediate_retry(con)
+                _changes_mark = len(ctx["changes"])
+                con.execute("SAVEPOINT awm_ingest_file")
+                try:
+                    cat = ingest_one(con, root, p, batch, projects,
+                                     rel_dir=rel_dir, ctx=ctx)
+                except BaseException:
+                    del ctx["changes"][_changes_mark:]
+                    if con.in_transaction:
+                        try:
+                            con.execute("ROLLBACK TO awm_ingest_file")
+                            con.execute("RELEASE awm_ingest_file")
+                        except sqlite3.Error:
+                            con.rollback()
+                    # 已成功文件先落盘;日志不截断,失败文件条目保留对账
+                    _flush_chunk(truncate=False)
+                    raise
+                if con.in_transaction:
+                    try:
+                        con.execute("RELEASE awm_ingest_file")
+                    except sqlite3.Error:
+                        pass  # 内部 commit 已结束事务(过期锁清理)
+                counts[cat] = counts.get(cat, 0) + 1
+                _pending += 1
+                if _pending >= 100:
+                    _flush_chunk()
+            _flush_chunk()
+        finally:
+            try:
+                ctx["journal_fh"].close()
+            except OSError:
+                pass
+        try:
+            _jp.unlink()
         except OSError:
             pass
         if counts:

@@ -7,6 +7,22 @@
 
 ## 未发布
 
+- 修 CI#40 Windows 性能与中断对账差 1:归档改每 100 文件批量
+  提交(单文件 SAVEPOINT 隔离,意图日志句柄复用每条 flush、
+  commit 后截断,changes.jsonl 延后一次追加);扩展表/锁/活跃
+  项目/纠正规则/待匹配来源批次快照缓存,目标目录校验缓存,
+  rel_posix 词法快路径,safe_project_dir 免逐文件 resolve,
+  unique_dest/is_link_path 单次 stat,文本头部只读 64KB,
+  restrict_path 缓存键免 resolve、path_is_restricted 短时缓存
+  免 doctor 反复 icacls,connect 无迁移不 commit 且 base_name
+  回填走部分索引。本地 3000 文件归档 3.01 秒(Windows CI
+  此前 37.57 秒,待 CI 复测)。中断差 1 根因:Windows 无法
+  探活时靠日志 mtime<5 秒跳过,续跑紧跟被杀跳过新鲜日志;
+  改 OpenProcess 真探活立即对账,日志加 src 与哈希校验删
+  跨盘复制残片,rel 穿越校验。test_edge 并发超时杀全部
+  子进程并带输出报错,不再清理占用掩盖真因;单命令加超时。
+
+
 - 根治 CI#39 Windows test_edge 并发归档再次偶发(28/29):
   ingest 入口加跨进程操作系统文件锁串行化整个归档批次
   (Windows msvcrt.locking / POSIX fcntl.flock,同进程多线程

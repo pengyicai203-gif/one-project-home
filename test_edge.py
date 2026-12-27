@@ -8,7 +8,26 @@ AWM=[sys.executable,str(HERE/"awm.py")]
 res=[]
 def check(name,cond,detail=""):
     res.append((name,bool(cond),str(detail)[:200])); print(("PASS " if cond else "FAIL ")+name,detail if not cond else "")
-def run(*a,**k): return subprocess.run(AWM+list(a),capture_output=True,text=True,**k)
+def run(*a,**k):
+    k.setdefault("timeout",120)  # 单命令超时由 subprocess.run 自动杀子进程
+    return subprocess.run(AWM+list(a),capture_output=True,text=True,**k)
+def communicate_all(ps,timeout=180):
+    """并发子进程总时限等待;超时杀全部并带输出报错(CI#40:旧版
+    communicate 超时不杀进程,TemporaryDirectory 清理被占用掩盖真因)。"""
+    deadline=time.monotonic()+timeout; outs=[None]*len(ps)
+    try:
+        for i,p in enumerate(ps):
+            outs[i]=p.communicate(timeout=max(1,deadline-time.monotonic()))
+    except subprocess.TimeoutExpired:
+        for p in ps:
+            if p.poll() is None: p.kill()
+        tails=[]
+        for p in ps:
+            try: o,e=p.communicate(timeout=10)
+            except subprocess.TimeoutExpired: o,e="","<kill 后仍未退出>"
+            tails.append((o or "")[-200:]+(e or "")[-200:])
+        raise AssertionError(f"并发子进程 {timeout}s 超时已全部杀掉: {tails}")
+    return outs
 with tempfile.TemporaryDirectory() as td:
     t=Path(td); ws=t/"ws"; dl=t/"dl"; dl.mkdir()
     # empty workspace
@@ -55,7 +74,7 @@ with tempfile.TemporaryDirectory() as td:
         for i in range(60):
             (d/f"测试-c{k+1}-{i}.md").write_text(f"测试 {k} {i}")
     ps=[subprocess.Popen(AWM+["ingest",str(ws),str(d)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) for d in cdirs]
-    outs=[p.communicate(timeout=180) for p in ps]
+    outs=communicate_all(ps,timeout=180)
     check("并发 ingest 四进程",all(p.returncode==0 for p in ps)
           and not any("locked" in o[1].lower() for o in outs),
           [o[1][-200:] for o in outs])
@@ -72,7 +91,10 @@ with tempfile.TemporaryDirectory() as td:
     d3=t/"d3"; d3.mkdir()
     for i in range(400): (d3/f"测试-kill-{i:04d}.md").write_text("测试 "+"x"*500)
     p=subprocess.Popen(AWM+["ingest",str(ws),str(d3)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-    time.sleep(0.7); p.kill(); p.wait()
+    time.sleep(0.7)
+    if p.poll() is None: p.kill()
+    try: p.wait(timeout=30)
+    except subprocess.TimeoutExpired: p.kill(); p.wait(timeout=10)
     r=run("sync",str(ws)); check("kill中途后 sync 不崩",r.returncode==0 and "Traceback" not in r.stderr,r.stderr[-300:])
     r=run("status",str(ws),"--json"); check("kill后 status",r.returncode==0)
     r=run("ingest",str(ws),str(d3)); check("kill后重跑 ingest 补完",r.returncode==0,r.stderr[-200:])
@@ -84,9 +106,12 @@ with tempfile.TemporaryDirectory() as td:
     for i in range(5): (d4/f"测试-watch-{i}.md").write_text("测试 watch")
     time.sleep(6)
     alive=p.poll() is None
-    p.terminate()
+    if alive: p.terminate()
     try: out,_=p.communicate(timeout=10)
-    except subprocess.TimeoutExpired: p.kill(); out,_=p.communicate()
+    except subprocess.TimeoutExpired:
+        p.kill()
+        try: out,_=p.communicate(timeout=10)
+        except subprocess.TimeoutExpired: out="<watch kill 后仍未退出>"
     left=list(d4.iterdir())
     check("watch 长跑自动归档+SIGTERM退出",alive and not left,f"alive={alive} left={left} out={out[-300:]}")
     # disk full simulation via ulimit fsize (SIGXFSZ) - ingest big file
