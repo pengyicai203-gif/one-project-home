@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """边界与稳定性测试:空工作区/特殊字符/损坏索引/并发/kill恢复/watch/磁盘满模拟。"""
 from __future__ import annotations
-import os, shutil, signal, sqlite3, subprocess, sys, tempfile, time
+import contextlib, gc, os, shutil, signal, sqlite3, subprocess, sys, tempfile, time
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
 AWM=[sys.executable,str(HERE/"awm.py")]
@@ -41,11 +41,63 @@ def communicate_all(ps,timeout=180):
             try: p.wait(timeout=10)
             except subprocess.TimeoutExpired: pass
         for t in threads: t.join(timeout=2)
+        for p in ps: _close_pipes(p)
         tails=[("".join(o)[-2000:]+"".join(e)[-2000:]) for o,e in bufs]
         raise AssertionError(f"并发子进程 {timeout}s 超时已全部杀掉: {tails}")
     for t in threads: t.join(timeout=5)
+    for p in ps: _close_pipes(p)
     return [("".join(o),"".join(e)) for o,e in bufs]
-with tempfile.TemporaryDirectory() as td:
+
+def _close_pipes(p):
+    for stream in (p.stdout, p.stderr):
+        if stream is not None:
+            try: stream.close()
+            except (OSError, ValueError): pass
+
+@contextlib.contextmanager
+def temp_workspace():
+    """临时目录清理容错(CI#43):本体全过后退出清理报 WinError 32。
+
+    根因之一是测试自己 with sqlite3.connect() 只提交不关闭,连接
+    占用 index.db(已改 closing 显式关);其余占用来自刚被
+    terminate/kill 的 watch/ingest 子进程句柄释放延迟与 Windows
+    杀毒/索引器短暂扫描。清理改有界重试(30 秒退避)+只读文件
+    chmod 后重试+gc 回收残留句柄;仍删不掉只警告不掩盖本体
+    结果(CI 临时目录随 runner 回收),残留清单打印便于定位。"""
+    td = tempfile.mkdtemp(prefix="awm-edge-")
+    try:
+        yield td
+    finally:
+        gc.collect()
+        deadline = time.monotonic() + 30
+        delay = 0.2
+        last = None
+        while os.path.exists(td):
+            def _chmod_retry(func, path, _exc):
+                try: os.chmod(path, 0o700)
+                except OSError: pass
+                func(path)
+            try:
+                if sys.version_info >= (3, 12):
+                    shutil.rmtree(td, onexc=lambda f, pth, e: _chmod_retry(f, pth, e))
+                else:
+                    shutil.rmtree(td, onerror=lambda f, pth, e: _chmod_retry(f, pth, e))
+            except OSError as e:
+                last = e
+            if not os.path.exists(td):
+                break
+            if time.monotonic() >= deadline:
+                left = []
+                for dirpath, _dirs, files in os.walk(td):
+                    left += [os.path.join(dirpath, f) for f in files[:5]]
+                    if len(left) >= 10: break
+                print(f"WARN 临时目录 30s 重试后仍被占用,跳过清理: {last} 残留={left[:10]}")
+                break
+            gc.collect()
+            time.sleep(delay)
+            delay = min(delay * 2, 2.0)
+
+with temp_workspace() as td:
     t=Path(td); ws=t/"ws"; dl=t/"dl"; dl.mkdir()
     # empty workspace
     r=run("status",str(ws)); check("未init status报错不崩",r.returncode!=0 and "Traceback" not in r.stderr,r.stderr[-200:])
@@ -100,10 +152,13 @@ with tempfile.TemporaryDirectory() as td:
               for o in outs),
           [o[0][-300:] for o in outs])
     check("并发 ingest 文件无丢失",all(not list(d.iterdir()) for d in cdirs))
-    with sqlite3.connect(ws/".index/index.db") as _con:
+    # closing 显式关连接:裸 with sqlite3.connect 只提交不关闭,
+    # Windows 上占用 index.db 致退出清理 WinError 32(CI#43)
+    with contextlib.closing(sqlite3.connect(ws/".index/index.db")) as _con:
         _n,_uniq=_con.execute(
             "SELECT COUNT(*),COUNT(DISTINCT path) FROM files "
             "WHERE name LIKE '测试-c%'").fetchone()
+    del _con; gc.collect()
     check("并发 ingest 索引240条且路径唯一",_n==240 and _uniq==240,f"n={_n} uniq={_uniq}")
     check("并发 ingest 无残留意图日志",
           not list((ws/".index").glob("ingest-journal*.jsonl")))
@@ -133,6 +188,7 @@ with tempfile.TemporaryDirectory() as td:
         p.kill()
         try: out,_=p.communicate(timeout=10)
         except subprocess.TimeoutExpired: out="<watch kill 后仍未退出>"
+    _close_pipes(p)
     left=list(d4.iterdir())
     check("watch 长跑自动归档+SIGTERM退出",alive and not left,f"alive={alive} left={left} out={out[-300:]}")
     # disk full simulation via ulimit fsize (SIGXFSZ) - ingest big file

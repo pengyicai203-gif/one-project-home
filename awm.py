@@ -300,145 +300,149 @@ def connect(root: Path) -> ClosingConnection:
     # WAL 让读写少互斥;busy 上限 15s(CI#42:60s 与重试循环叠加
     # 会让持锁进程静默等数分钟,外部只看到空输出)。WAL 设置失败不致命。
     con = sqlite3.connect(p, timeout=15, factory=ClosingConnection)
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA busy_timeout=15000")
     try:
-        if str(con.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
-            con.execute("PRAGMA journal_mode=WAL")
-        con.execute("PRAGMA synchronous=NORMAL")
-    except sqlite3.Error:
-        pass
-    # 表已齐时跳过建表语句:GUI 每 5 秒刷新与写操作并发时,
-    # 反复 DDL 抢写锁会 database is locked(实测点击测试复现)。
-    _tables = {r[0] for r in con.execute(
-        "SELECT name FROM sqlite_master WHERE type='table'")}
-    _need_ddl = not {"projects", "files", "moves", "grants", "fill_requests",
-                     "locks", "grant_requests", "standing_grants",
-                     "injected_configs", "archive_entries", "changes"} <= _tables
-    if _need_ddl:
-        con.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS projects(
-            id TEXT PRIMARY KEY, name TEXT UNIQUE, aliases TEXT, keywords TEXT, created REAL);
-        CREATE TABLE IF NOT EXISTS files(
-            id TEXT PRIMARY KEY, name TEXT, path TEXT, project TEXT, source TEXT,
-            type TEXT, version TEXT, status TEXT, hash TEXT, size INTEGER, updated REAL,
-            sensitive INTEGER DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS moves(
-            id INTEGER PRIMARY KEY AUTOINCREMENT, batch TEXT, file_id TEXT,
-            from_path TEXT, to_path TEXT, undone INTEGER DEFAULT 0, ts REAL);
-        CREATE TABLE IF NOT EXISTS grants(
-            code_hash TEXT PRIMARY KEY, file_id TEXT, tool TEXT,
-            created REAL, expires REAL, used_at REAL, status TEXT);
-        CREATE TABLE IF NOT EXISTS fill_requests(
-            id TEXT PRIMARY KEY, site TEXT, fields TEXT, purpose TEXT, tool TEXT,
-            status TEXT, created REAL, expires REAL, decided_at REAL, used_at REAL,
-            file_id TEXT DEFAULT '', filled_fields TEXT DEFAULT '');
-        CREATE TABLE IF NOT EXISTS locks(
-            file_id TEXT PRIMARY KEY, tool TEXT, locked_at REAL, expires REAL,
-            note TEXT DEFAULT '');
-        CREATE TABLE IF NOT EXISTS grant_requests(
-            id TEXT PRIMARY KEY, kind TEXT, file_id TEXT, tool TEXT,
-            purpose TEXT DEFAULT '', fields TEXT DEFAULT '', site TEXT DEFAULT '',
-            provider TEXT DEFAULT '', minutes REAL DEFAULT 30,
-            status TEXT, created REAL, expires REAL, decided_at REAL,
-            code_delivered_at REAL);
-        CREATE TABLE IF NOT EXISTS standing_grants(
-            id TEXT PRIMARY KEY, tool TEXT, fields TEXT, purpose TEXT,
-            created REAL, expires REAL, max_uses INTEGER DEFAULT 50,
-            uses INTEGER DEFAULT 0, status TEXT DEFAULT 'active');
-        CREATE TABLE IF NOT EXISTS injected_configs(
-            path TEXT PRIMARY KEY, provider TEXT DEFAULT '', tool TEXT DEFAULT '',
-            kind TEXT DEFAULT 'configure', created REAL);
-        CREATE TABLE IF NOT EXISTS archive_entries(
-            file_id TEXT, inner_path TEXT, size INTEGER DEFAULT 0,
-            is_dir INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0);
-        CREATE INDEX IF NOT EXISTS idx_files_hash ON files(hash);
-        CREATE INDEX IF NOT EXISTS idx_files_project_name ON files(project, name);
-        CREATE INDEX IF NOT EXISTS idx_files_name ON files(name);
-        CREATE INDEX IF NOT EXISTS idx_moves_batch ON moves(batch);
-        CREATE INDEX IF NOT EXISTS idx_archive_inner ON archive_entries(inner_path);
-        CREATE INDEX IF NOT EXISTS idx_archive_file ON archive_entries(file_id);
-        CREATE TABLE IF NOT EXISTS changes(
-            seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, kind TEXT,
-            file_id TEXT DEFAULT '', name TEXT DEFAULT '',
-            project TEXT DEFAULT '', path TEXT DEFAULT '', detail TEXT DEFAULT '');
-        """
-    )
-    # 索引库含授权哈希等元数据:目录 700、库文件 600(Windows 上尽量而为)
-    if not _db_existed:
-        # 只在新建时收紧:每次 connect 对活库 icacls 在 Windows 并发下
-        # 既慢又可能与写入进程抢文件元数据(CI#34);存量过宽 doctor 会报,
-        # awm init 可收紧。
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA busy_timeout=15000")
         try:
-            restrict_path(p.parent, directory=True)
-            if p.exists():
-                restrict_path(p)
-        except OSError:
+            if str(con.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+                con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.Error:
             pass
-    cols = [r[1] for r in con.execute("PRAGMA table_info(files)")]
-    if "sensitive" not in cols:
-        con.execute("ALTER TABLE files ADD COLUMN sensitive INTEGER DEFAULT 0")
-    if "vault_zone" not in cols:
-        # 旧版敏感文件无分区记录,一律按最安全的内区对待(空值=内区)
-        con.execute("ALTER TABLE files ADD COLUMN vault_zone TEXT DEFAULT ''")
-    for col in ("summary", "tags", "embedding", "embedding_src",
-                "vision_summary", "transcript"):
-        if col not in cols:
-            # 本地小模型增强:一句话摘要/标签/语义向量(敏感文件永不生成)
-            con.execute(f"ALTER TABLE files ADD COLUMN {col} TEXT DEFAULT ''")
-    # 版本血缘:parent_id 指向上一个版本,version_no 版本号,is_final 是否当前最终版,
-    # source_tool 哪个 AI 工具生成的。存量文件默认都是最终版(独立文件即最终版)。
-    if "parent_id" not in cols:
-        con.execute("ALTER TABLE files ADD COLUMN parent_id TEXT DEFAULT ''")
-    if "version_no" not in cols:
-        con.execute("ALTER TABLE files ADD COLUMN version_no INTEGER DEFAULT 1")
-    if "is_final" not in cols:
-        con.execute("ALTER TABLE files ADD COLUMN is_final INTEGER DEFAULT 1")
-        con.execute("UPDATE files SET is_final=1 WHERE sensitive=0")
-    if "source_tool" not in cols:
-        con.execute("ALTER TABLE files ADD COLUMN source_tool TEXT DEFAULT ''")
-    mcols = [r[1] for r in con.execute("PRAGMA table_info(moves)")]
-    if "mode" not in mcols:
-        # move=移动归档(undo 移回);copy=复制导入(undo 删副本,不碰原文件)
-        con.execute("ALTER TABLE moves ADD COLUMN mode TEXT DEFAULT 'move'")
-    gcols = [r[1] for r in con.execute("PRAGMA table_info(grants)")]
-    if "fields" not in gcols:
-        # 字段级授权(个人信息档案):只含指定字段,空=整文件授权(fetch/configure)
-        con.execute("ALTER TABLE grants ADD COLUMN fields TEXT DEFAULT ''")
-    if "purpose" not in gcols:
-        con.execute("ALTER TABLE grants ADD COLUMN purpose TEXT DEFAULT ''")
-    if "site" not in gcols:
-        # 密码交付授权绑定目标站点:凭据只能交付给授权时指定的站点,防 AI 转投其他站点
-        con.execute("ALTER TABLE grants ADD COLUMN site TEXT DEFAULT ''")
-    # 性能:基准名落列+索引,版本候选查询不再全项目扫描(万级编号文件实测平方级变慢);
-    # parent_id 索引让版本链递归查询走索引。存量空值在此回填一次。
-    if "base_name" not in cols:
-        con.execute("ALTER TABLE files ADD COLUMN base_name TEXT DEFAULT ''")
-    _idx = {r[0] for r in con.execute(
-        "SELECT name FROM sqlite_master WHERE type='index'")}
-    if "idx_files_project_base" not in _idx:
-        con.execute("CREATE INDEX idx_files_project_base"
-                    " ON files(project, base_name, version_no)")
-    if "idx_files_final" not in _idx:
-        # 部分索引:清旧最终版只碰 is_final=1 的行,不扫整条版本链
-        con.execute("CREATE INDEX idx_files_final ON files(project, base_name)"
-                    " WHERE is_final=1")
-    if "idx_files_parent" not in _idx:
-        con.execute("CREATE INDEX idx_files_parent ON files(parent_id)")
-    if "idx_files_base_empty" not in _idx:
-        # 部分索引:connect 回填检查不再全表扫 base_name(CI#40)
-        con.execute("CREATE INDEX idx_files_base_empty ON files(base_name)"
-                    " WHERE base_name='' OR base_name IS NULL")
-    _empty = con.execute(
-        "SELECT id,name FROM files WHERE base_name='' OR base_name IS NULL").fetchall()
-    if _empty:
-        con.executemany("UPDATE files SET base_name=? WHERE id=?",
-                        [(base_name(r["name"]), r["id"]) for r in _empty])
-    if con.in_transaction:
-        # 无迁移/回填时不 commit:只读连接也写 WAL 在 Windows 上徒增
-        # 文件占用与清理冲突(CI#40)
-        con.commit()
+        # 表已齐时跳过建表语句:GUI 每 5 秒刷新与写操作并发时,
+        # 反复 DDL 抢写锁会 database is locked(实测点击测试复现)。
+        _tables = {r[0] for r in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        _need_ddl = not {"projects", "files", "moves", "grants", "fill_requests",
+                         "locks", "grant_requests", "standing_grants",
+                         "injected_configs", "archive_entries", "changes"} <= _tables
+        if _need_ddl:
+            con.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS projects(
+                id TEXT PRIMARY KEY, name TEXT UNIQUE, aliases TEXT, keywords TEXT, created REAL);
+            CREATE TABLE IF NOT EXISTS files(
+                id TEXT PRIMARY KEY, name TEXT, path TEXT, project TEXT, source TEXT,
+                type TEXT, version TEXT, status TEXT, hash TEXT, size INTEGER, updated REAL,
+                sensitive INTEGER DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS moves(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, batch TEXT, file_id TEXT,
+                from_path TEXT, to_path TEXT, undone INTEGER DEFAULT 0, ts REAL);
+            CREATE TABLE IF NOT EXISTS grants(
+                code_hash TEXT PRIMARY KEY, file_id TEXT, tool TEXT,
+                created REAL, expires REAL, used_at REAL, status TEXT);
+            CREATE TABLE IF NOT EXISTS fill_requests(
+                id TEXT PRIMARY KEY, site TEXT, fields TEXT, purpose TEXT, tool TEXT,
+                status TEXT, created REAL, expires REAL, decided_at REAL, used_at REAL,
+                file_id TEXT DEFAULT '', filled_fields TEXT DEFAULT '');
+            CREATE TABLE IF NOT EXISTS locks(
+                file_id TEXT PRIMARY KEY, tool TEXT, locked_at REAL, expires REAL,
+                note TEXT DEFAULT '');
+            CREATE TABLE IF NOT EXISTS grant_requests(
+                id TEXT PRIMARY KEY, kind TEXT, file_id TEXT, tool TEXT,
+                purpose TEXT DEFAULT '', fields TEXT DEFAULT '', site TEXT DEFAULT '',
+                provider TEXT DEFAULT '', minutes REAL DEFAULT 30,
+                status TEXT, created REAL, expires REAL, decided_at REAL,
+                code_delivered_at REAL);
+            CREATE TABLE IF NOT EXISTS standing_grants(
+                id TEXT PRIMARY KEY, tool TEXT, fields TEXT, purpose TEXT,
+                created REAL, expires REAL, max_uses INTEGER DEFAULT 50,
+                uses INTEGER DEFAULT 0, status TEXT DEFAULT 'active');
+            CREATE TABLE IF NOT EXISTS injected_configs(
+                path TEXT PRIMARY KEY, provider TEXT DEFAULT '', tool TEXT DEFAULT '',
+                kind TEXT DEFAULT 'configure', created REAL);
+            CREATE TABLE IF NOT EXISTS archive_entries(
+                file_id TEXT, inner_path TEXT, size INTEGER DEFAULT 0,
+                is_dir INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS idx_files_hash ON files(hash);
+            CREATE INDEX IF NOT EXISTS idx_files_project_name ON files(project, name);
+            CREATE INDEX IF NOT EXISTS idx_files_name ON files(name);
+            CREATE INDEX IF NOT EXISTS idx_moves_batch ON moves(batch);
+            CREATE INDEX IF NOT EXISTS idx_archive_inner ON archive_entries(inner_path);
+            CREATE INDEX IF NOT EXISTS idx_archive_file ON archive_entries(file_id);
+            CREATE TABLE IF NOT EXISTS changes(
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, kind TEXT,
+                file_id TEXT DEFAULT '', name TEXT DEFAULT '',
+                project TEXT DEFAULT '', path TEXT DEFAULT '', detail TEXT DEFAULT '');
+            """
+        )
+        # 索引库含授权哈希等元数据:目录 700、库文件 600(Windows 上尽量而为)
+        if not _db_existed:
+            # 只在新建时收紧:每次 connect 对活库 icacls 在 Windows 并发下
+            # 既慢又可能与写入进程抢文件元数据(CI#34);存量过宽 doctor 会报,
+            # awm init 可收紧。
+            try:
+                restrict_path(p.parent, directory=True)
+                if p.exists():
+                    restrict_path(p)
+            except OSError:
+                pass
+        cols = [r[1] for r in con.execute("PRAGMA table_info(files)")]
+        if "sensitive" not in cols:
+            con.execute("ALTER TABLE files ADD COLUMN sensitive INTEGER DEFAULT 0")
+        if "vault_zone" not in cols:
+            # 旧版敏感文件无分区记录,一律按最安全的内区对待(空值=内区)
+            con.execute("ALTER TABLE files ADD COLUMN vault_zone TEXT DEFAULT ''")
+        for col in ("summary", "tags", "embedding", "embedding_src",
+                    "vision_summary", "transcript"):
+            if col not in cols:
+                # 本地小模型增强:一句话摘要/标签/语义向量(敏感文件永不生成)
+                con.execute(f"ALTER TABLE files ADD COLUMN {col} TEXT DEFAULT ''")
+        # 版本血缘:parent_id 指向上一个版本,version_no 版本号,is_final 是否当前最终版,
+        # source_tool 哪个 AI 工具生成的。存量文件默认都是最终版(独立文件即最终版)。
+        if "parent_id" not in cols:
+            con.execute("ALTER TABLE files ADD COLUMN parent_id TEXT DEFAULT ''")
+        if "version_no" not in cols:
+            con.execute("ALTER TABLE files ADD COLUMN version_no INTEGER DEFAULT 1")
+        if "is_final" not in cols:
+            con.execute("ALTER TABLE files ADD COLUMN is_final INTEGER DEFAULT 1")
+            con.execute("UPDATE files SET is_final=1 WHERE sensitive=0")
+        if "source_tool" not in cols:
+            con.execute("ALTER TABLE files ADD COLUMN source_tool TEXT DEFAULT ''")
+        mcols = [r[1] for r in con.execute("PRAGMA table_info(moves)")]
+        if "mode" not in mcols:
+            # move=移动归档(undo 移回);copy=复制导入(undo 删副本,不碰原文件)
+            con.execute("ALTER TABLE moves ADD COLUMN mode TEXT DEFAULT 'move'")
+        gcols = [r[1] for r in con.execute("PRAGMA table_info(grants)")]
+        if "fields" not in gcols:
+            # 字段级授权(个人信息档案):只含指定字段,空=整文件授权(fetch/configure)
+            con.execute("ALTER TABLE grants ADD COLUMN fields TEXT DEFAULT ''")
+        if "purpose" not in gcols:
+            con.execute("ALTER TABLE grants ADD COLUMN purpose TEXT DEFAULT ''")
+        if "site" not in gcols:
+            # 密码交付授权绑定目标站点:凭据只能交付给授权时指定的站点,防 AI 转投其他站点
+            con.execute("ALTER TABLE grants ADD COLUMN site TEXT DEFAULT ''")
+        # 性能:基准名落列+索引,版本候选查询不再全项目扫描(万级编号文件实测平方级变慢);
+        # parent_id 索引让版本链递归查询走索引。存量空值在此回填一次。
+        if "base_name" not in cols:
+            con.execute("ALTER TABLE files ADD COLUMN base_name TEXT DEFAULT ''")
+        _idx = {r[0] for r in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='index'")}
+        if "idx_files_project_base" not in _idx:
+            con.execute("CREATE INDEX idx_files_project_base"
+                        " ON files(project, base_name, version_no)")
+        if "idx_files_final" not in _idx:
+            # 部分索引:清旧最终版只碰 is_final=1 的行,不扫整条版本链
+            con.execute("CREATE INDEX idx_files_final ON files(project, base_name)"
+                        " WHERE is_final=1")
+        if "idx_files_parent" not in _idx:
+            con.execute("CREATE INDEX idx_files_parent ON files(parent_id)")
+        if "idx_files_base_empty" not in _idx:
+            # 部分索引:connect 回填检查不再全表扫 base_name(CI#40)
+            con.execute("CREATE INDEX idx_files_base_empty ON files(base_name)"
+                        " WHERE base_name='' OR base_name IS NULL")
+        _empty = con.execute(
+            "SELECT id,name FROM files WHERE base_name='' OR base_name IS NULL").fetchall()
+        if _empty:
+            con.executemany("UPDATE files SET base_name=? WHERE id=?",
+                            [(base_name(r["name"]), r["id"]) for r in _empty])
+        if con.in_transaction:
+            # 无迁移/回填时不 commit:只读连接也写 WAL 在 Windows 上徒增
+            # 文件占用与清理冲突(CI#40)
+            con.commit()
+    except BaseException:
+        con.close()  # 初始化/迁移失败不留占用 index.db 的连接(CI#43)
+        raise
     return con
 
 
@@ -2763,15 +2767,23 @@ def _ingest_holder_start(root: Path):
     t = threading.Thread(target=_beat, name="awm-ingest-heartbeat",
                          daemon=True)
     t.start()
-    return stop
+    return stop, t
 
 
 def _ingest_holder_stop(root: Path, stop):
     global _INGEST_HOLDER
+    thread = None
+    if isinstance(stop, tuple):
+        stop, thread = stop
     if stop is not None:
         stop.set()
     with _INGEST_HOLDER_GUARD:
         _INGEST_HOLDER = None
+    if thread is not None:
+        # 等心跳线程真正退出再删诊断文件/释放锁,防它退出前
+        # 还写 holder 文件占用 .index(CI#43);join 在 guard 外
+        # 避免与心跳线程抢 guard 死锁,stop.set 已唤醒其 wait
+        thread.join(timeout=5)
     try:  # 只删自己写的诊断文件,别删下一个持锁者的
         p = _ingest_holder_path(root)
         data = json.loads(p.read_text(encoding="utf-8"))
@@ -2857,7 +2869,8 @@ def _ingest_serialized(root: Path, timeout: float = 1800.0):
     # check_same_thread=False:GUI 线程拿锁、另一线程释放的
     # 场景下连接仍可关闭;实际串行由上面的 RLock 保证。
     con = sqlite3.connect(lock_dir / "ingest-lock.db", timeout=0.2,
-                          check_same_thread=False)
+                          check_same_thread=False,
+                          factory=ClosingConnection)
     try:
         con.execute("PRAGMA busy_timeout=200")
         deadline = time.monotonic() + timeout

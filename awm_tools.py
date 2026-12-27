@@ -267,6 +267,14 @@ def _connect(root: Path):
     con = sqlite3.connect(root / ".index" / "index.db",
                           factory=_ClosingConnection)
     con.row_factory = sqlite3.Row
+    try:
+        return _connect_init(con)
+    except BaseException:
+        con.close()  # 初始化失败不留占用 index.db 的连接(CI#43)
+        raise
+
+
+def _connect_init(con):
     con.executescript(
         """
         CREATE TABLE IF NOT EXISTS projects(

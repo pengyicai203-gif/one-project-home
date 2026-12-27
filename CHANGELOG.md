@@ -7,6 +7,18 @@
 
 ## 未发布
 
+- 修 CI#43 Windows test_edge 本体 28/28 全过、仅退出清理临时
+  目录 WinError 32 占用:根因之一是测试 with sqlite3.connect()
+  只提交不关闭,连接占用 index.db;改 closing 显式关连接,
+  并发/watch 子进程管道显式关闭。临时目录清理改有界重试
+  (30 秒退避+只读 chmod+gc,仍占用只警告打印残留不掩盖
+  本体结果),容忍子进程句柄释放延迟与杀毒/索引器短暂扫描。
+  产品侧审查:awm.connect/awm_tools._connect 初始化失败关
+  连接不留占用,ingest 锁库连接改 ClosingConnection,持锁
+  心跳线程停止时 join 等真正退出再删诊断文件/释放锁。
+  本地 test_edge 29/29、test_tools、stress 18 项、test_cli
+  全过;Windows 清理以 CI 复测为准。
+
 - 修 CI#42 Windows test_edge 并发持锁者 180 秒不释放、至少
   2 进程排队、1 进程空输出:深查持锁段所有可叠加静默等待——
   whoami 失败不缓存逐文件重试、icacls 30 秒超时逐文件重复
