@@ -97,8 +97,12 @@ def _schema_done_add(con):
         pass  # 裸 sqlite3.Connection 不可设属性,不缓存每次幂等检查
 
 
-def ensure_schema(con):
-    """幂等补 B 功能的列与表(不改 awm.connect,避免与安全部分改动冲突)。"""
+def ensure_schema(con, commit=True):
+    """幂等补 B 功能的列与表(不改 awm.connect,避免与安全部分改动冲突)。
+
+    commit=False 供 ingest 在 BEGIN IMMEDIATE 内调用:executescript 与
+    con.commit() 都会提前释放写锁,让双进程在首文件建表后重新竞态
+    (CI#38)。此时逐句 execute 且不提交,由调用方逐文件提交。"""
     if getattr(con, "_awm_schema_done", False):
         return
     _t = {r[0] for r in con.execute(
@@ -130,8 +134,7 @@ def ensure_schema(con):
                      ("project_type", "TEXT DEFAULT 'generic'")):
         if col not in pcols:
             con.execute(f"ALTER TABLE projects ADD COLUMN {col} {ddl}")
-    con.executescript(
-        """
+    for _ddl in """
         CREATE TABLE IF NOT EXISTS correction_rules(
             id TEXT PRIMARY KEY, pattern_type TEXT, pattern TEXT, project TEXT,
             hits INTEGER DEFAULT 1, created REAL, updated REAL,
@@ -184,13 +187,16 @@ def ensure_schema(con):
             undone INTEGER DEFAULT 0, ts REAL);
         CREATE INDEX IF NOT EXISTS idx_storage_moves_batch
             ON storage_moves(batch, undone);
-        """)
+        """.split(";"):
+        if _ddl.strip():
+            con.execute(_ddl)
     # 旧库 source_pending 补页面标题/URL 列(靠标题归属随机名文件)
     scols = [r[1] for r in con.execute("PRAGMA table_info(source_pending)")]
     for col in ("page_title", "page_url"):
         if col not in scols:
             con.execute(f"ALTER TABLE source_pending ADD COLUMN {col} TEXT DEFAULT ''")
-    con.commit()
+    if commit:
+        con.commit()
     _schema_done_add(con)
 
 

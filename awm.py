@@ -2285,7 +2285,7 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
     if not sensitive:
         try:
             import awm_ext as _ext
-            _ext.ensure_schema(con)
+            _ext.ensure_schema(con, commit=False)
             _pending = _ext.pending_source(con, p.name)
             for _r in con.execute(
                     "SELECT f.id,f.name FROM locks l CROSS JOIN files f ON f.id=l.file_id"  # CROSS JOIN 固定先扫小 locks 表
@@ -2420,13 +2420,39 @@ def _commit_retry(con, tries=30):
             time.sleep(min(0.1 * (i + 1), 2.0))
 
 
+def _begin_immediate_retry(con, tries=30):
+    """归档单文件前先拿写锁,避免双进程各持读锁再升级写锁互等。
+
+    ingest_one 先 SELECT 查重复/锁定/项目,再 INSERT。两个进程若都停在
+    读阶段后同时升级,SQLite 为防死锁会直接回 database is locked,
+    busy_timeout 也救不了(CI#38 Windows 偶发)。BEGIN IMMEDIATE 把
+    每文件读写串行化:后到者在此等待(busy_timeout 60s + 退避重试),
+    而不是移动文件后才在 INSERT/commit 处失败。"""
+    if con.in_transaction:
+        _commit_retry(con)
+    for i in range(tries):
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            return
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e).lower() or i == tries - 1:
+                raise
+            time.sleep(min(0.1 * (i + 1), 2.0))
+
+
 def ingest_dir(root: Path, src_dir: Path, only=None):
     root = canon_path(root)  # 入口规范化:resolve 形式统一(CI#29)
     if source_overlaps_workspace(root, src_dir):
         raise ValueError("源目录与统一工作区重叠(不能把工作区/保险箱/其上级目录"
                          "当下载目录归档),已拒绝,文件未动")
     with connect(root) as con:
-        _journal_recover(con, root)
+        _begin_immediate_retry(con)
+        try:
+            _journal_recover(con, root)
+        except BaseException:
+            con.rollback()
+            raise
+        _commit_retry(con)
         projects = load_projects(con)
         batch = uuid.uuid4().hex[:8]
         counts = {}
@@ -2459,7 +2485,12 @@ def ingest_dir(root: Path, src_dir: Path, only=None):
         for p, rel_dir in items:
             if is_link_path(p) or not p.is_file() or p.name.startswith("."):
                 continue
-            cat = ingest_one(con, root, p, batch, projects, rel_dir=rel_dir)
+            _begin_immediate_retry(con)
+            try:
+                cat = ingest_one(con, root, p, batch, projects, rel_dir=rel_dir)
+            except BaseException:
+                con.rollback()  # 已移动文件靠意图日志下次对账补登记
+                raise
             counts[cat] = counts.get(cat, 0) + 1
             _commit_retry(con)  # 逐文件提交:中途被杀只丢当前一个,由意图日志对账补登记
         try:

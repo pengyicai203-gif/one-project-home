@@ -5,6 +5,15 @@
 每个版本在 GitHub Releases 打标签（如 `v0.1.0`）并附源码包；
 用户可随时下载旧版 Release 回退，工作区文件与索引不被软件绑死。
 
+## 未发布
+
+- 修 CI#38 Windows test_edge 并发锁偶发:归档每文件先
+  BEGIN IMMEDIATE 拿写锁再读查写,避免双进程各持读锁升级写锁
+  互等被 SQLite 防死锁直接回 locked(busy_timeout 救不了);
+  awm_ext.ensure_schema 在 ingest 事务内逐句建表且不提交,
+  executescript/commit 不再提前释放写锁;test_edge 并发升四进程
+  并核文件无丢失。
+
 ## 0.1.5 — 2026-12-28
 
 - 修 CI#34 Windows 剩余 6 失败:doctor 敏感索引前缀误用 os.sep

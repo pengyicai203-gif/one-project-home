@@ -48,14 +48,18 @@ with tempfile.TemporaryDirectory() as td:
     r=run("status",str(ws)); check("截断索引不崩栈","Traceback" not in r.stderr,r.stderr[-300:])
     print("  截断索引 rc=",r.returncode,"out=",(r.stdout+r.stderr)[:200].replace("\n"," | "))
     db.write_bytes(orig)
-    # concurrent ingest two dirs
-    d1,d2=t/"d1",t/"d2"; d1.mkdir(); d2.mkdir()
-    for i in range(60):
-        (d1/f"测试-c1-{i}.md").write_text(f"测试 {i}")
-        (d2/f"测试-c2-{i}.md").write_text(f"测试 {i}")
-    ps=[subprocess.Popen(AWM+["ingest",str(ws),str(d)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) for d in (d1,d2)]
-    outs=[p.communicate(timeout=120) for p in ps]
-    check("并发 ingest 双进程",all(p.returncode==0 for p in ps),[o[1][-200:] for o in outs])
+    # concurrent ingest four dirs (CI#38:双进程读锁升级写锁偶发 locked)
+    cdirs=[]
+    for k in range(4):
+        d=t/f"conc{k+1}"; d.mkdir(); cdirs.append(d)
+        for i in range(60):
+            (d/f"测试-c{k+1}-{i}.md").write_text(f"测试 {k} {i}")
+    ps=[subprocess.Popen(AWM+["ingest",str(ws),str(d)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) for d in cdirs]
+    outs=[p.communicate(timeout=180) for p in ps]
+    check("并发 ingest 四进程",all(p.returncode==0 for p in ps)
+          and not any("locked" in o[1].lower() for o in outs),
+          [o[1][-200:] for o in outs])
+    check("并发 ingest 文件无丢失",all(not list(d.iterdir()) for d in cdirs))
     r=run("doctor",str(ws),"--json"); check("并发后 doctor",r.returncode==0,r.stdout[-300:])
     # kill mid-ingest then sync
     d3=t/"d3"; d3.mkdir()
