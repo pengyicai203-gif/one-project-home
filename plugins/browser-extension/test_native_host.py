@@ -230,7 +230,7 @@ def main():
             "chrome-extension://abcdefghijklmnopabcdefghijklmnop/"], m
         cfg = json.loads((td / "host" / "awm_native_host.config.json")
                          .read_text(encoding="utf-8"))
-        assert cfg["root"] == str(root) and cfg["awm_home"] == str(PROTO.resolve()), cfg
+        assert cfg["root"] == str(root.resolve()) and cfg["awm_home"] == str(PROTO.resolve()), cfg
         print("install_native_host 写 manifest ok:", manifests[0].name)
 
     # 两份 manifest 都有 tabs 权限(下载时读页面标题/网址推断项目;
