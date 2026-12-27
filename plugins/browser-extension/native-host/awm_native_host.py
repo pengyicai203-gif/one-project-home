@@ -338,7 +338,11 @@ def write_message(stream, obj):
 
 
 def main():
-    # Native Messaging:stdout 只走协议,任何调试输出都不能进 stdout
+    # Native Messaging:stdout 只走协议(二进制),任何调试输出都不能进 stdout
+    try:
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
     while True:
         try:

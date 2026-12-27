@@ -48,6 +48,11 @@ def host_dirs(browser: str, home: Path):
 
 
 def main():
+    for _s in (sys.stdout, sys.stderr):  # Windows cp1252 中文 print 防崩
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     ap = argparse.ArgumentParser(description="注册 AWM 浏览器插件本地程序(Native Messaging)")
     ap.add_argument("--root", required=True, help="统一工作区根目录(已 awm init 过)")
     ap.add_argument("--extension-id", required=True,
