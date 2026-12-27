@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """示例演示:用临时样例演示归档/待归类/移动sync/搜索/undo。只动项目目录内样例。"""
+from __future__ import annotations
 import os
 import re
 import shutil

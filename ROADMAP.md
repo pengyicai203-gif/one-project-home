@@ -21,10 +21,12 @@
 - [x] 微调准备:纠正数据脱敏导出
 - [x] 版本血缘、多 AI 并发锁、首次导入向导
 - [x] 图形界面(本地 Web,只绑 127.0.0.1:总览/搜索/待归类点选归属/代填确认/健康检查;)
+- [x] 项目接力包 F01(CLI+MCP,Codex→Cursor 实机接力验证,Mac Python 3.9.6)
+- [x] Orca ADE 适配(检测+待应用片段;Orca 实机未验证)
 
 ## 下一步
 
-- [ ] Windows、Edge/Firefox、Cursor 真机验证;4B 模型档与 Claude 真实 MCP 调用验证
+- [ ] Windows、Edge/Firefox、Orca 实机验证;4B 模型档与 Claude 真实 MCP 调用验证(Cursor 接力已实机验证)
 - [ ] 托盘图标、授权确认弹窗(基础 Web 界面与待归类点选、代填确认已做;grant 授权弹窗未做)
 - [ ] 开机自启/后台服务(监听下载与工具目录),watch 换系统级文件事件
 - [ ] 打包分发:Mac/Windows 安装包、浏览器插件上架、VSIX 发布

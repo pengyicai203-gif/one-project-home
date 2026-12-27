@@ -70,7 +70,17 @@ What to notice: files land in their project, AI cannot see sensitive file
 names or paths, index queries return a few lines instead of scanning the
 disk, and changes are incremental — all local, zero model tokens.
 
-## Usage (Python 3 standard library, no dependencies)
+## Set up with your AI in one prompt
+
+After downloading and extracting, copy the full prompt in
+[docs/setup-with-ai.md](docs/setup-with-ai.md) to your AI (Codex, Claude
+Code, Cursor, ...). It inventories your old projects and installed tools
+read-only, shows you a plan for confirmation, then creates the unified
+workspace with one workspace per project and connects each tool. Moving real
+projects or changing real configs always waits for your confirmation; closed
+tools can only be bridged or watched, never promised a default-path change.
+
+## Usage (Python 3.9+ standard library, no dependencies)
 
 The entry point is `awm`: run `./awm <command>` from the repo (executable
 script, no install needed), or `pip install .` to get the `awm` command via
@@ -399,7 +409,7 @@ dependencies). It lets Claude Code / Codex and similar tools query the index
 first and get a few precise results — no disk scanning, no whole-index dumps
 into context, real token savings.
 
-Tools (15):
+Tools (18):
 
 | Tool | What it does |
 |---|---|
@@ -633,7 +643,7 @@ awm search <workspace> --keyword ep01 --all-versions
 (30 minutes default) and auto-release when expired. While locked, other tools
 are refused lock/unlock/move (classify/undo) with a message naming the
 holder; the same tool re-locking renews; only the holder can unlock, and you
-can `--force`. MCP exposes `lock_file`/`unlock_file` (15 tools total).
+can `--force`. MCP exposes `lock_file`/`unlock_file` (18 tools total).
 
 ```bash
 awm lock <workspace> --file <file-id> --tool codex --minutes 30 --note "editing scene 3"
@@ -864,7 +874,7 @@ link, never submits** — you open it, check it over, and hit submit yourself.
 
 ## Versions and rollback
 
-Current version: v0.1.0. See `CHANGELOG.md` for the history. Every release is
+Current version: v0.1.3. See `CHANGELOG.md` for the history. Every release is
 tagged on GitHub Releases with a source archive; if a new version misbehaves,
 download an older release and roll back — workspace files are plain files and
 never locked in. Rollback steps are in the CHANGELOG.

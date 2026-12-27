@@ -6,6 +6,7 @@
 索引(SQLite)是唯一事实来源:文件移动/改名后更新当前路径,
 AI 工具先查索引拿少量精准结果,不扫硬盘、不读整个索引。
 """
+from __future__ import annotations
 import argparse
 import base64
 import getpass
@@ -5249,7 +5250,7 @@ FEEDBACK_TEMPLATES = {"bug": "bug_report.md", "feature": "feature_request.md",
                       "adapter": "adapter_request.md"}
 FEEDBACK_TITLE_PREFIX = {"bug": "[Bug] ", "feature": "[Feature] ",
                          "adapter": "[Adapter] "}
-AWM_VERSION = "0.1.0"
+AWM_VERSION = "0.1.3"
 
 
 def redact_feedback_text(text) -> str:
@@ -6056,7 +6057,7 @@ HELP_GROUPS = """命令分组:
 
 示例:
   awm init ~/AI-Workspace
-  awm add-project ~/AI-Workspace --name 阿福 --alias afu --keywords 福气
+  awm add-project ~/AI-Workspace --name 示例项目 --alias demo --keywords 示例
   awm ingest ~/AI-Workspace ~/Downloads
   awm status ~/AI-Workspace
 """
@@ -6078,7 +6079,7 @@ def main(argv=None):
                     "零模型、零 token;一个项目只有一个工作区,所有 AI 工具进来干活。",
         epilog=HELP_GROUPS,
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--version", action="version", version="awm 0.1.0")
+    ap.add_argument("--version", action="version", version="awm 0.1.3")
     sub = ap.add_subparsers(dest="cmd", required=True, metavar="<命令>")
 
     p = sub.add_parser("init", help="建统一工作区",
@@ -6090,8 +6091,8 @@ def main(argv=None):
     p = sub.add_parser("add-project", help="建项目工作区(带别名/关键词)",
                        description="建一个项目工作区。别名/关键词用来自动判断下载文件属于哪个项目。")
     _add_root(p)
-    p.add_argument("--name", required=True, help="项目名,如 阿福")
-    p.add_argument("--alias", default="", help="别名,逗号分隔,如 afu,麒麟崽")
+    p.add_argument("--name", required=True, help="项目名,如 示例项目")
+    p.add_argument("--alias", default="", help="别名,逗号分隔,如 demo,example")
     p.add_argument("--keywords", default="", help="关键词,逗号分隔,如 福气,龟有福")
     p.set_defaults(fn=cmd_add_project)
 

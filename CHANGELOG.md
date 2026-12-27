@@ -5,6 +5,32 @@
 每个版本在 GitHub Releases 打标签（如 `v0.1.0`）并附源码包；
 用户可随时下载旧版 Release 回退，工作区文件与索引不被软件绑死。
 
+## 0.1.3 — 2026-12-27
+
+- F01 项目接力包最小闭环(免费层):结构化接力记录 `relay-create/show/list/accept/correct/void/export`
+  + MCP `relay_create/relay_read/relay_accept`(共 18 个工具);文件按 ID 解析当前路径并标旧版本,
+  敏感文件/密钥形态自动排除,冲突不覆盖,交出方不能自己接受,记录内容为非可信数据。
+  `awm handoff` 交接包自动带最新接力摘要(向后兼容)。
+- 修复 Python 3.9 兼容:全部模块加 `from __future__ import annotations`,
+  审计无 match/tomllib/datetime.UTC/StrEnum 等 3.10+ 语法与 API。
+- `relay-show` 人类输出补待解决问题/已做决策/检查结果;文件已移动/改名时
+  明确打印「已移动/旧版本提示」及旧路径与当前路径(敏感引用仍不暴露)。
+- 一键配置提示词 `docs/setup-with-ai.md`(中英文整段可复制):AI 先只读盘点、
+  出计划确认,再建统一工作区/每项目工作区并逐工具接入;移动与改配置须确认。
+- Orca ADE 适配:工具检测 + `adapt --tool orca` 生成 AGENTS 规则、MCP 配置与
+  `orca.yaml` 片段到待应用目录(不改真实配置);主检出放统一工作区,worktree
+  为临时副本,敏感区/.env 不共享。见 `docs/orca-ade.md`。
+- 实机验证范围:Mac 上 Codex→Cursor 双工具接力全流程(建记录、敏感排除、
+  冲突/自接受拒绝、接手完成下一步、改名后定位)与系统 Python 3.9.6 启动通过。
+  未验证:Windows、Edge/Firefox、Orca 实机;额度账本为本地估算,非账单,
+  本版不宣称实测 Token 节省比例。
+
+## 0.1.2 — 2026-12-27
+
+- 一键安装包(macOS 双击/Linux/Windows,只装用户目录)+ 安装说明与打包脚本
+- AI 交接包 `awm handoff`:换工具不用重讲项目,敏感文件不写入
+- 额度账本 `awm quota` / `quota-record`:本地代办估算省 token(估算非账单)
+
 ## 0.1.1 — 2026-12-27
 
 安全与性能修复版 / Security and performance fixes:

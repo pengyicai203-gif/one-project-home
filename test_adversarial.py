@@ -4,6 +4,7 @@
 覆盖:路径穿越/符号链接、授权绕过、提示注入、压缩包、GUI、MCP、
 加密、并发竞态、浏览器插件/native host。全部断言为「攻击必须失败」。
 """
+from __future__ import annotations
 import base64
 import concurrent.futures
 import hashlib

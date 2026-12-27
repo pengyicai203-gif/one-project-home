@@ -4,6 +4,7 @@
 覆盖:默认关降级、classify 高置信移动/低置信不移动、模型不可用降级、
 summarize 存索引、search --semantic、敏感工作区文件永不送模型。
 """
+from __future__ import annotations
 import json
 import sqlite3
 import subprocess

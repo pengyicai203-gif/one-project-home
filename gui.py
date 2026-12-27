@@ -10,6 +10,7 @@
 安全:随机令牌(启动 URL 带 ?token=,接口须带 X-AWM-Token 头),
 防本机其他网页跨站调用批准/归属接口;Host 只接受本机地址。
 """
+from __future__ import annotations
 import argparse
 import json
 import secrets
@@ -480,7 +481,7 @@ def assign_pending(root: Path, file_id: str, project: str):
 
 def make_handler(root: Path, token: str):
     class Handler(BaseHTTPRequestHandler):
-        server_version = "AWM-GUI/0.1"
+        server_version = "AWM-GUI/0.1.3"
 
         def log_message(self, *args):  # 不刷屏,不记录令牌
             pass

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""CLI 完善实测:awm 入口/中文分组帮助/--json/status/doctor/中文错误。
+"""CLI 测试:awm 入口/中文分组帮助/--json/status/doctor/中文错误。
 
 用临时目录样例,不动真实文件。python3 test_cli.py
 """
+from __future__ import annotations
 import json
 import os
 import subprocess
@@ -119,7 +120,7 @@ def main():
         assert by3["敏感文件误放"]["status"] == "ok" and doc3["healthy"]
         print("sync 移回敏感文件后 doctor 恢复:OK")
 
-    print("\nCLI 实测全部通过。")
+    print("\nCLI 测试全部通过。")
 
 
 if __name__ == "__main__":

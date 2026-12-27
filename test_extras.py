@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""版本血缘/并发锁/首次导入模拟实测(临时目录,假数据,不动真实文件)。"""
+"""版本血缘/并发锁/首次导入测试(临时目录,不动真实文件)。"""
+from __future__ import annotations
 import json
 import sqlite3
 import subprocess

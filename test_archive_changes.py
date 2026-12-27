@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""压缩包内部清单登记/可搜索 + 增量变化通知 + VSIX 打包模拟实测(假数据)。"""
+"""压缩包内部清单登记/可搜索 + 增量变化通知 + VSIX 打包测试。"""
+from __future__ import annotations
 import io
 import json
 import subprocess

@@ -2,6 +2,7 @@
 """扩展功能测试:自启生成/来源登记/纠正学习/视觉转写降级与模拟服务/
 adapt合并备份/新工具检测/项目上下文/旧路径/版本废弃对比/锁扩入口/
 导入GUI数据/冷文件/生命周期/审计一屏/英文文案。临时目录样例数据。"""
+from __future__ import annotations
 import json
 import os
 import plistlib

@@ -4,6 +4,7 @@
 用法:python3 bench.py [--sizes 1000,10000] [--json]
 只在临时目录造假数据,跑完删除。零第三方依赖。
 """
+from __future__ import annotations
 import argparse
 import json
 import os

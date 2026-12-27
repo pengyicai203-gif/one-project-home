@@ -3,6 +3,7 @@
 读取拦截/密钥形态扫描。临时目录样例数据;keychain/通知用 mock runner,
 不真写系统钥匙串、不发真通知。加密需 cryptography(可选依赖),
 缺失时验证明确报错降级路径。"""
+from __future__ import annotations
 import json
 import os
 import subprocess

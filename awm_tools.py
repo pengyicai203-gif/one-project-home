@@ -12,6 +12,7 @@
 
 检测只看已知应用/配置目录与命令是否存在,不读配置内容、不读任何密钥。
 """
+from __future__ import annotations
 import json
 import os
 import platform
@@ -122,6 +123,21 @@ TOOL_REGISTRY = [
         "evidence": "verified",
         "note": "全局 MCP 配置文件落盘位置官方未公开(走应用内面板/原始配置粘贴),适配只生成可粘贴 JSON 片段,不猜路径硬写。",
         "source": "https://docs.trae.cn/ide_add-mcp-servers",
+    },
+    {
+        "id": "orca", "name": "Orca ADE", "kind": "ade",
+        "commands": ["orca", "orca-ide"],
+        "detect": {"darwin": ["{apps}/Orca.app", "{home}/.orca"],
+                   "win32": ["{localappdata}/Programs/Orca", "{home}/.orca"],
+                   "linux": ["{home}/.orca", "{xdg}/Orca"]},
+        "config": "~/.orca/settings.json(便携偏好);MCP 在 Settings>MCP servers 统一管理(每台主机一份)",
+        "rules": "Orca 不改 AGENTS.md/CLAUDE.md,沿用各 agent 的项目规则;仓库根 orca.yaml 管 setup/archive/defaultTabs/sharedDirectories",
+        "mcp": "Settings>MCP servers>Custom server 粘贴 mcpServers JSON;仓库 .mcp.json 只读列示",
+        "project_dirs": [],
+        "adapt": "rules+mcp+link",
+        "evidence": "partial",
+        "note": "worktree 原生:主检出放统一工作区 projects/<项目>/,Orca 的任务 worktree 是临时副本不算第二个项目家;MCP 只在 Orca 加一次即可分发给各 agent;sharedDirectories 只共享可重建目录,敏感区与 .env 绝不共享/复制进 worktree。Windows/Linux 应用路径待实机复核。",
+        "source": "https://orca.dev/docs/agents/mcp-servers",
     },
     {
         "id": "chatgpt-desktop", "name": "ChatGPT 桌面端", "kind": "desktop-closed",
@@ -337,6 +353,21 @@ def adapt_tools(root: Path, home=None, os_name="", only_tool="",
             fname, content = _mcp_snippet(root, tool["id"], awm_mcp_path)
             (out_dir / fname).write_text(content, encoding="utf-8")
             files.append(fname)
+        if tool["id"] == "orca":
+            (out_dir / "orca.yaml.片段").write_text(
+                "# 放到项目仓库根目录并提交。主检出须在统一工作区 projects/<项目>/ 下;\n"
+                "# Orca 任务 worktree 是临时副本,不是第二个项目家。\n"
+                "# sharedDirectories 只填已存在且被 gitignore 的可重建目录;\n"
+                "# 敏感区、.env、密钥文件绝不共享,也不要写进 .worktreeinclude。\n"
+                "setupAgentStartupPolicy: wait-for-setup\n"
+                "defaultTabs:\n"
+                "  - title: Agent\n"
+                "  - title: One Project Home\n"
+                f"    command: python3 {awm_mcp_path.rsplit('/', 1)[0]}/awm.py status {root}\n"
+                "worktree:\n"
+                "  sharedDirectories: []\n",
+                encoding="utf-8")
+            files.append("orca.yaml.片段")
         readme = (
             f"# {tool['name']} 对接说明(待应用,未改你的真实配置)\n\n"
             f"- 检测状态:{'已检测到 ' + ', '.join(tool['detected_paths'] + tool['detected_commands']) if tool['installed'] else '未检测到(可能未装,或路径与注册表不同;配置先备好)'}\n"

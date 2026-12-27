@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """反馈入口测试:脱敏、预填 URL、CLI、MCP prepare_feedback(不自动提交)。"""
+from __future__ import annotations
 import json
 import subprocess
 import sys
@@ -82,8 +83,8 @@ def main():
         assert "issues/new?template=bug_report.md" in r.stdout
         assert "未自动提交" in r.stdout
 
-        # 5. MCP:第 15 个工具、annotations、调用脱敏
-        assert len(awm_mcp.TOOL_DEFS) == 15
+        # 5. MCP:第 16-18 个工具为接力、annotations、调用脱敏
+        assert len(awm_mcp.TOOL_DEFS) == 18
         assert awm_mcp.tool_annotations("prepare_feedback") == {
             "readOnlyHint": True, "destructiveHint": False,
             "idempotentHint": True, "openWorldHint": False}

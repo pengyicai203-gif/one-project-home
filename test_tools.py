@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""AI 工具检测与统一建项目路径适配实测。
+"""AI 工具检测与统一建项目路径适配测试。
 
-模拟 home 里放假工具配置目录,验证:
+模拟 home 里放模拟工具配置目录,验证:
 1. tools-detect 命中已装工具、未装不误报,带适配方式与证据等级;
 2. adapt 只生成到工作区 待应用适配/,不改模拟的工具真实配置;
 3. link-project 冲突拒绝(非空/空目录/指向别处),--migrate 桥接后
@@ -10,6 +10,7 @@
    重跑不重复提示。
 全程临时目录,不动真实文件。python3 test_tools.py
 """
+from __future__ import annotations
 import json
 import os
 import subprocess

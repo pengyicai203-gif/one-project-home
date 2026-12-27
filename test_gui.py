@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""免费层基础图形界面实测:临时工作区假数据,真实起本地 HTTP 服务调接口。"""
+"""图形界面实测:临时工作区假数据,真实起本地 HTTP 服务调接口。"""
+from __future__ import annotations
 import json
 import signal
 import subprocess
@@ -112,7 +113,7 @@ def main():
             server.shutdown()
             server.server_close()
 
-        # SIGTERM 优雅退出实测(真实联调发现无 handler 时需 SIGKILL):
+        # SIGTERM 优雅退出实测(真实环境验证发现无 handler 时需 SIGKILL):
         # 子进程起 gui.py,读到启动行后发 SIGTERM,须 5 秒内以 0 退出。
         proc = subprocess.Popen(
             [sys.executable, str(HERE / "gui.py"), str(root),

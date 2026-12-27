@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""豆包真实联调回归:.app/.bundle 整包、敏感降误报、GUI 导入。"""
+"""豆包真实环境验证回归:.app/.bundle 整包、敏感降误报、GUI 导入。"""
+from __future__ import annotations
 import json
 import subprocess
 import sys

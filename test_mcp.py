@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""MCP 入口实测:子进程发 JSON-RPC,只用临时样例,不动真实文件。"""
+"""MCP 入口测试:子进程发 JSON-RPC,只用临时样例,不动真实文件。"""
+from __future__ import annotations
 import json
 import re
 import shutil
@@ -139,7 +140,7 @@ def main():
         assert after["exists"] is True
         print("get_file 移动后路径正确: OK ->", after["path"])
 
-        # configure_tool:用户 CLI grant 后,MCP 凭码配置,输出不含假 key
+        # configure_tool:用户 CLI grant 后,MCP 凭码配置,输出不含示例 key
         fake_key = "FAKE-MCP-KEY-000"
         profile = downloads / "providers.json"
         profile.write_text(json.dumps({"providers": {
@@ -226,7 +227,7 @@ def main():
         r = mcp.send("no/such", {})
         assert r["error"]["code"] == -32601
         mcp.close()
-        print("\nMCP 实测全部通过。")
+        print("\nMCP 测试全部通过。")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

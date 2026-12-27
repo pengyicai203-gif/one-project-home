@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """边界与稳定性测试:空工作区/特殊字符/损坏索引/并发/kill恢复/watch/磁盘满模拟。"""
+from __future__ import annotations
 import os, shutil, signal, sqlite3, subprocess, sys, tempfile, time
 from pathlib import Path
 HERE = Path(__file__).resolve().parent

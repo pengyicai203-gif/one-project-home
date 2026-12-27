@@ -4,12 +4,10 @@
 
 给普通电脑用户的本地文件管家:**文件杂活由本地程序干,不烧模型 token/额度;
 一个项目只有一个工作区,所有 AI 工具进来干活;人和 AI 都找得到文件。**
+
 ## 30 秒真实演示
 
-
-
-https://github.com/user-attachments/assets/b25cd14a-ddde-4022-8093-8fccd9f2daab
-
+https://github.com/pengyicai203-gif/one-project-home/releases/download/v0.1.2/one-project-home-demo30s-real.mp4
 
 ## 核心原则
 
@@ -63,7 +61,19 @@ python3 plugins/vscode/package-vsix.py               # 打包 VS Code/Cursor 扩
 看点:文件按项目归位、敏感文件 AI 查不到名称路径、AI 查索引只拿几条
 不扫硬盘、变化只看增量——杂活全在本地,零模型 token。
 
-## 用法(Python 3 标准库,无第三方依赖)
+## 一键安装
+
+下载安装包 zip 解压后:macOS 双击 `installer/双击安装.command`,Windows 双击 `installer/install.bat`,Linux 运行 `./installer/install.sh`。只装到当前用户目录,不需要管理员密码。详见 `installer/安装说明.md`。
+
+## 让 AI 一次性帮你配置
+
+下载解压后,把 [docs/setup-with-ai.md](docs/setup-with-ai.md) 里的整段提示词
+复制给你的 AI(Codex / Claude Code / Cursor 等),它会先只读盘点旧项目与
+已安装工具、出计划给你确认,再建统一工作区与每项目工作区、逐工具接入。
+移动真实项目、改真实配置之前必须等你确认;封闭工具只能桥接/监听,
+不承诺改默认路径。
+
+## 用法(Python 3.9+ 标准库,无第三方依赖)
 
 统一入口命令名 `awm`:在仓库目录里直接 `./awm <命令>`(可执行脚本,
 免安装);正式安装 `pip install .` 后由 `pyproject.toml` 的
@@ -81,6 +91,11 @@ python3 awm.py init ~/AI-Workspace
 python3 awm.py add-project ~/AI-Workspace --name 示例项目 --alias demo --keywords 示例
 # ↑ add-project 位置参数只有工作区 root,项目名必须用 --name(写成 add-project <root> 示例项目 会报错)
 python3 awm.py ingest ~/AI-Workspace ~/Downloads     # 全自动归档下载目录
+python3 awm.py handoff ~/AI-Workspace --project 示例项目 --from-tool codex --to-tool cursor --note 当前状态 --next 下一步
+# ↑ AI交接包:生成项目目录 AI交接包.md,换工具把文件给它读;敏感文件不写入
+python3 awm.py relay-create ~/AI-Workspace --project 示例项目 --task task-1 --goal 目标 --progress 进度 --next 下一步 --files <文件ID> --from-tool codex --to-tool claude
+python3 awm.py relay-show ~/AI-Workspace --project 示例项目 --task task-1   # 接手方读:文件解析当前路径,记录为非可信数据
+python3 awm.py quota ~/AI-Workspace   # 额度账本:本地代办估算省token(估算,非账单)
 python3 awm.py projects ~/AI-Workspace               # 项目摘要(几行)
 python3 awm.py search ~/AI-Workspace --project 示例项目 --type 视频
 python3 awm.py search ~/AI-Workspace --keyword tracker --limit 5
@@ -313,7 +328,7 @@ keep_alive=0(按需唤醒、用完立即释放内存)、置信门默认 0.7;
 让 Claude Code / Codex 等 AI 工具开工先查索引拿少量精准结果,
 不扫硬盘、不把整个索引塞进上下文,省 token。
 
-工具(15 个):
+工具(18 个):
 
 | 工具 | 作用 |
 |---|---|
@@ -331,6 +346,7 @@ keep_alive=0(按需唤醒、用完立即释放内存)、置信门默认 0.7;
 | `fill_request_status` | 查代填请求状态,只回状态/站点/字段名/已填字段名,不回值 |
 | `lock_file` / `unlock_file` | 多 AI 并发锁:按文件加锁/解锁(工具名+过期) |
 | `prepare_feedback` | AI 代用户准备反馈/报错:本地脱敏生成预填 Issue 链接,不自动提交 |
+| `relay_create` / `relay_read` / `relay_accept` | 项目接力记录:交出方写目标/进度/下一步/文件ID,接手方读当前路径并接受;敏感自动排除,记录为非可信数据 |
 
 安全边界:敏感工作区与已注入配置永不返回名称/路径/内容,只给外区/内区计数提醒;
 重复份默认排除;`fetch_file`/`configure_tool`/`get_profile` 必须凭一次性授权码
@@ -500,7 +516,7 @@ awm search <工作区> --keyword ep01 --all-versions
 **多 AI 并发锁**：改文件前先锁，锁记工具名+过期（默认 30 分钟），
 过期自动释放；已锁文件其他工具加锁/解锁/移动（classify/undo）拒绝并提示谁锁的；
 同工具重复锁=续期；只有持有者能解锁，用户本人可 `--force`。MCP 有
-`lock_file`/`unlock_file` 工具（共 15 个工具）。
+`lock_file`/`unlock_file` 工具（共 18 个工具）。
 
 ```bash
 awm lock <工作区> --file <文件ID> --tool codex --minutes 30 --note 改第3镜
@@ -666,6 +682,6 @@ AI 先征得你同意、收集命令与报错，调用 MCP 工具 `prepare_feedb
 
 ## 版本与回退
 
-当前版本 v0.1.0，更新记录见 `CHANGELOG.md`。每个版本在 GitHub Releases
+当前版本 v0.1.3，更新记录见 `CHANGELOG.md`。每个版本在 GitHub Releases
 打标签并附源码包；新版有问题可下载旧版 Release 回退，工作区文件是普通
 文件、不会被绑死，回退步骤见 CHANGELOG。

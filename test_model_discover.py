@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""自动接入本地模型 + 微调导出实测:模拟 Ollama/LM Studio 端点,假数据。
+"""自动接入本地模型 + 微调导出测试:模拟 Ollama/LM Studio 端点。
 
 覆盖:model-discover 探测与按任务匹配、model-autoconnect 一键启用、
 OpenAI 兼容端点 classify、探测不到优雅提示、finetune-export 脱敏
 (敏感区不导出、邮箱/手机号/密钥不出现、文件名哈希选项、纠正样本)。
 """
+from __future__ import annotations
 import json
 import subprocess
 import sys
