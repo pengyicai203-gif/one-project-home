@@ -58,7 +58,7 @@ def _windows_current_user_sid():
         return _WINDOWS_USER_SID
     try:
         r = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"],
-                           capture_output=True, text=True, timeout=10)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
         m = re.search(r"S-1-[0-9-]+", r.stdout or "")
         if r.returncode == 0 and m:
             _WINDOWS_USER_SID = m.group(0)
@@ -96,7 +96,7 @@ def restrict_path(path, directory=False):
         r = subprocess.run(
             ["icacls", str(path), "/inheritance:r",
              *[x for g in grants for x in ("/grant:r", g)], "/q"],
-            capture_output=True, text=True, timeout=30)
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
         if r.returncode == 0 and cache_key:
             _RESTRICTED_CACHE.add(cache_key)
         return r.returncode == 0
@@ -126,6 +126,23 @@ def path_is_restricted(path):
     broad = ("Everyone", "BUILTIN\\Users", "NT AUTHORITY\\Authenticated Users",
              "S-1-1-0", "S-1-5-32-545", "S-1-5-11")
     return not any(b.lower() in out.lower() for b in broad)
+
+def canon_path(path) -> Path:
+    """路径规范化:展开 ~ 并 resolve。macOS /var->/private/var、Windows
+    8.3 短名 RUNNER~1->runneradmin,不统一形式 relative_to 必炸(CI#29)。"""
+    return Path(path).expanduser().resolve()
+
+
+def rel_posix(path, root) -> str:
+    """相对路径统一 POSIX 形式存索引/护照:两端先规范化再 relative_to,
+    Windows 不存反斜杠,跨机迁移与 LIKE '%/成品/%' 查询才一致。"""
+    return canon_path(path).relative_to(canon_path(root)).as_posix()
+
+
+def norm_rel(value) -> str:
+    """旧库相对路径归一:Windows 旧版存的反斜杠形式读时转 POSIX。"""
+    return str(value or "").replace("\\", "/")
+
 
 PROJECT_SUBDIRS = ["素材", "制作文件", "成品", "文档", "下载归档", "归档"]
 TYPE_BY_EXT = {
@@ -1314,6 +1331,7 @@ def _classify_evidence(ans: dict, reason: str, haystack: str):
 
 
 def classify_data(root: Path, limit=20, file_ref="", threshold=None, dry_run=False) -> dict:
+    root = canon_path(root)  # 入口规范化:resolve 形式统一(CI#29)
     """对待归类文件调本地模型在候选项目中选一;低置信/不可用留待归类。"""
     cfg = load_model_config(root)
     con = connect(root)
@@ -1420,7 +1438,7 @@ def classify_data(root: Path, limit=20, file_ref="", threshold=None, dry_run=Fal
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest = unique_dest(dest_dir / row["name"])
         shutil.move(str(src), str(dest))
-        rel = str(dest.relative_to(root))
+        rel = rel_posix(dest, root)
         con.execute("UPDATE files SET path=?, project=?, status='已归档', updated=? WHERE id=?",
                     (rel, project, time.time(), row["id"]))
         con.execute("INSERT INTO moves(batch,file_id,from_path,to_path,ts) VALUES(?,?,?,?,?)",
@@ -2181,7 +2199,7 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
             restrict_path(dest)
         except OSError:
             pass
-    rel = str(dest.relative_to(root))
+    rel = rel_posix(dest, root)
     con.execute(
         "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,updated,sensitive,vault_zone,base_name)"
         " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -2238,6 +2256,7 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
 
 
 def ingest_dir(root: Path, src_dir: Path, only=None):
+    root = canon_path(root)  # 入口规范化:resolve 形式统一(CI#29)
     if source_overlaps_workspace(root, src_dir):
         raise ValueError("源目录与统一工作区重叠(不能把工作区/保险箱/其上级目录"
                          "当下载目录归档),已拒绝,文件未动")
@@ -2675,7 +2694,7 @@ def cmd_sync(args):
             except OSError:
                 pass
             con.execute("UPDATE files SET path=?, name=?, project='', vault_zone=?, updated=? WHERE id=?",
-                        (str(dest.relative_to(root)), dest.name, VAULT_INNER, time.time(), r["id"]))
+                        (rel_posix(dest, root), dest.name, VAULT_INNER, time.time(), r["id"]))
             print("[敏感] 1 个敏感文件已移回敏感工作区内区(不显示名称/路径)")
             updated += 1
             continue
@@ -2703,7 +2722,7 @@ def cmd_sync(args):
         if cands:
             newp = cands[0]
             claimed.add(str(newp))
-            rel = str(newp.relative_to(root))
+            rel = rel_posix(newp, root)
             # 从新路径推断项目归属
             parts = Path(rel).parts
             project = parts[1] if len(parts) > 2 and parts[0] == "projects" else r["project"]
@@ -2742,12 +2761,12 @@ def cmd_sync(args):
                 con.execute(
                     "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,updated,sensitive,vault_zone)"
                     " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (uuid.uuid4().hex[:12], dest.name, str(dest.relative_to(root)), "", "工作区扫描",
+                    (uuid.uuid4().hex[:12], dest.name, rel_posix(dest, root), "", "工作区扫描",
                      detect_type(dest), "", "敏感", "", size, time.time(), 1, VAULT_INNER))
                 print("[敏感] 1 个敏感文件已移入敏感工作区内区(不显示名称/路径)")
                 added += 1
                 continue
-            rel = str(p.relative_to(root))
+            rel = rel_posix(p, root)
             parts = Path(rel).parts
             project = parts[1] if len(parts) > 2 and parts[0] == "projects" else ""
             con.execute(
@@ -2798,7 +2817,7 @@ def cmd_vault_put(args):
     con.execute(
         "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,updated,sensitive,vault_zone)"
         " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (fid, dest.name, str(dest.relative_to(root)), "", "用户手动放入", detect_type(dest),
+        (fid, dest.name, rel_posix(dest, root), "", "用户手动放入", detect_type(dest),
          "", "敏感", "", size, time.time(), 1, zone))
     con.commit()
     audit(root, "vault-put", dest.name if zone == VAULT_OUTER else "<内区文件>", "user", f"ok:{zone}")
@@ -4117,7 +4136,7 @@ def scan_secrets_data(root: Path, base=None, limit_files=2000):
             scanned += 1
             if hits:
                 try:
-                    rel = str(p.relative_to(root))
+                    rel = rel_posix(p, root)
                 except ValueError:
                     rel = str(p)
                 findings.append({
@@ -4414,7 +4433,7 @@ def vault_decrypt_file(src: Path, dest_dir: Path, password: str,
 
 def _vault_row_for_path(con, root: Path, p: Path):
     try:
-        rel = str(p.resolve().relative_to(root.resolve()))
+        rel = rel_posix(p, root)
     except ValueError:
         return None
     return con.execute("SELECT * FROM files WHERE path=? AND sensitive=1",
@@ -4477,7 +4496,7 @@ def cmd_vault_encrypt(args):
     password = ""
     con = connect(root)
     row = _vault_row_for_path(con, root, src) if in_vault else None
-    rel = str(dest.relative_to(root))
+    rel = rel_posix(dest, root)
     if row is not None:
         con.execute("UPDATE files SET name=?, path=?, size=?, updated=?, vault_zone=?"
                     " WHERE id=?", (dest.name, rel, dest.stat().st_size, time.time(),
@@ -4563,7 +4582,7 @@ def cmd_vault_decrypt(args):
     in_vault_dest = vault in dest.parents
     if row is not None and in_vault_dest and not keep:
         con.execute("UPDATE files SET name=?, path=?, size=?, updated=?, type=?"
-                    " WHERE id=?", (dest.name, str(dest.relative_to(root)),
+                    " WHERE id=?", (dest.name, rel_posix(dest, root),
                                     dest.stat().st_size, time.time(),
                                     detect_type(dest), row["id"]))
     elif row is not None and not in_vault_dest and not keep:
@@ -4572,7 +4591,7 @@ def cmd_vault_decrypt(args):
         con.execute(
             "INSERT INTO files(id,name,path,project,source,type,version,status,hash,"
             "size,updated,sensitive,vault_zone) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (uuid.uuid4().hex[:12], dest.name, str(dest.relative_to(root)), "",
+            (uuid.uuid4().hex[:12], dest.name, rel_posix(dest, root), "",
              "用户解密", detect_type(dest), "", "敏感", "", dest.stat().st_size,
              time.time(), 1, zone))
     con.commit()
@@ -5326,15 +5345,15 @@ def doctor_data(root: Path, con):
             if any(is_bundle(Path(part)) for part in p.relative_to(root).parts[:-1]):
                 continue  # 应用包内部不展开、不计敏感误报
             if p.is_dir() and is_bundle(p):
-                if str(p.relative_to(root)) not in indexed_paths:
-                    unindexed.append(str(p.relative_to(root)))
+                if rel_posix(p, root) not in indexed_paths:
+                    unindexed.append(rel_posix(p, root))
                 continue
             if not p.is_file() or p.name.startswith("."):
                 continue
             if is_sensitive(p):
                 misplaced_sensitive += 1
-            elif str(p.relative_to(root)) not in indexed_paths:
-                unindexed.append(str(p.relative_to(root)))
+            elif rel_posix(p, root) not in indexed_paths:
+                unindexed.append(rel_posix(p, root))
     if misplaced_sensitive:
         add("敏感文件误放", "error",
             f"{misplaced_sensitive} 个疑似敏感文件在敏感工作区之外(不显示名称/路径)",
@@ -5361,7 +5380,7 @@ def doctor_data(root: Path, con):
     for d in (root / SENSITIVE_DIR, root / SENSITIVE_DIR / VAULT_OUTER,
               root / SENSITIVE_DIR / VAULT_INNER):
         if d.is_dir() and not path_is_restricted(d):
-            wide.append(f"{d.relative_to(root)} 目录权限过宽(应为700)")
+            wide.append(f"{rel_posix(d, root)} 目录权限过宽(应为700)")
     wide_vault_files = 0
     vault = root / SENSITIVE_DIR
     if vault.is_dir():
@@ -5735,7 +5754,7 @@ def cmd_version(args):
         con.execute(
             "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,updated,sensitive)"
             " VALUES(?,?,?,?,?,?,?,?,?,?,?,0)",
-            (fid, dest.name, str(dest.relative_to(root)), parent["project"],
+            (fid, dest.name, rel_posix(dest, root), parent["project"],
              f"版本登记:{args.tool or 'user'}", detect_type(dest), detect_version(dest.name),
              "已归档", file_hash(dest), dest.stat().st_size, time.time()))
         con.execute(
@@ -6172,7 +6191,7 @@ def cmd_import_apply(args):
         con.execute(
             "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,"
             "updated,sensitive,vault_zone) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (fid, dest.name, str(dest.relative_to(root)), project,
+            (fid, dest.name, rel_posix(dest, root), project,
              f"首次导入:{src_dir}", detect_type(dest), detect_version(dest.name),
              status, h, size, time.time(), 1 if e["sensitive"] else 0, vault_zone))
         con.execute(

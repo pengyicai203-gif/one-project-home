@@ -90,13 +90,18 @@ def main():
     outside_secret = outside / "outside-secret.txt"
     outside_secret.write_text("OUTSIDE-SECRET-VALUE", encoding="utf-8")
     dl2 = tmp / "dl2"; dl2.mkdir()
-    os.symlink(secret, dl2 / "afu-looks-normal.txt")
-    os.symlink(outside_secret, dl2 / "afu-outside.txt")
+    _links_ok = True
+    try:
+        os.symlink(secret, dl2 / "afu-looks-normal.txt")
+        os.symlink(outside_secret, dl2 / "afu-outside.txt")
+    except OSError:
+        _links_ok = False  # Windows 无符号链接权限:此项跳过,不假装通过
+        print("SKIP symlink ingest:无创建符号链接权限")
     (dl2 / "afu-real.txt").write_text("afu real", encoding="utf-8")
     awm.ingest_dir(root, dl2)
     check("ingest-symlink-not-archived",
-          (dl2 / "afu-looks-normal.txt").is_symlink()
-          and (dl2 / "afu-outside.txt").is_symlink()
+          (not _links_ok or ((dl2 / "afu-looks-normal.txt").is_symlink()
+          and (dl2 / "afu-outside.txt").is_symlink()))
           and (root / "projects" / "视频项目" / "下载归档" / "afu-real.txt").exists())
     con = awm.connect(root)
     res = awm.search_data(con, keyword="looks-normal")
@@ -106,14 +111,17 @@ def main():
 
     # sync:项目目录里放指向内区的普通名链接,不能登记/哈希/暴露
     link_in_proj = root / "projects" / "视频项目" / "下载归档" / "sync-link.txt"
-    os.symlink(secret, link_in_proj)
+    try:
+        os.symlink(secret, link_in_proj)
+    except OSError:
+        print("SKIP symlink sync:无权限")
     r = cli("sync", root)
     check("sync-symlink-not-registered", "sync-link" not in r.stdout, r.stdout)
     con = awm.connect(root)
     check("sync-symlink-not-searchable",
           awm.search_data(con, keyword="sync-link")["count"] == 0)
     con.close()
-    link_in_proj.unlink()
+    link_in_proj.unlink(missing_ok=True)
 
     # ingest 源目录就是保险箱/工作区:必须拒绝,不能把敏感文件移出
     for src in (inner, outer, vault, root, root / "projects"):
@@ -196,7 +204,11 @@ def main():
     real_profile = outer / "profile.json"
     saved = real_profile.read_bytes()
     real_profile.unlink()
-    os.symlink(secret, real_profile)
+    try:
+        os.symlink(secret, real_profile)
+    except OSError:
+        real_profile.write_bytes(saved)
+        print("SKIP outer symlink:无权限")
     r = cli("grant", root, "--file", "profile.json", "--tool", "codex",
             "--fields", "email", "--purpose", "注册")
     if r.returncode == 0:

@@ -60,11 +60,11 @@ class MacosTest(unittest.TestCase):
         self.assertEqual(st["disks"]["disks"][0]["kind"], "local")
 
     def test_disk_space_thresholds_and_offline(self):
-        fake = {str(self.root): Usage(100 * GB, 97 * GB, 3 * GB),
-                str(self.drive): Usage(1000 * GB, 800 * GB, 200 * GB)}
+        fake = {str(self.root.resolve()): Usage(100 * GB, 97 * GB, 3 * GB),
+                str(self.drive.resolve()): Usage(1000 * GB, 800 * GB, 200 * GB)}
         data = awm_macos.disk_space_data(
             self.root, self.volumes,
-            usage_fn=lambda p: fake.get(str(p), Usage(10 * GB, 9 * GB, 1 * GB)))
+            usage_fn=lambda p: fake.get(str(Path(p).resolve()), Usage(10 * GB, 9 * GB, 1 * GB)))
         local, external = data["disks"][0], data["disks"][1]
         self.assertEqual(local["level"], "critical")  # 剩余 3% < 5%
         self.assertEqual(local["free_percent"], 3.0)

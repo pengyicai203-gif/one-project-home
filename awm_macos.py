@@ -122,7 +122,7 @@ def disk_space_data(root, volumes_dir=DEFAULT_VOLUMES_DIR, usage_fn=None,
     usage_fn 可注入供测试(返回 total/used/free 三元组对象)。
     """
     import awm_ext
-    root = Path(root).expanduser()
+    root = Path(root).expanduser().resolve()
     warn = max(0.0, min(100.0, float(warn_free_percent)))
     critical = max(0.0, min(warn, float(critical_free_percent)))
     disks = [_disk_entry("本机磁盘", root, "local", usage_fn, warn, critical)]
@@ -133,9 +133,9 @@ def disk_space_data(root, volumes_dir=DEFAULT_VOLUMES_DIR, usage_fn=None,
             d["label"], d["mount_path"], "external", usage_fn, warn, critical,
             online=bool(d["online"]), registered=True,
             device_id=d["device_id"]))
-        seen_paths.add(str(Path(d["mount_path"])))
+        seen_paths.add(str(Path(d["mount_path"]).expanduser().resolve()))
     for v in list_volumes(volumes_dir):
-        if v["is_system"] or str(Path(v["path"])) in seen_paths:
+        if v["is_system"] or str(Path(v["path"]).expanduser().resolve()) in seen_paths:
             continue
         disks.append(_disk_entry(v["name"], v["path"], "volume", usage_fn,
                                  warn, critical,
@@ -156,10 +156,10 @@ def macos_status_data(root, volumes_dir=DEFAULT_VOLUMES_DIR, system=None):
     auto = awm_ext.storage_auto_status_data(root)
     volumes = list_volumes(volumes_dir)
     devices = storage.get("devices", [])
-    by_mount = {str(Path(d["mount_path"])): d for d in devices}
+    by_mount = {str(Path(d["mount_path"]).expanduser().resolve()): d for d in devices}
     by_label = {d["label"]: d for d in devices}
     for v in volumes:
-        dev = by_mount.get(str(Path(v["path"]))) or by_label.get(v["name"])
+        dev = by_mount.get(str(Path(v["path"]).expanduser().resolve())) or by_label.get(v["name"])
         v["registered"] = dev is not None
         v["device_id"] = dev["device_id"] if dev else ""
         v["online"] = bool(dev and dev["online"]) if dev else None

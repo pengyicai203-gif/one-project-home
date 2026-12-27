@@ -363,7 +363,7 @@ def _scan_roots(roots, max_depth, max_files, workspace_root):
 
 def _is_within(p: Path, parent: Path):
     try:
-        p.resolve().relative_to(parent)
+        p.resolve().relative_to(Path(parent).expanduser().resolve())
         return True
     except Exception:
         return False
@@ -642,7 +642,7 @@ def personal_run_data(root, source=""):
         except Exception as e:  # 单文件失败不拖垮整批,如实汇报
             failed.append({"name": it["name"], "error": str(e)})
             continue
-        rel = str(dest.relative_to(root))
+        rel = awm.rel_posix(dest, root)
         # ID 含路径:相同内容不同文件不互相覆盖索引
         fid = hashlib.sha256((it["hash"] + "|" + rel).encode()).hexdigest()[:12]
         con.execute(

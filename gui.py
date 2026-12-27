@@ -855,6 +855,7 @@ def pending_data(root: Path, limit=100) -> dict:
 
 
 def assign_pending(root: Path, file_id: str, project: str):
+    root = awm.canon_path(root)  # 入口规范化:resolve 形式统一(CI#29)
     """用户在界面点选待归类文件归属:移动进项目下载归档,更新索引,可 undo。
 
     返回 (data, error)。只处理非敏感待归类文件;项目必须已存在;
@@ -883,7 +884,7 @@ def assign_pending(root: Path, file_id: str, project: str):
     dest = awm.unique_dest(dest_dir / row["name"])
     batch = "gui-" + secrets.token_hex(4)
     src.replace(dest)
-    rel = str(dest.relative_to(root))
+    rel = awm.rel_posix(dest, root)
     con.execute(
         "UPDATE files SET name=?, path=?, project=?, status='已归档', updated=? WHERE id=?",
         (dest.name, rel, project, awm.time.time(), row["id"]))
@@ -1229,6 +1230,7 @@ def make_handler(root: Path, token: str):
 
 
 def create_server(root: Path, port=8765, token=None):
+    root = awm.canon_path(root)  # 入口规范化:resolve 形式统一(CI#29)
     """只绑 127.0.0.1。port=0 时系统分配(测试用)。"""
     token = token or secrets.token_urlsafe(24)
     server = ThreadingHTTPServer(("127.0.0.1", int(port)), make_handler(root, token))

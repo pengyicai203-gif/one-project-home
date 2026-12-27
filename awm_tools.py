@@ -434,7 +434,7 @@ def _make_link(link: Path, target: Path):
             raise
         # Windows 无符号链接权限时用目录联接(junction),不需要管理员
         r = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
         if r.returncode != 0:
             raise OSError(f"创建目录联接失败:{r.stdout} {r.stderr}".strip())
 
@@ -461,13 +461,14 @@ def link_project(root: Path, tool: str, project: str, tool_dir,
     if not link.is_absolute():
         link = (Path.cwd() / link)
     link = Path(os.path.normpath(str(link)))
-    if link == target or str(link).startswith(str(root) + os.sep):
+    _root_c = Path(root).expanduser().resolve()
+    if not _is_link(link) and (link.resolve() == target or _root_c in link.resolve().parents):
         return {"ok": False, "error": f"工具目录在统一工作区之内,不需要桥接:{link}"}
     if undo:
         if not _is_link(link):
             return {"ok": False, "error": f"不是链接,拒绝撤销(避免误删真实目录):{link}"}
         dest = _link_target(link)
-        if dest is not None and Path(os.path.normpath(str(dest))) != target:
+        if dest is not None and Path(str(dest).removeprefix("\\\\?\\")).expanduser().resolve() != target:
             return {"ok": False, "error": f"链接指向 {dest},不是统一项目 {target},拒绝撤销"}
         _remove_link(link)
         link.mkdir(parents=True, exist_ok=True)  # 恢复为空目录,文件仍在统一工作区
@@ -480,7 +481,7 @@ def link_project(root: Path, tool: str, project: str, tool_dir,
     migrated = []
     if _is_link(link):
         dest = _link_target(link)
-        if dest is not None and Path(os.path.normpath(str(dest))) == target:
+        if dest is not None and Path(str(dest).removeprefix("\\\\?\\")).expanduser().resolve() == target:
             return {"ok": True, "action": "already-linked", "tool": tool,
                     "project": project, "link_path": str(link),
                     "target_path": str(target)}

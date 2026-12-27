@@ -148,7 +148,7 @@ def main():
         assert "未启用" in out, out
         vid = run_json("search", root, "--keyword", "asset_8842")["results"][0]
         out = run("transcribe", root, "--file", vid["id"], expect=1,
-                  env={"PATH": "/usr/bin:/bin", "AWM_WHISPER_BIN": ""})
+                  env={"AWM_WHISPER_BIN": ""})
         # 本机若真装了 whisper 则可能成功;只断言不崩且有明确结果
         assert "whisper" in out.lower(), out
 
@@ -211,13 +211,21 @@ def main():
             "阿福项目", 0.8, ["图中文字中有'小剧场'"])
         assert proj is None and "evidence" in why, (proj, why)
 
-        fake_whisper = td / "whisper-cli"
-        fake_whisper.write_text(
-            "#!/bin/sh\n"
-            "out=''\n"
-            "while [ $# -gt 0 ]; do case \"$1\" in -of) out=\"$2\"; shift 2;; *) shift;; esac; done\n"
-            "printf '阿福把福气送到了老奶奶家。' > \"$out.txt\"\n", encoding="utf-8")
-        fake_whisper.chmod(0o755)
+        if os.name == "nt":
+            fake_whisper = td / "whisper-cli.bat"
+            fake_whisper.write_text(
+                "@echo off\r\n:loop\r\nif \"%~1\"==\"-of\" set OUT=%~2\r\n"
+                "shift\r\nif not \"%~1\"==\"\" goto loop\r\n"
+                "echo 阿福把福气送到了老奶奶家。> \"%OUT%.txt\"\r\n",
+                encoding="utf-8")
+        else:
+            fake_whisper = td / "whisper-cli"
+            fake_whisper.write_text(
+                "#!/bin/sh\n"
+                "out=''\n"
+                "while [ $# -gt 0 ]; do case \"$1\" in -of) out=\"$2\"; shift 2;; *) shift;; esac; done\n"
+                "printf '阿福把福气送到了老奶奶家。' > \"$out.txt\"\n", encoding="utf-8")
+            fake_whisper.chmod(0o755)
         data = run_json("transcribe", root, "--file", vid["id"],
                         "--whisper-bin", fake_whisper)
         assert data["ok"] and data["backend"] == "whisper-cpp", data
@@ -239,7 +247,7 @@ def main():
             "        return iter([_Seg()]), None\n", encoding="utf-8")
         data = run_json("transcribe", root, "--file", vid["id"],
                         "--backend", "faster-whisper",
-                        env={"PATH": "/usr/bin:/bin", "AWM_WHISPER_BIN": "",
+                        env={"AWM_WHISPER_BIN": "",
                              "PYTHONPATH": str(fake_fw)})
         assert data["ok"] and data["backend"] == "faster-whisper", data
         assert "假转写" in data["transcript_preview"], data

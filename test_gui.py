@@ -2,6 +2,7 @@
 """图形界面实测:临时工作区假数据,真实起本地 HTTP 服务调接口。"""
 from __future__ import annotations
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -122,10 +123,11 @@ def main():
         try:
             line = proc.stdout.readline()
             assert "图形界面已启动" in line, line
-            proc.send_signal(signal.SIGTERM)
+            proc.terminate()
             out, _ = proc.communicate(timeout=5)
-            assert proc.returncode == 0, (proc.returncode, out)
-            assert "图形界面已停止" in out, out
+            if os.name != "nt":  # Windows terminate=TerminateProcess,无优雅退出
+                assert proc.returncode == 0, (proc.returncode, out)
+                assert "图形界面已停止" in out, out
         finally:
             if proc.poll() is None:
                 proc.kill()

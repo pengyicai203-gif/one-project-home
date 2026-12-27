@@ -7,6 +7,16 @@
 
 ## 未发布
 
+- 修 CI#29 三系统失败(Windows 22/28、macOS 10/28、Ubuntu 全过):
+  根因路径 resolve 形式不一致(macOS /var→/private/var、Windows 8.3
+  短名),已 resolve 的 dest 对未 resolve 的 root 做 relative_to 必炸;
+  新增 canon_path/rel_posix 统一规范化,相对路径统一 POSIX 存索引
+  (Windows 不存反斜杠,旧库读时归一);space 系统黑名单不再整段封
+  /var /private 误伤用户临时目录;personal 大小写同名源按实际计数;
+  tools junction 目标比对规范化;icacls 输出解码容错;测试平台守卫
+  (symlink 无权限跳过、SIGKILL/SIGXFSZ 仅 POSIX、假 whisper Windows
+  用 .bat、GUI terminate)。安全不放松。
+
 - 修 CI#28 Windows demo 敏感权限断言:Windows 无 POSIX 权限位
   (st_mode 显示 777 是假象),敏感目录/文件改用 NTFS ACL 收紧
   (去继承,只给当前用户/SYSTEM/本机管理员),demo 与 doctor 改查

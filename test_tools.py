@@ -76,7 +76,7 @@ def main():
             codex_mcp.read_text(encoding="utf-8")
         cursor_mcp = next((pending / "cursor").glob("mcp.json*"))
         payload = json.loads(cursor_mcp.read_text(encoding="utf-8"))
-        assert payload["mcpServers"]["ai-workspace-manager"]["args"][-1] == str(ws)
+        assert payload["mcpServers"]["ai-workspace-manager"]["args"][-1] == str(ws.resolve())
         rules = next((pending / "claude-code").glob("CLAUDE.md*"))
         assert "敏感工作区" in rules.read_text(encoding="utf-8")
         assert (pending / "doubao" / "说明.md").exists()
@@ -103,7 +103,7 @@ def main():
         r = run_json("link-project", ws, "--tool", "cursor", "--project", "阿福",
                      "--tool-dir", tool_proj, "--migrate", "--json")
         assert r["ok"] and r["migrated"] == ["旧稿.md"], r
-        assert tool_proj.is_symlink()
+        assert tool_proj.is_symlink() or (os.name=="nt" and bool(getattr(tool_proj.lstat(),"st_file_attributes",0)&0x400))
         assert (ws / "projects" / "阿福" / "旧稿.md").exists()
         (tool_proj / "工具侧新文件.txt").write_text("x", encoding="utf-8")
         assert (ws / "projects" / "阿福" / "工具侧新文件.txt").exists(), \
@@ -115,7 +115,7 @@ def main():
                      "--tool-dir", tool_proj, "--json")
         assert r["ok"] and r["action"] == "already-linked"
         other = td / "别处链接"
-        os.symlink(td, other)
+        os.symlink(td, other, target_is_directory=True) if os.name!="nt" else __import__("subprocess").run(["cmd","/c","mklink","/J",str(other),str(td)],capture_output=True)
         r = run_json("link-project", ws, "--tool", "cursor", "--project", "阿福",
                      "--tool-dir", other, "--json", expect=1)
         assert not r["ok"] and "指向" in r["error"], r
@@ -150,7 +150,7 @@ def main():
         w3 = run_json("watch-tools", ws, "--once", "--auto-link", "--home",
                       home, "--os", "linux", "--json")
         assert any(a["action"] == "auto-linked" for a in w3["actions"]), w3
-        assert auto_proj.is_symlink()
+        assert auto_proj.is_symlink() or (os.name=="nt" and bool(getattr(auto_proj.lstat(),"st_file_attributes",0)&0x400))
         assert (ws / "projects" / "自动桥接剧" / "素材.txt").exists()
         print("4. watch-tools 通过:新项目登记提示/不重复/auto-link 自动桥接")
 

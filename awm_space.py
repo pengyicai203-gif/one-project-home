@@ -43,8 +43,11 @@ MAC_CACHE_PATHS = [
     ("Library/Developer/Xcode/DerivedData", "Xcode 构建缓存,删后重新编译", "low"),
     (".cache", "通用缓存目录", "medium"),
 ]
-SYSTEM_PREFIXES = ("/System", "/usr", "/bin", "/sbin", "/etc", "/var",
-                   "/private", "/Library", "/Applications")
+# 注意不能整段封 /var /private:macOS 用户临时目录在 /private/var/folders,
+# 工作区放临时目录时会被误伤(CI#29)。只封系统子目录。
+SYSTEM_PREFIXES = ("/System", "/usr", "/bin", "/sbin", "/etc",
+                   "/private/etc", "/private/var/db", "/private/var/root",
+                   "/Library", "/Applications")
 
 
 def _is_within(path: Path, parent: Path) -> bool:
@@ -163,7 +166,7 @@ def space_analyze_data(root, extra_paths=None, min_mb=DEFAULT_MIN_MB,
                        top=DEFAULT_TOP, max_files=DEFAULT_MAX_FILES,
                        max_depth=DEFAULT_MAX_DEPTH, home=None):
     """空间分析(只读):大文件/重复文件/缓存建议/项目占用。"""
-    root = Path(root).expanduser()
+    root = awm.canon_path(root)
     min_bytes = max(0, int(float(min_mb) * 1024 * 1024))
     top = max(1, min(int(top), 200))
     roots = [root] + [Path(p).expanduser() for p in (extra_paths or []) if p]
@@ -172,7 +175,7 @@ def space_analyze_data(root, extra_paths=None, min_mb=DEFAULT_MIN_MB,
     for r in roots:
         if any(str(r) == str(u) for u in uniq):
             continue
-        if any(str(r) == s or str(r).startswith(s + "/")
+        if any(_is_within(r, Path(s))
                for s in SYSTEM_PREFIXES):
             continue
         uniq.append(r)
@@ -288,7 +291,7 @@ def _trash_block_reason(root: Path, p: Path):
     rp = p.resolve()
     if str(rp) == "/" or len(rp.parts) <= 2:
         return "路径太靠近根目录,拒绝"
-    if any(str(rp) == s or str(rp).startswith(s + "/")
+    if any(_is_within(rp, Path(s))
            for s in SYSTEM_PREFIXES):
         return "系统目录,拒绝"
     if _is_within(rp, root / awm.SENSITIVE_DIR):
@@ -308,7 +311,7 @@ def space_trash_data(root, paths, confirm=False, trash_dir=None):
     记录清单到 .index/trash-manifest.jsonl(原路径/废纸篓路径/时间),
     方便找回。永不永久删除。
     """
-    root = Path(root).expanduser()
+    root = awm.canon_path(root)
     items = []
     for raw in (paths or [])[:200]:
         p = Path(str(raw)).expanduser()

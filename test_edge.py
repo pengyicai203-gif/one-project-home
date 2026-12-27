@@ -61,7 +61,7 @@ with tempfile.TemporaryDirectory() as td:
     d3=t/"d3"; d3.mkdir()
     for i in range(400): (d3/f"测试-kill-{i:04d}.md").write_text("测试 "+"x"*500)
     p=subprocess.Popen(AWM+["ingest",str(ws),str(d3)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-    time.sleep(0.7); p.send_signal(signal.SIGKILL); p.wait()
+    time.sleep(0.7); p.kill(); p.wait()
     r=run("sync",str(ws)); check("kill中途后 sync 不崩",r.returncode==0 and "Traceback" not in r.stderr,r.stderr[-300:])
     r=run("status",str(ws),"--json"); check("kill后 status",r.returncode==0)
     r=run("ingest",str(ws),str(d3)); check("kill后重跑 ingest 补完",r.returncode==0,r.stderr[-200:])
@@ -73,13 +73,18 @@ with tempfile.TemporaryDirectory() as td:
     for i in range(5): (d4/f"测试-watch-{i}.md").write_text("测试 watch")
     time.sleep(6)
     alive=p.poll() is None
-    p.send_signal(signal.SIGTERM)
+    p.terminate()
     try: out,_=p.communicate(timeout=10)
     except subprocess.TimeoutExpired: p.kill(); out,_=p.communicate()
     left=list(d4.iterdir())
     check("watch 长跑自动归档+SIGTERM退出",alive and not left,f"alive={alive} left={left} out={out[-300:]}")
     # disk full simulation via ulimit fsize (SIGXFSZ) - ingest big file
     import resource
+    if os.name == "nt":
+        print("SKIP 磁盘满模拟:Windows 无 RLIMIT_FSIZE/SIGXFSZ")
+        print("\nFAILURES:",[n for n,ok,_ in res if not ok] or "none", f"({sum(ok for _,ok,_ in res)}/{len(res)})")
+        assert not [n for n,ok,_ in res if not ok], "test_edge 失败"
+        raise SystemExit(0)
     d5=t/"d5"; d5.mkdir(); (d5/"测试-big.bin").write_bytes(os.urandom(5*1024*1024))
     def limit():
         resource.setrlimit(resource.RLIMIT_FSIZE,(1024*1024,1024*1024))

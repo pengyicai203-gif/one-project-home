@@ -461,6 +461,7 @@ def correction_rules_data(root: Path) -> dict:
 
 
 def correct_data(root: Path, file_ref: str, project: str, tool: str = "user") -> dict:
+    root = awm.canon_path(root)  # 入口规范化:resolve 形式统一(CI#29)
     """用户纠正归属:移动进目标项目 + 更新索引 + 记旧路径 + 学习规则(可 undo)。"""
     con = awm.connect(root)
     ensure_schema(con)
@@ -487,7 +488,7 @@ def correct_data(root: Path, file_ref: str, project: str, tool: str = "user") ->
     batch = "correct-" + uuid.uuid4().hex[:8]
     old_rel = row["path"]
     shutil.move(str(src), str(dest))
-    rel = str(dest.relative_to(root))
+    rel = awm.rel_posix(dest, root)
     con.execute("UPDATE files SET name=?, path=?, project=?, status='已归档', updated=?"
                 " WHERE id=?", (dest.name, rel, project, time.time(), row["id"]))
     con.execute("INSERT INTO moves(batch,file_id,from_path,to_path,ts,mode)"
@@ -553,9 +554,9 @@ def project_lifecycle_data(root: Path, project: str, action: str, note: str = ""
                         "hint": "先手动处理同名目录,避免覆盖。"}
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), str(dst))
-            moved = f"{src.relative_to(root)} -> {dst.relative_to(root)}"
-            old_prefix = str(src.relative_to(root)) + "/"
-            new_prefix = str(dst.relative_to(root)) + "/"
+            moved = f"{awm.rel_posix(src, root)} -> {awm.rel_posix(dst, root)}"
+            old_prefix = awm.rel_posix(src, root) + "/"
+            new_prefix = awm.rel_posix(dst, root) + "/"
             for r in con.execute("SELECT id,path FROM files WHERE path LIKE ?",
                                  (old_prefix + "%",)).fetchall():
                 new_rel = new_prefix + r["path"][len(old_prefix):]
@@ -602,6 +603,7 @@ def project_context_text(root: Path, project: str, ptype: str = "generic") -> st
 
 def project_context_data(root: Path, project: str, ptype: str = "",
                          force: bool = False) -> dict:
+    root = awm.canon_path(root)
     con = awm.connect(root)
     ensure_schema(con)
     prow = con.execute("SELECT * FROM projects WHERE name=?", (project,)).fetchone()
@@ -621,13 +623,13 @@ def project_context_data(root: Path, project: str, ptype: str = "",
         (base / sub).mkdir(parents=True, exist_ok=True)
     ctx = base / "PROJECT-CONTEXT.md"
     if ctx.exists() and not force:
-        return {"ok": True, "project": project, "path": str(ctx.relative_to(root)),
+        return {"ok": True, "project": project, "path": awm.rel_posix(ctx, root),
                 "created": False, "note": "上下文文件已存在,未覆盖;--force 才重写模板"}
     ctx.write_text(project_context_text(root, project, ptype), encoding="utf-8")
     con.execute("UPDATE projects SET project_type=? WHERE name=?", (ptype, project))
     con.commit()
     return {"ok": True, "project": project, "type": ptype,
-            "path": str(ctx.relative_to(root)), "created": True,
+            "path": awm.rel_posix(ctx, root), "created": True,
             "subdirs": PROJECT_TYPES[ptype]["subdirs"],
             "note": "模板已生成,请补目标/当前状态/关键文件;AI 工具进项目先读它"}
 
@@ -1377,7 +1379,7 @@ def cold_restore_data(root: Path, file_ref: str, tool: str = "user") -> dict:
     dest = awm.unique_dest(root / row["path"])
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(src), str(dest))
-    rel = str(dest.relative_to(root))
+    rel = awm.rel_posix(dest, root)
     con.execute("UPDATE files SET cold_archive='', status='已归档', path=?, name=?,"
                 " updated=? WHERE id=?", (rel, dest.name, time.time(), row["id"]))
     record_path(con, row["id"], str(src), rel, "冷归档取回")
@@ -1414,6 +1416,7 @@ def audit_screen_data(root: Path, limit: int = 100) -> dict:
 # ---------- 10) 导入可视化确认(数据层,GUI 调用) ----------
 def import_apply_decisions(root: Path, source_dir, mode: str = "copy",
                            decisions=None) -> dict:
+    root = awm.canon_path(root)
     """按 GUI 确认方案导入:decisions={顶层目录:{action:import|exclude,
     rename:新项目名, merge_into:并入已有项目}}。默认复制可 undo;
     敏感进内区;重复进重复区;被锁定的已有文件不覆盖、跳过并报告。"""
@@ -1516,13 +1519,13 @@ def import_apply_decisions(root: Path, source_dir, mode: str = "copy",
         con.execute(
             "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,"
             "updated,sensitive,vault_zone) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (fid, dest.name, str(dest.relative_to(root)), project,
+            (fid, dest.name, awm.rel_posix(dest, root), project,
              f"首次导入(GUI确认):{src_dir}", awm.detect_type(dest),
              awm.detect_version(dest.name), status, h, e["size"], time.time(),
              1 if e["sensitive"] else 0, vault_zone))
         con.execute("INSERT INTO moves(batch,file_id,from_path,to_path,ts,mode)"
                     " VALUES(?,?,?,?,?,?)", (batch, fid, str(p), str(dest), time.time(), mode))
-        record_path(con, fid, str(p), str(dest.relative_to(root)), "首次导入")
+        record_path(con, fid, str(p), awm.rel_posix(dest, root), "首次导入")
         if category == "归档" and project:
             awm.auto_link_version(con, fid, dest.name, project, "import")
         counts[category] = counts.get(category, 0) + 1

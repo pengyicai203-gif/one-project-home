@@ -139,14 +139,17 @@ class PersonalTest(unittest.TestCase):
         self.assertEqual(ap.sanitize_filename("报表... .xlsx"), "报表.xlsx")
         self.assertTrue(len(ap.sanitize_filename("长" * 300 + ".xlsx")
                             .encode()) <= 200)
-        (self.src / "Report 2026-12.xlsx").write_bytes(b"one")
-        (self.src / "report 2026-12.xlsx").write_bytes(b"two")
+        # 分子目录构造:APFS/NTFS 大小写不敏感时同目录两文件会先合并,
+        # 子目录递归收集后归同一目标,才能真测目标端判重改名
+        (self.src / "a").mkdir(); (self.src / "b").mkdir()
+        (self.src / "a" / "Report 2026-12.xlsx").write_bytes(b"one")
+        (self.src / "b" / "report 2026-12.xlsx").write_bytes(b"two")
+        _src_count = 2
         ap.personal_config_data(self.root, "en", str(self.src), True)
         out = ap.personal_run_data(self.root)
         moved_names = sorted(Path(m["to"]).name for m in out["moved"])
-        # 大小写不敏感文件系统上两文件本就同名,此处至少不覆盖丢失
-        self.assertEqual(len(out["moved"]), 2)
-        self.assertEqual(len({n.lower() for n in moved_names}), 2)
+        self.assertEqual(len(out["moved"]), _src_count)
+        self.assertEqual(len({n.lower() for n in moved_names}), _src_count)
 
     def test_disk_requires_authorization_and_limits(self):
         disk = Path(self.tmp.name) / "disk"
