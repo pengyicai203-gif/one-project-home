@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""浏览器插件 native host 实测:假数据、临时工作区,不动真实浏览器/文件。
+"""浏览器插件 native host 测试:临时工作区,不动真实浏览器/文件。
 
 覆盖:peek 只回字段名不回值且不消耗授权;fill 凭授权取字段(含密码,
 只经本地通道);站点不符拒绝且不消耗授权;二次使用拒绝;审计日志无值;
@@ -174,7 +174,7 @@ def main():
         assert FAKE_PWD not in audit and FAKE_EMAIL not in audit, "审计泄露值"
         print("代填请求审计无值 ok")
 
-        # 来源登记(第九批):native host 须能 import awm_ext(原型根入 sys.path),
+        # 来源登记:native host 须能 import awm_ext(项目根入 sys.path),
         # 带页面标题时按标题关键词唯一命中推断项目,随机名 ingest 归对
         run("add-project", root, "--name", "阿福项目", "--alias", "afu",
             "--keywords", "麒麟,福气")
@@ -233,13 +233,13 @@ def main():
         print("install_native_host 写 manifest ok:", manifests[0].name)
 
     # 两份 manifest 都有 tabs 权限(下载时读页面标题/网址推断项目;
-    # 只有 activeTab 时下载时未点 popup 读不到,第十批实机复现)
+    # 只有 activeTab 时下载时未点 popup 读不到,复现)
     for name in ("manifest.json", "manifest.firefox.json"):
         m = json.loads((HERE / name).read_text(encoding="utf-8"))
         assert "tabs" in m["permissions"], (name, m["permissions"])
     print("manifest tabs 权限 ok(Chrome/Firefox 两份)")
 
-    print("\n全部通过:浏览器插件 native host 实测 ok(假数据,未动真实浏览器)")
+    print("\n全部通过:浏览器插件 native host 测试 ok(未动真实浏览器)")
 
 
 if __name__ == "__main__":
