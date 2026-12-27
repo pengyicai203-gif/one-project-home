@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""免费层B功能模拟实测:自启生成/来源登记/纠正学习/视觉转写降级与假服务/
+"""扩展功能测试:自启生成/来源登记/纠正学习/视觉转写降级与模拟服务/
 adapt合并备份/新工具检测/项目上下文/旧路径/版本废弃对比/锁扩入口/
-导入GUI数据/冷文件/生命周期/审计一屏/英文文案。临时目录假数据。"""
+导入GUI数据/冷文件/生命周期/审计一屏/英文文案。临时目录样例数据。"""
 import json
 import os
 import plistlib
@@ -180,7 +180,7 @@ def main():
         data = run_json("vision", root, "--file", img["id"])
         assert data["ok"] and "阿福" in data["description"], data
         assert data["suggested_project"] == "阿福" and data["evidence_terms"], data
-        # 第十一批误判回归:通用房子图描述/OCR 无项目关键词 -> null
+        # 回归:通用房子图描述/OCR 无项目关键词 -> null
         data = run_json("vision", root, "--file", img["id"])
         assert data["suggested_project"] is None, data
         assert data["rejected_project"] == "阿福" and "无证据" in data["gate_reason"], data
@@ -197,7 +197,7 @@ def main():
         proj, ev, _ = awm_ext._vision_project_gate(
             one, "福气小院里的麒麟", "", "阿福项目", 0.95)
         assert proj == "阿福项目" and len(ev) == 2, (proj, ev)
-        # 第十二批误拒回归:evidence 是解释句,提取引号内词校验,
+        # 回归:evidence 是解释句,提取引号内词校验,
         # OCR 含项目关键词即可通过(多候选置信 0.8)
         two = one + [{"name": "小剧场", "aliases": ["theater"], "keywords": ["台词"]}]
         proj, ev, why = awm_ext._vision_project_gate(
@@ -221,7 +221,7 @@ def main():
                         "--whisper-bin", fake_whisper)
         assert data["ok"] and data["backend"] == "whisper-cpp", data
         assert "老奶奶" in data["transcript_preview"], data
-        # 第十二批:faster-whisper 可选后端(假模块注入,检测到才用,
+        # faster-whisper 可选后端(假模块注入,检测到才用,
         # 只用本地缓存 local_files_only,结果写 transcript 索引)
         fake_fw = td / "fake-fw"
         fake_fw.mkdir()
@@ -247,7 +247,7 @@ def main():
                           (vid["id"],)).fetchone()
         assert row and "假转写" in row[0], row
         con.close()
-        # 第十三批:转写全文可被关键词搜到(实机曾写索引却搜不到)
+        # 转写全文可被关键词搜到(实机曾写索引却搜不到)
         found = run_json("search", root, "--keyword", "假转写")
         hit = [r for r in found["results"] if r["id"] == vid["id"]]
         assert hit and "transcript" in hit[0]["matched_fields"], found

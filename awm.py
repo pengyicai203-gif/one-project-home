@@ -30,7 +30,7 @@ import urllib.request
 import uuid
 import zipfile
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 PROJECT_SUBDIRS = ["素材", "制作文件", "成品", "文档", "下载归档", "归档"]
 TYPE_BY_EXT = {
@@ -5017,6 +5017,118 @@ def cmd_doctor(args):
     return 0 if data["healthy"] else 1
 
 
+# ---- 反馈入口(人或 AI 代报:只生成预填链接,绝不自动提交) ----------------
+FEEDBACK_REPO = "pengyicai203-gif/one-project-home"
+FEEDBACK_TEMPLATES = {"bug": "bug_report.md", "feature": "feature_request.md",
+                      "adapter": "adapter_request.md"}
+FEEDBACK_TITLE_PREFIX = {"bug": "[Bug] ", "feature": "[Feature] ",
+                         "adapter": "[Adapter] "}
+AWM_VERSION = "0.1.0"
+
+
+def redact_feedback_text(text) -> str:
+    """反馈文本脱敏:密钥形态/邮箱/手机号/家目录路径自动打码。
+
+    只打码不删语义,方便维护者复现;敏感工作区路径整段隐藏。
+    """
+    out = str(text or "")
+    # 敏感工作区路径:连同后面的文件名一起隐藏
+    out = re.sub(r"[^\s'\"]*敏感工作区[^\s'\"]*", "[敏感路径已隐藏]", out)
+    # 家目录:本机真实 home、/Users/<名>、/home/<名>、C:\Users\<名>
+    home = str(Path.home())
+    if home and home != "/":
+        out = out.replace(home, "~")
+    out = re.sub(r"/(?:Users|home)/[^/\s'\"]+", "~", out)
+    out = re.sub(r"(?i)[A-Z]:\\Users\\[^\\\s'\"]+", "~", out)
+    # 密钥形态(复用 scan-secrets 的高/中置信正则)
+    for _name, rx, _high in SECRET_PATTERNS:
+        out = rx.sub("[已脱敏]", out)
+    # 未加引号的 key=value 赋值(generic-assignment 只覆盖带引号)
+    out = re.sub(r"(?i)\b(api[_-]?key|secret|token|password|passwd)\s*[:=]\s*[^\s'\",;]+",
+                 r"\1=[已脱敏]", out)
+    out = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+                 "[邮箱已脱敏]", out)
+    out = re.sub(r"(?<!\d)(?:\+?86[- ]?)?1[3-9]\d{9}(?!\d)",
+                 "[手机号已脱敏]", out)
+    return out
+
+
+def feedback_diagnostics(root=None) -> dict:
+    """脱敏诊断摘要:系统/Python/版本 + doctor 计数,不含文件名/路径/密钥。"""
+    diag = {"os": f"{_platform.system()} {_platform.release()}".strip(),
+            "machine": _platform.machine(),
+            "python": _platform.python_version(),
+            "awm_version": AWM_VERSION}
+    if root:
+        try:
+            root = Path(root).expanduser()
+            if db_path(root).is_file():
+                data = doctor_data(root.resolve(), connect(root.resolve()))
+                diag["doctor_summary"] = data["summary"]
+                # 只给检查名+状态,detail 含路径/文件名,一律不带
+                diag["doctor_checks"] = [
+                    {"name": c["name"], "status": c["status"]}
+                    for c in data["checks"]]
+        except Exception:
+            diag["doctor_summary"] = "unavailable"
+    return diag
+
+
+def prepare_feedback_data(feedback_type="bug", title="", body="",
+                          command="", error="", root=None) -> dict:
+    """生成预填好的 GitHub Issue 链接与可复制正文(不自动提交)。"""
+    ftype = str(feedback_type or "bug").strip().lower()
+    if ftype not in FEEDBACK_TEMPLATES:
+        raise ValueError("type 只能是 bug/feature/adapter")
+    title = redact_feedback_text(title).strip() or "未命名反馈"
+    prefix = FEEDBACK_TITLE_PREFIX[ftype]
+    if not title.startswith(prefix.strip()):
+        title = prefix + title
+    diag = feedback_diagnostics(root)
+    lines = ["## 问题描述", redact_feedback_text(body).strip() or "(未填写)", ""]
+    if command:
+        lines += ["## 运行的命令", "```",
+                  redact_feedback_text(command).strip(), "```", ""]
+    if error:
+        lines += ["## 报错信息", "```",
+                  redact_feedback_text(error).strip(), "```", ""]
+    lines += ["## 环境(自动生成,已脱敏)",
+              f"- 操作系统: {diag['os']} ({diag['machine']})",
+              f"- Python: {diag['python']}",
+              f"- One Project Home: {diag['awm_version']}"]
+    if "doctor_summary" in diag:
+        lines.append(f"- doctor 计数: {diag['doctor_summary']}")
+    if diag.get("doctor_checks"):
+        lines.append("- doctor 检查: " + ", ".join(
+            f"{c['name']}={c['status']}" for c in diag["doctor_checks"]))
+    lines += ["", "<!-- 由 awm feedback / prepare_feedback 生成,已自动脱敏;"
+              "提交前请再检查一遍,不要贴密码、密钥、个人信息、敏感文件名。 -->"]
+    issue_body = "\n".join(lines)
+    qs = urlencode({"template": FEEDBACK_TEMPLATES[ftype],
+                    "title": title, "body": issue_body}, quote_via=quote)
+    return {"type": ftype, "title": title, "body": issue_body,
+            "url": f"https://github.com/{FEEDBACK_REPO}/issues/new?{qs}",
+            "diagnostics": diag,
+            "redaction": "已自动脱敏:密钥形态、邮箱、手机号、家目录路径、"
+                         "敏感工作区路径;诊断只含系统/Python/版本与 doctor 计数,"
+                         "不含敏感文件名/路径/密钥/个人信息。",
+            "note": "只生成预填链接,未自动提交;请用户打开链接核对后再点提交。"}
+
+
+def cmd_feedback(args):
+    data = prepare_feedback_data(args.type, args.title, args.body,
+                                 args.command, args.error, root=args.root)
+    if getattr(args, "json", False):
+        return emit_json(data)
+    print("反馈链接(打开后核对再提交,未自动提交):")
+    print(data["url"])
+    print()
+    print("可复制正文:")
+    print(data["body"])
+    print()
+    print(data["redaction"])
+    return 0
+
 class ChineseArgumentParser(argparse.ArgumentParser):
     """参数错误也说中文人话 + 下一步。"""
 
@@ -5622,6 +5734,7 @@ HELP_GROUPS = """命令分组:
     dupes           重复文件组与可省空间
     installers      软件安装包清单与清理建议
     doctor          自检:索引一致性/失效路径/敏感误放/权限过宽
+    feedback        生成反馈/报错预填链接(自动脱敏,人或 AI 代报,不自动提交)
   版本血缘与多 AI 并发锁
     version         登记新版本(基于父版本,记来源工具,默认标最终版)
     history         查版本链(哪版最终/谁生成的)
@@ -6236,6 +6349,21 @@ def main(argv=None):
     p.add_argument("--project", default="", help="只看某项目")
     _add_json(p)
     p.set_defaults(fn=cmd_changes)
+
+    p = sub.add_parser("feedback", help="生成反馈/报错的预填 GitHub Issue 链接(自动脱敏,不自动提交)",
+                       description="人或 AI 都可用:填类型/标题/描述/命令/报错,本地生成脱敏诊断"
+                                   "(系统/Python/版本/doctor计数)与预填链接,用户打开核对后提交。"
+                                   "密钥/邮箱/手机号/家目录路径自动打码。")
+    p.add_argument("root", nargs="?", default=None,
+                   help="统一工作区根目录(可选,给了才附 doctor 计数)")
+    p.add_argument("--type", choices=["bug", "feature", "adapter"], default="bug",
+                   help="反馈类型:bug 报错/feature 功能建议/adapter 新工具适配")
+    p.add_argument("--title", default="", help="标题(一句话说清问题)")
+    p.add_argument("--body", default="", help="问题描述(发生了什么,期望什么)")
+    p.add_argument("--command", default="", help="运行的命令(可选)")
+    p.add_argument("--error", default="", help="报错信息(可选,自动脱敏)")
+    _add_json(p)
+    p.set_defaults(fn=cmd_feedback)
 
     p = sub.add_parser("gui", help="打开图形界面(本地 Web,只绑127.0.0.1)",
                        description="总览/项目/文件搜索/待归类点选归属/最近变化/重复与安装包报告/"

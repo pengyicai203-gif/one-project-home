@@ -2,7 +2,7 @@
 """awm 统一入口:与 awm.py 同目录时直接运行 ./awm <命令>。
 
 正式安装后由 pyproject.toml 的 [project.scripts] 提供 awm 命令,
-本脚本供原型阶段免安装使用(标准库,零第三方依赖)。
+本脚本供免安装使用(标准库,零第三方依赖)。
 """
 import os
 import sys

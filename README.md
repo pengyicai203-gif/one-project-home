@@ -305,7 +305,7 @@ keep_alive=0(按需唤醒、用完立即释放内存)、置信门默认 0.7;
 让 Claude Code / Codex 等 AI 工具开工先查索引拿少量精准结果,
 不扫硬盘、不把整个索引塞进上下文,省 token。
 
-工具(14 个):
+工具(15 个):
 
 | 工具 | 作用 |
 |---|---|
@@ -321,6 +321,8 @@ keep_alive=0(按需唤醒、用完立即释放内存)、置信门默认 0.7;
 | `grant_request_status` | 查授权请求状态;批准后一次性返回授权码,之后不再返回 |
 | `request_browser_fill` | AI 发起浏览器插件代填请求(站点/字段名/用途/工具,不含值),等用户在插件确认 |
 | `fill_request_status` | 查代填请求状态,只回状态/站点/字段名/已填字段名,不回值 |
+| `lock_file` / `unlock_file` | 多 AI 并发锁:按文件加锁/解锁(工具名+过期) |
+| `prepare_feedback` | AI 代用户准备反馈/报错:本地脱敏生成预填 Issue 链接,不自动提交 |
 
 安全边界:敏感工作区与已注入配置永不返回名称/路径/内容,只给外区/内区计数提醒;
 重复份默认排除;`fetch_file`/`configure_tool`/`get_profile` 必须凭一次性授权码
@@ -490,7 +492,7 @@ awm search <工作区> --keyword ep01 --all-versions
 **多 AI 并发锁**：改文件前先锁，锁记工具名+过期（默认 30 分钟），
 过期自动释放；已锁文件其他工具加锁/解锁/移动（classify/undo）拒绝并提示谁锁的；
 同工具重复锁=续期；只有持有者能解锁，用户本人可 `--force`。MCP 有
-`lock_file`/`unlock_file` 工具（共 14 个工具）。
+`lock_file`/`unlock_file` 工具（共 15 个工具）。
 
 ```bash
 awm lock <工作区> --file <文件ID> --tool codex --minutes 30 --note 改第3镜
@@ -645,3 +647,17 @@ python3 test_security.py # 安全测试(加密往返/错密码/篡改/本地确�
 运行的命令、完整报错信息、`awm doctor <工作区>` 输出。**不要贴密码、
 密钥、个人信息或敏感文件名**。安全漏洞请按 `SECURITY.md` 私下报告，
 不要发公开 Issue。反馈会用于修复与迭代。
+
+**懒得打字？让你的 AI 代报。** 对 AI 说「帮我反馈这个报错」即可：
+AI 先征得你同意、收集命令与报错，调用 MCP 工具 `prepare_feedback`
+（或 CLI `awm feedback <工作区> --type bug --title 标题 --body 描述
+--command 命令 --error 报错`），本地自动脱敏（密钥形态、邮箱、手机号、
+家目录路径打码；诊断只含系统/Python/版本与 doctor 计数，不含敏感
+文件名/路径/密钥/个人信息）后生成预填好的 Issue 链接。**只生成链接、
+不自动提交**——你打开核对无误再点提交。
+
+## 版本与回退
+
+当前版本 v0.1.0，更新记录见 `CHANGELOG.md`。每个版本在 GitHub Releases
+打标签并附源码包；新版有问题可下载旧版 Release 回退，工作区文件是普通
+文件、不会被绑死，回退步骤见 CHANGELOG。

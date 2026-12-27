@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""本地小模型增强层实测:模拟 Ollama HTTP 服务(假响应),不动真实文件/模型。
+"""本地小模型增强层测试:模拟 Ollama HTTP 服务,不动真实文件/模型。
 
 覆盖:默认关降级、classify 高置信移动/低置信不移动、模型不可用降级、
 summarize 存索引、search --semantic、敏感工作区文件永不送模型。
@@ -34,7 +34,7 @@ class FakeOllama(BaseHTTPRequestHandler):
                 ans = {"project": "阿福", "confidence": 0.92,
                        "evidence": ["瑞兽幼崽"], "reason": "内容提到「瑞兽幼崽」像阿福剧情"}
             elif "unknown-fake" in prompt:
-                # 第六批联调误判复现:单候选硬靠+虚构关键词,0.8 过门也必须被拒
+                # 误判复现:单候选硬靠+虚构关键词,0.8 过门也必须被拒
                 ans = {"project": "阿福", "confidence": 0.8,
                        "evidence": ["福气"], "reason": "关键词包含‘福气’"}
             elif "unknown-noev" in prompt:
@@ -44,7 +44,7 @@ class FakeOllama(BaseHTTPRequestHandler):
                 ans = {"project": "阿福", "confidence": 0.85, "evidence": [],
                        "reason": "内容中没有提到‘福气’,也未出现麒麟"}
             elif "unknown-neg" in prompt:
-                # 复测实测:选 null 且理由是否定句,不得误报虚构证据
+                # 回归用例:选 null 且理由是否定句,不得误报虚构证据
                 ans = {"project": None, "confidence": 0.3, "evidence": [],
                        "reason": "文件名和内容片段中均未出现阿福项目的关键词"
                                  "(麒麟、福气),且无直接关联的证据。"}
@@ -149,7 +149,7 @@ def main():
         out = json.loads(run("search", root, "--keyword", "福气", "--semantic", "--json"))
         assert out["semantic"] is True and out["results"][0]["name"] == "unknown-high.txt", out
 
-        # 第十三批:关键词搜摘要/标签/转写/视觉;敏感转写永不返回/不送模型
+        # 关键词搜摘要/标签/转写/视觉;敏感转写永不返回/不送模型
         con = sqlite3.connect(Path(root) / ".index" / "index.db")
         con.execute("UPDATE files SET transcript='麒麟在阿福,這是一段音頻。' "
                     "WHERE name='unknown-low.txt'")

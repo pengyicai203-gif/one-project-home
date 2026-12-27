@@ -316,6 +316,17 @@ class Tools:
             raise ValueError(err)
         return data
 
+    def prepare_feedback(self, args):
+        """AI 代用户准备反馈/报错:本地脱敏后生成预填 Issue 链接,不自动提交。
+
+        先征得用户同意再调用;把返回的 url 给用户核对,由用户打开提交。
+        安全漏洞不要用这个走公开 Issue,按 SECURITY.md 私下报告。
+        """
+        return awm.prepare_feedback_data(
+            args.get("type") or "bug", args.get("title") or "",
+            args.get("body") or "", args.get("command") or "",
+            args.get("error") or "", root=self.root)
+
 
 TOOL_DEFS = [
     ("list_projects", "项目清单(短):每个项目名/文件数/别名。开工先调这个,不要扫硬盘。",
@@ -438,13 +449,28 @@ TOOL_DEFS = [
          "request_id": {"type": "string",
                         "description": "request_browser_fill 返回的请求ID"}},
       "required": ["request_id"]}),
+    ("prepare_feedback", "AI 代用户准备反馈/报错(先征得用户同意):传 type/title/body/"
+                         "command/error,本地自动脱敏(密钥/邮箱/手机号/家目录路径打码,"
+                         "诊断只含系统/Python/版本与 doctor 计数)后返回预填好的 "
+                         "GitHub Issue 链接与可复制正文,不自动提交——把链接给用户"
+                         "核对,由用户打开提交。禁止贴密码密钥敏感文件名;"
+                         "安全漏洞走 SECURITY.md 私下渠道,不要开公开 Issue。",
+     {"type": "object", "properties": {
+         "type": {"type": "string", "enum": ["bug", "feature", "adapter"],
+                  "description": "bug 报错/feature 功能建议/adapter 新工具适配,默认 bug"},
+         "title": {"type": "string", "description": "一句话标题"},
+         "body": {"type": "string", "description": "问题描述:发生了什么,期望什么"},
+         "command": {"type": "string", "description": "运行的命令(可选)"},
+         "error": {"type": "string", "description": "报错信息(可选,自动脱敏)"}},
+      "required": ["title"]}),
 ]
 
 # MCP 工具 annotations:如实标注读写性,供客户端审批策略判断
 # (只读工具免审批;写工具/消耗授权码的工具不冒充只读)。
 # 全部只操作本机工作区,openWorldHint 一律 False。
 _READ_ONLY = {"list_projects", "search_files", "project_summary",
-              "recent_changes", "get_file", "fill_request_status"}
+              "recent_changes", "get_file", "fill_request_status",
+              "prepare_feedback"}  # 只生成脱敏链接,不写文件不提交
 # 会改写已有文件内容的工具(configure 注入会替换 .env 同名字段)
 _DESTRUCTIVE = {"configure_tool"}
 
@@ -478,7 +504,8 @@ class McpServer:
                 "serverInfo": SERVER_INFO,
                 "instructions": "找文件先查索引(list_projects/search_files),不要扫硬盘;"
                                 "敏感工作区与已注入配置禁止访问;授权走 request_grant 本地确认,"
-                                "批准归用户;浏览器代填只能发起请求。",
+                                "批准归用户;浏览器代填只能发起请求;用户遇报错可经同意用 "
+                                "prepare_feedback 代报(只生成链接,用户确认提交)。",
             })
         if method == "ping":
             return self._result(mid, {})
