@@ -420,6 +420,7 @@ def pending_data(root: Path, limit=100) -> dict:
     rows = con.execute(
         "SELECT * FROM files WHERE status='待归类' AND sensitive=0 "
         "ORDER BY updated DESC LIMIT ?", (max(1, min(int(limit), 500)),)).fetchall()
+    rows = [r for r in rows if not awm.blocked_file_row(root, r)]
     return {"files": [{"id": r["id"], "name": r["name"], "path": r["path"],
                        "type": r["type"], "size": r["size"]} for r in rows],
             "count": len(rows)}
@@ -443,10 +444,13 @@ def assign_pending(root: Path, file_id: str, project: str):
     blocker = awm.lock_blocker(con, row["id"], "user")
     if blocker:
         return None, f"文件被 {blocker['tool']} 锁定,等它解锁或过期后再归属"
-    src = root / row["path"]
-    if not src.is_file():
-        return None, "文件在磁盘上找不到,先运行健康检查/sync"
-    dest_dir = root / "projects" / project / "下载归档"
+    src = awm.safe_indexed_path(root, row)
+    if src is None or not src.is_file():
+        return None, "文件路径不安全或在磁盘上找不到,先运行健康检查/sync"
+    _pd = awm.safe_project_dir(root, project)
+    if _pd is None:
+        return None, "项目目录不安全,拒绝归属"
+    dest_dir = _pd / "下载归档"
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = awm.unique_dest(dest_dir / row["name"])
     batch = "gui-" + secrets.token_hex(4)
@@ -554,8 +558,8 @@ def make_handler(root: Path, token: str):
                     src = Path(qs.get("source", [""])[0]).expanduser()
                     if not src.is_dir():
                         return self._json(400, {"error": f"要导入的目录不存在:{src}"})
-                    if root == src.resolve() or root in src.resolve().parents:
-                        return self._json(400, {"error": "不能把统一工作区自己当导入源"})
+                    if awm.source_overlaps_workspace(root, src):
+                        return self._json(400, {"error": "导入源与统一工作区重叠,拒绝扫描"})
                     return self._json(200, awm.import_scan_data(root, src.resolve()))
             except (ValueError, TypeError):
                 return self._json(400, {"error": "参数不对"})
@@ -564,13 +568,18 @@ def make_handler(root: Path, token: str):
         def do_POST(self):
             if not self._guard():
                 return
-            length = int(self.headers.get("Content-Length") or 0)
-            if length > 65536:
-                return self._json(413, {"error": "请求太大"})
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except (ValueError, TypeError):
+                return self._json(400, {"error": "Content-Length 不合法"})
+            if length < 0 or length > 65536:
+                return self._json(413, {"error": "请求太大或不合法"})
             try:
                 body = json.loads(self.rfile.read(length) or b"{}")
             except (ValueError, TypeError):
                 return self._json(400, {"error": "请求内容不是合法 JSON"})
+            if not isinstance(body, dict):
+                return self._json(400, {"error": "请求内容必须是 JSON 对象"})
             path = urlparse(self.path).path
             if path == "/api/pending/assign":
                 data, err = assign_pending(

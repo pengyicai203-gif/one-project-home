@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""边界与稳定性测试:空工作区/特殊字符/损坏索引/并发/kill恢复/watch/磁盘满模拟。"""
+import os, shutil, signal, sqlite3, subprocess, sys, tempfile, time
+from pathlib import Path
+HERE = Path(__file__).resolve().parent
+AWM=[sys.executable,str(HERE/"awm.py")]
+res=[]
+def check(name,cond,detail=""):
+    res.append((name,bool(cond),str(detail)[:200])); print(("PASS " if cond else "FAIL ")+name,detail if not cond else "")
+def run(*a,**k): return subprocess.run(AWM+list(a),capture_output=True,text=True,**k)
+with tempfile.TemporaryDirectory() as td:
+    t=Path(td); ws=t/"ws"; dl=t/"dl"; dl.mkdir()
+    # empty workspace
+    r=run("status",str(ws)); check("未init status报错不崩",r.returncode!=0 and "Traceback" not in r.stderr,r.stderr[-200:])
+    run("init",str(ws)); run("add-project",str(ws),"--name","测试 项目","--keywords","测试")
+    for cmd in [["status"],["projects"],["search","--keyword","x"],["sync"],["doctor"],["dupes"],["installers"]]:
+        r=run(cmd[0],str(ws),*cmd[1:]); check(f"空工作区 {cmd[0]}",r.returncode==0 and "Traceback" not in r.stderr,r.stderr[-200:])
+    r=run("ingest",str(ws),str(dl)); check("空下载目录 ingest",r.returncode==0,r.stderr)
+    # weird names
+    names=["测试 文件 (1).md","a#b$c%d&e.md","emoji-🎉-测试.md","trailing...md","UPPER.MD","noext",".hidden.md","测试-"+"长"*80+".md"]
+    for n in names: (dl/n).write_text("测试 content "+n,encoding="utf-8")
+    (dl/"测试-zero.md").write_bytes(b"")
+    ro=dl/"测试-readonly.md"; ro.write_text("测试 ro"); ro.chmod(0o444)
+    r=run("ingest",str(ws),str(dl)); check("特殊字符/中文/空格/0字节/只读 ingest",r.returncode==0 and "Traceback" not in r.stderr,r.stderr[-300:])
+    r=run("search",str(ws),"--keyword","测试","--json"); check("中文 search",r.returncode==0 and "测试" in r.stdout)
+    r=run("sync",str(ws)); check("sync 后正常",r.returncode==0,r.stderr)
+    # error paths: every subcommand --help
+    help_out=run("--help").stdout
+    import re
+    cmds=sorted(set(re.findall(r"^    ([a-z][a-z-]+)\s",help_out,re.M)))
+    bad=[]
+    for c in cmds:
+        r=run(c,"--help")
+        if r.returncode!=0 or "Traceback" in r.stderr: bad.append(c)
+    check(f"全部 {len(cmds)} 命令 --help",not bad,bad)
+    r=run("no-such-cmd"); check("未知命令报错",r.returncode!=0 and "Traceback" not in r.stderr)
+    r=run("search",str(ws),"--no-such-flag"); check("未知参数报错",r.returncode!=0 and "Traceback" not in r.stderr)
+    r=run("ingest",str(ws),str(t/"不存在")); check("不存在下载目录",r.returncode!=0 and "Traceback" not in r.stderr,r.stderr)
+    # corrupted index
+    db=ws/".index/index.db"; orig=db.read_bytes()
+    db.write_bytes(b"NOT SQLITE"*100)
+    r=run("status",str(ws)); check("损坏索引不崩栈(报错或恢复)", "Traceback" not in r.stderr, r.stderr[-300:])
+    print("  损坏索引 rc=",r.returncode,"out=",(r.stdout+r.stderr)[:200].replace("\n"," | "))
+    db.write_bytes(orig)
+    # truncated db
+    db.write_bytes(orig[:len(orig)//2])
+    r=run("status",str(ws)); check("截断索引不崩栈","Traceback" not in r.stderr,r.stderr[-300:])
+    print("  截断索引 rc=",r.returncode,"out=",(r.stdout+r.stderr)[:200].replace("\n"," | "))
+    db.write_bytes(orig)
+    # concurrent ingest two dirs
+    d1,d2=t/"d1",t/"d2"; d1.mkdir(); d2.mkdir()
+    for i in range(60):
+        (d1/f"测试-c1-{i}.md").write_text(f"测试 {i}")
+        (d2/f"测试-c2-{i}.md").write_text(f"测试 {i}")
+    ps=[subprocess.Popen(AWM+["ingest",str(ws),str(d)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) for d in (d1,d2)]
+    outs=[p.communicate(timeout=120) for p in ps]
+    check("并发 ingest 双进程",all(p.returncode==0 for p in ps),[o[1][-200:] for o in outs])
+    r=run("doctor",str(ws),"--json"); check("并发后 doctor",r.returncode==0,r.stdout[-300:])
+    # kill mid-ingest then sync
+    d3=t/"d3"; d3.mkdir()
+    for i in range(400): (d3/f"测试-kill-{i:04d}.md").write_text("测试 "+"x"*500)
+    p=subprocess.Popen(AWM+["ingest",str(ws),str(d3)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    time.sleep(0.7); p.send_signal(signal.SIGKILL); p.wait()
+    r=run("sync",str(ws)); check("kill中途后 sync 不崩",r.returncode==0 and "Traceback" not in r.stderr,r.stderr[-300:])
+    r=run("status",str(ws),"--json"); check("kill后 status",r.returncode==0)
+    r=run("ingest",str(ws),str(d3)); check("kill后重跑 ingest 补完",r.returncode==0,r.stderr[-200:])
+    r=run("doctor",str(ws),"--json"); print("  doctor after kill:",r.stdout[-400:].replace("\n"," "))
+    # watch long-ish run
+    d4=t/"d4"; d4.mkdir()
+    p=subprocess.Popen(AWM+["watch",str(ws),str(d4)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+    time.sleep(2)
+    for i in range(5): (d4/f"测试-watch-{i}.md").write_text("测试 watch")
+    time.sleep(6)
+    alive=p.poll() is None
+    p.send_signal(signal.SIGTERM)
+    try: out,_=p.communicate(timeout=10)
+    except subprocess.TimeoutExpired: p.kill(); out,_=p.communicate()
+    left=list(d4.iterdir())
+    check("watch 长跑自动归档+SIGTERM退出",alive and not left,f"alive={alive} left={left} out={out[-300:]}")
+    # disk full simulation via ulimit fsize (SIGXFSZ) - ingest big file
+    import resource
+    d5=t/"d5"; d5.mkdir(); (d5/"测试-big.bin").write_bytes(os.urandom(5*1024*1024))
+    def limit():
+        resource.setrlimit(resource.RLIMIT_FSIZE,(1024*1024,1024*1024))
+        signal.signal(signal.SIGXFSZ,signal.SIG_IGN)
+    r=subprocess.run(AWM+["ingest",str(ws),str(d5)],capture_output=True,text=True,preexec_fn=limit)
+    check("磁盘满模拟不崩栈","Traceback" not in r.stderr,(r.stdout+r.stderr)[-300:])
+    print("  磁盘满 rc=",r.returncode,(r.stdout+r.stderr)[-200:].replace("\n"," | "))
+print("\nFAILURES:",[n for n,ok,_ in res if not ok] or "none", f"({sum(ok for _,ok,_ in res)}/{len(res)})")
+
+assert not [n for n,ok,_ in res if not ok], "test_edge 失败"
+print("test_edge 全过")

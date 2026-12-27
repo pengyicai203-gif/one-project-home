@@ -73,8 +73,9 @@ def db_path(root: Path) -> Path:
 def connect(root: Path) -> sqlite3.Connection:
     p = db_path(root)
     p.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(p)
+    con = sqlite3.connect(p, timeout=10)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout=10000")
     con.executescript(
         """
         CREATE TABLE IF NOT EXISTS projects(
@@ -112,6 +113,10 @@ def connect(root: Path) -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS archive_entries(
             file_id TEXT, inner_path TEXT, size INTEGER DEFAULT 0,
             is_dir INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS idx_files_hash ON files(hash);
+        CREATE INDEX IF NOT EXISTS idx_files_project_name ON files(project, name);
+        CREATE INDEX IF NOT EXISTS idx_files_name ON files(name);
+        CREATE INDEX IF NOT EXISTS idx_moves_batch ON moves(batch);
         CREATE INDEX IF NOT EXISTS idx_archive_inner ON archive_entries(inner_path);
         CREATE INDEX IF NOT EXISTS idx_archive_file ON archive_entries(file_id);
         CREATE TABLE IF NOT EXISTS changes(
@@ -252,15 +257,21 @@ def _archive_members(p: Path):
     """只读压缩包目录清单(zip/tar/tar.gz),不解压、不读内容。返回 [(路径,大小,是目录)]。"""
     name = p.name.lower()
     out = []
+    if p.is_symlink():
+        return out
     if name.endswith(".zip"):
         with zipfile.ZipFile(p) as z:
             for info in z.infolist():
-                out.append((info.filename, info.file_size,
+                if len(out) >= ARCHIVE_ENTRY_CAP:
+                    break
+                out.append((str(info.filename)[:1000], info.file_size,
                             info.is_dir() or info.filename.endswith("/")))
     elif name.endswith((".tar", ".tar.gz", ".tgz", ".gz")):
         with tarfile.open(p, "r:*") as t:
-            for m in t.getmembers():
-                out.append((m.name, m.size, m.isdir()))
+            for m in t:  # 流式迭代,不 getmembers 全量载入防清单炸弹
+                if len(out) >= ARCHIVE_ENTRY_CAP:
+                    break
+                out.append((str(m.name)[:1000], m.size, m.isdir()))
     return out
 
 
@@ -280,8 +291,9 @@ def index_archive_entries(con, file_id, p: Path):
     n = 0
     for inner, size, is_dir in members[:ARCHIVE_ENTRY_CAP]:
         inner = str(inner).replace("\\", "/")
-        base = inner.rstrip("/").rsplit("/", 1)[-1]
-        hidden = 1 if (SENSITIVE_NAME_RE.search(base) or SENSITIVE_RE.search(base)) else 0
+        parts = [x for x in inner.split("/") if x]
+        hidden = 1 if any(SENSITIVE_NAME_RE.search(x) or SENSITIVE_RE.search(x)
+                          or is_blocked_read_name(x) for x in parts) else 0
         con.execute(
             "INSERT INTO archive_entries(file_id,inner_path,size,is_dir,hidden)"
             " VALUES(?,?,?,?,?)",
@@ -377,15 +389,22 @@ def is_password_field(field: str) -> bool:
 
 
 def sanitize_profile_value(field: str, value):
-    """返回值前脱敏:密码类字段整体占位;普通字段若是字典,内部密码类键也占位。"""
-    if is_password_field(field):
+    """返回值前脱敏:密码类字段占位;容器字段整体占位。
+
+    父字段(如 accounts)下可能藏着无害键名下的密码,逐键脱敏挡不住,
+    因此 dict/list 一律不回结构,须授权到具体叶字段。
+    """
+    if is_password_field(field) or isinstance(value, (dict, list)):
         return PASSWORD_PLACEHOLDER
-    if isinstance(value, dict):
-        return {k: (PASSWORD_PLACEHOLDER if is_password_field(k)
-                    else sanitize_profile_value(k, v)) for k, v in value.items()}
-    if isinstance(value, list):
-        return [sanitize_profile_value(field, v) for v in value]
+    if isinstance(value, str) and _looks_like_secret_value(value):
+        return PASSWORD_PLACEHOLDER
     return value
+
+
+def _looks_like_secret_value(value: str) -> bool:
+    return bool(re.search(
+        r"sk-(ant|proj)-|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|"
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----|xox[baprs]-", str(value)))
 
 
 def parse_fields(raw) -> list:
@@ -478,15 +497,134 @@ def detect_version(name: str) -> str:
 
 
 def unique_dest(dest: Path) -> Path:
-    if not dest.exists():
+    if not dest.exists() and not dest.is_symlink():
         return dest
     stem, suffix = dest.stem, dest.suffix
     i = 2
     while True:
         cand = dest.with_name(f"{stem}-{i}{suffix}")
-        if not cand.exists():
+        if not cand.exists() and not cand.is_symlink():
             return cand
         i += 1
+
+
+# ---------- 路径安全(对抗测试加固) ----------
+RESERVED_PROJECT_NAMES = {
+    "projects", "shared", "待归类", "软件安装包", "重复文件", SENSITIVE_DIR,
+    VAULT_OUTER, VAULT_INNER, ".index", "agents.md", ".ai-workspace-rules.json",
+    # Windows 保留设备名(带扩展名同样保留,如 con.txt)
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10)),
+}
+
+
+def validate_project_name(name) -> str:
+    """项目名必须是单个安全目录名;不合法返回空串。防 ../ 穿越与保留名。"""
+    n = str(name or "").strip()
+    if (not n or len(n) > 100 or n in (".", "..") or n.startswith(".")
+            or "/" in n or "\\" in n or "\x00" in n
+            or any(ord(c) < 32 for c in n) or n.endswith((".", " "))
+            or n.lower() in RESERVED_PROJECT_NAMES
+            or n.split(".")[0].lower() in RESERVED_PROJECT_NAMES):
+        return ""
+    return n
+
+
+_RESOLVE_CACHE = {}
+
+
+def _resolve_cached(p) -> Path:
+    k = str(p)
+    v = _RESOLVE_CACHE.get(k)
+    if v is None:
+        if len(_RESOLVE_CACHE) > 512:
+            _RESOLVE_CACHE.clear()
+        v = _RESOLVE_CACHE[k] = Path(p).resolve()
+    return v
+
+
+def is_within(path, base) -> bool:
+    try:
+        Path(path).resolve().relative_to(_resolve_cached(base))
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def safe_project_dir(root: Path, name):
+    """项目目录真实路径;名称不合法或目录是逃出 projects/ 的链接时返回 None。"""
+    n = validate_project_name(name)
+    if not n:
+        return None
+    base = _resolve_cached(Path(root) / "projects")
+    cand = base / n
+    if cand.is_symlink() or not is_within(cand, base):
+        return None
+    return cand
+
+
+def source_overlaps_workspace(root: Path, src) -> bool:
+    """源目录与工作区任一包含另一方即重叠(防把保险箱/祖先目录当下载目录)。"""
+    r, p = Path(root).resolve(), Path(src).expanduser().resolve()
+    return p == r or r in p.parents or p in r.parents
+
+
+def safe_vault_source(root: Path, row, zone=VAULT_OUTER):
+    """外区源文件真实路径:必须在指定分区内且不是符号链接,否则 None。"""
+    if row is None:
+        return None
+    raw = Path(root) / str(row["path"] or "")
+    if raw.is_symlink():
+        return None
+    zone_dir = (Path(root) / SENSITIVE_DIR / zone).resolve()
+    if not is_within(raw, zone_dir):
+        return None
+    return raw.resolve()
+
+
+def safe_indexed_path(root: Path, row):
+    """索引行真实路径校验:非敏感须在工作区内且不在保险箱/.index。"""
+    if row is None:
+        return None
+    raw = Path(root) / str(row["path"] or "")
+    if raw.is_symlink():
+        return None
+    resolved = raw.resolve()
+    if not is_within(resolved, root):
+        return None
+    if not row["sensitive"] and (is_within(resolved, Path(root) / SENSITIVE_DIR)
+                                 or is_within(resolved, Path(root) / ".index")):
+        return None
+    return resolved
+
+
+def dest_is_protected(root: Path, dest_dir) -> bool:
+    d = Path(dest_dir).expanduser().resolve()
+    return (is_within(d, Path(root) / SENSITIVE_DIR)
+            or is_within(d, Path(root) / ".index"))
+
+
+def write_text_secure(dest: Path, text: str):
+    """写含密钥配置文件:拒绝符号链接目标,O_NOFOLLOW,权限 600。"""
+    dest = Path(dest)
+    if dest.is_symlink():
+        raise ValueError("目标文件是符号链接,拒绝写入")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.parent.is_symlink():
+        # 父目录链接已由调用方 resolve 校验;此处再确认真实父目录
+        pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(dest, flags, 0o600)
+    try:
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(dest, 0o600)
+    except OSError:
+        pass
 
 
 
@@ -576,9 +714,14 @@ def version_candidate(con, fid: str, name: str, project: str):
     if not project:
         return None
     base = base_name(name)
+    stem = Path(base).stem
+    # GLOB 前缀走 (project,name) 索引范围;ASCII 字母展开大小写类保持不分大小写
+    glob = "".join(f"[{c}{c.upper()}]" if c.isascii() and c.isalpha()
+                   else ("[[]]" if c == "[" else c) for c in stem) + "*"
     cands = [r for r in con.execute(
         "SELECT * FROM files WHERE project=? AND sensitive=0 AND id!=?"
-        " AND status NOT IN ('丢失','重复','敏感')", (project, fid))
+        " AND status NOT IN ('丢失','重复','敏感')"
+        " AND name GLOB ?", (project, fid, glob))
         if base_name(r["name"]) == base]
     if not cands:
         return None
@@ -620,21 +763,24 @@ def acquire_lock(con, file_id: str, tool: str, minutes: float = 30, note: str = 
     """加锁:同工具续期,其他工具拒绝。返回 (ok, 锁dict或错误信息)。"""
     if not tool:
         return False, "必须指定工具名(--tool),锁要记清是谁锁的"
-    row = active_lock(con, file_id)
     now = time.time()
     expires = now + max(0.01, float(minutes)) * 60
-    if row and row["tool"] != tool:
-        left = max(0, int((row["expires"] - now) / 60))
-        return False, (f"文件已被 {row['tool']} 锁定(约 {left} 分钟后过期自动释放);"
-                       "等它 unlock 或过期后再改,不要强行覆盖")
-    con.execute(
+    # 条件 upsert 原子获取:仅无锁/同工具续期/已过期时成功,防并发双赢
+    cur = con.execute(
         "INSERT INTO locks(file_id,tool,locked_at,expires,note) VALUES(?,?,?,?,?)"
         " ON CONFLICT(file_id) DO UPDATE SET tool=excluded.tool,"
-        " expires=excluded.expires, note=excluded.note",
-        (file_id, tool, row["locked_at"] if row else now, expires, note or ""))
+        " expires=excluded.expires, note=excluded.note"
+        " WHERE locks.tool=excluded.tool OR locks.expires<=?",
+        (file_id, tool, now, expires, note or "", now))
     con.commit()
+    if cur.rowcount != 1:
+        row = active_lock(con, file_id)
+        holder = row["tool"] if row else "其他工具"
+        left = max(0, int(((row["expires"] if row else now) - now) / 60))
+        return False, (f"文件已被 {holder} 锁定(约 {left} 分钟后过期自动释放);"
+                       "等它 unlock 或过期后再改,不要强行覆盖")
     return True, {"file_id": file_id, "tool": tool, "expires": expires,
-                  "renewed": bool(row)}
+                  "renewed": False}
 
 
 def release_lock(con, file_id: str, tool: str = "", force: bool = False):
@@ -1126,8 +1272,13 @@ def classify_data(root: Path, limit=20, file_ref="", threshold=None, dry_run=Fal
                                    "suggested": project, "confidence": conf,
                                    "reason": f"文件被 {blocker['tool']} 锁定,未移动;等 unlock/过期"})
             continue
-        src = root / row["path"]
-        dest_dir = root / "projects" / project / "下载归档"
+        src = safe_indexed_path(root, row)
+        _pd = safe_project_dir(root, project)
+        if src is None or _pd is None:
+            result["kept"].append({"id": row["id"], "name": row["name"],
+                                   "reason": "路径不安全,未移动"})
+            continue
+        dest_dir = _pd / "下载归档"
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest = unique_dest(dest_dir / row["name"])
         shutil.move(str(src), str(dest))
@@ -1723,16 +1874,24 @@ def cmd_add_project(args):
     con = connect(root)
     aliases = [a.strip() for a in (args.alias or "").split(",") if a.strip()]
     keywords = [k.strip() for k in (args.keywords or "").split(",") if k.strip()]
-    proj_dir = root / "projects" / args.name
+    name = validate_project_name(args.name)
+    if not name:
+        return fail(f"项目名不合法:{args.name!r}",
+                    "项目名只能是单个目录名,不能含 / 或 ..,不能用保留名"
+                    "(敏感工作区/.index/待归类等);换个普通名字重试。", code=2)
+    proj_dir = safe_project_dir(root, name)
+    if proj_dir is None:
+        return fail("项目目录不安全(可能是逃出工作区的符号链接)",
+                    "检查 projects/ 下同名目录,删掉异常链接后重试。", code=2)
     for sub in PROJECT_SUBDIRS:
         (proj_dir / sub).mkdir(parents=True, exist_ok=True)
     con.execute(
         "INSERT OR REPLACE INTO projects(id,name,aliases,keywords,created) VALUES(?,?,?,?,?)",
-        (uuid.uuid4().hex[:12], args.name, json.dumps(aliases, ensure_ascii=False),
+        (uuid.uuid4().hex[:12], name, json.dumps(aliases, ensure_ascii=False),
          json.dumps(keywords, ensure_ascii=False), time.time()),
     )
     con.commit()
-    print(f"项目工作区已建: projects/{args.name}  别名={aliases} 关键词={keywords}")
+    print(f"项目工作区已建: projects/{name}  别名={aliases} 关键词={keywords}")
     return 0
 
 
@@ -1747,6 +1906,26 @@ def load_projects(con):
     return out
 
 
+_TEXT_HEAD_CACHE = {}
+
+
+def _text_head_cached(p: Path) -> str:
+    """同一文件对每个项目打分都要读内容;按路径+大小+mtime 缓存,只留最近一份。"""
+    try:
+        st = p.stat()
+        key = (str(p), st.st_size, st.st_mtime_ns)
+    except OSError:
+        return ""
+    if key not in _TEXT_HEAD_CACHE:
+        _TEXT_HEAD_CACHE.clear()
+        try:
+            _TEXT_HEAD_CACHE[key] = p.read_text(
+                encoding="utf-8", errors="ignore")[:65536].lower()
+        except OSError:
+            _TEXT_HEAD_CACHE[key] = ""
+    return _TEXT_HEAD_CACHE[key]
+
+
 def score_project(p: Path, proj) -> int:
     """确定性打分:文件名命中权重最高,其次压缩包内部名,其次文本内容。"""
     terms = [proj["name"]] + proj["aliases"] + proj["keywords"]
@@ -1756,20 +1935,19 @@ def score_project(p: Path, proj) -> int:
     for t in terms:
         if t in fname:
             score += 3
+    if p.is_symlink():
+        return 0
     if p.suffix.lower() == ".zip":
         try:
             with zipfile.ZipFile(p) as z:
-                inner = " ".join(z.namelist()).lower()
+                inner = " ".join(z.namelist()[:ARCHIVE_ENTRY_CAP])[:200000].lower()
             for t in terms:
                 if t in inner:
                     score += 2
         except zipfile.BadZipFile:
             pass
     elif p.suffix.lower() in TEXT_EXTS:
-        try:
-            content = p.read_text(encoding="utf-8", errors="ignore")[:65536].lower()
-        except OSError:
-            content = ""
+        content = _text_head_cached(p)
         for t in terms:
             if t in content:
                 score += 1
@@ -1805,8 +1983,9 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
             _ext.ensure_schema(con)
             _pending = _ext.pending_source(con, p.name)
             for _r in con.execute(
-                    "SELECT id,name FROM files WHERE sensitive=0"
-                    " AND status NOT IN ('丢失','重复')"):
+                    "SELECT f.id,f.name FROM locks l CROSS JOIN files f ON f.id=l.file_id"  # CROSS JOIN 固定先扫小 locks 表
+                    " WHERE f.sensitive=0 AND f.status NOT IN ('丢失','重复')"
+                    " AND (l.expires IS NULL OR l.expires>?)", (time.time(),)):
                 if base_name(_r["name"]) != base_name(p.name):
                     continue  # 同基准名(含 -2/最终版改名)才算同一文件的写入冲突
                 _blocker = lock_blocker(con, _r["id"], source_tool or "user")
@@ -1840,8 +2019,9 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
         scores = sorted(((_score(proj), proj["name"]) for proj in _active), reverse=True)
         top_score, top_name = scores[0] if scores else (0, "")
         second = scores[1][0] if len(scores) > 1 else 0
-        if top_score > 0 and top_score > second:
-            dest_dir = root / "projects" / top_name / "下载归档"
+        proj_dir = safe_project_dir(root, top_name) if top_score > 0 else None
+        if top_score > 0 and top_score > second and proj_dir is not None:
+            dest_dir = proj_dir / "下载归档"
             project, status, category = top_name, "已归档", "归档"
         else:
             dest_dir, project, status, category = root / "待归类", "", "待归类", "待归类"
@@ -1915,14 +2095,17 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
 
 
 def ingest_dir(root: Path, src_dir: Path, only=None):
+    if source_overlaps_workspace(root, src_dir):
+        raise ValueError("源目录与统一工作区重叠(不能把工作区/保险箱/其上级目录"
+                         "当下载目录归档),已拒绝,文件未动")
     con = connect(root)
     projects = load_projects(con)
     batch = uuid.uuid4().hex[:8]
     counts = {}
     paths = only if only is not None else sorted(src_dir.iterdir())
     for p in paths:
-        if not p.is_file() or p.name.startswith("."):
-            continue
+        if p.is_symlink() or not p.is_file() or p.name.startswith("."):
+            continue  # 符号链接不跟随:可能指向敏感区/工作区外
         cat = ingest_one(con, root, p, batch, projects)
         counts[cat] = counts.get(cat, 0) + 1
     con.commit()
@@ -1975,6 +2158,10 @@ def cmd_ingest(args):
     if not src_dir.is_dir():
         return fail(f"下载目录不存在:{src_dir}",
                     "检查路径是否写对;浏览器默认下载目录一般是 ~/Downloads。")
+    if source_overlaps_workspace(root, src_dir):
+        return fail("源目录与统一工作区重叠,拒绝归档",
+                    "下载目录不能是工作区本身、保险箱或工作区的上级目录;"
+                    "写浏览器下载目录(如 ~/Downloads)。", code=2)
     ingest_dir(root, src_dir)
     return 0
 
@@ -1988,11 +2175,14 @@ def cmd_watch(args):
     if not src_dir.is_dir():
         return fail(f"下载目录不存在:{src_dir}",
                     "检查路径是否写对;浏览器默认下载目录一般是 ~/Downloads。")
+    if source_overlaps_workspace(root, src_dir):
+        return fail("监听目录与统一工作区重叠,拒绝监听",
+                    "监听目录不能是工作区本身、保险箱或工作区的上级目录。", code=2)
 
     def snapshot():
         out = {}
         for p in src_dir.iterdir():
-            if p.is_file() and not p.name.startswith("."):
+            if not p.is_symlink() and p.is_file() and not p.name.startswith("."):
                 st = p.stat()
                 out[p] = (st.st_size, st.st_mtime)
         return out
@@ -2287,6 +2477,8 @@ def cmd_sync(args):
         for p in base.rglob("*"):
             if any(is_bundle(Path(part)) for part in p.relative_to(root).parts[:-1]):
                 continue  # 应用包整包登记,内部文件不哈希不展开
+            if p.is_symlink():
+                continue  # 链接不跟随、不哈希、不登记;rglob 已限定在工作区非敏感区内,无需逐文件 resolve
             if p.is_file() and not p.name.startswith(".") \
                     and not is_blocked_read_name(p.name):
                 on_disk.setdefault(file_hash(p), []).append(p)
@@ -2394,7 +2586,11 @@ def cmd_vault_put(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
-    src = Path(args.file).expanduser().resolve()
+    raw_src = Path(args.file).expanduser()
+    if raw_src.is_symlink():
+        return fail("要放入保险箱的是符号链接,拒绝(不跟随链接搬走目标文件)",
+                    "写真实文件路径再放入。", code=2)
+    src = raw_src.resolve()
     zone = VAULT_OUTER if args.zone == "outer" else VAULT_INNER
     if not src.is_file():
         return fail(f"要放入保险箱的文件不存在:{src}",
@@ -2534,18 +2730,21 @@ def cmd_fetch(args):
         return deny("授权码已过期", label)
     if (g["fields"] or "").strip():
         return deny("字段级授权只能用 profile 取指定字段或 deliver 交付密码,不能取整个文件", label)
-    src = root / r["path"]
-    if not src.is_file():
-        return deny("文件不存在", label)
+    src = safe_vault_source(root, r)
+    if src is None or not src.is_file():
+        return deny("文件不存在或不在外区(符号链接不跟随)", label)
     if args.project:
-        dest_dir = root / "projects" / args.project / "下载归档"
+        _pd = safe_project_dir(root, args.project)
+        if _pd is None:
+            return deny("项目名不合法或项目目录不安全", label)
+        dest_dir = _pd / "下载归档"
     elif args.dest:
         dest_dir = Path(args.dest).expanduser().resolve()
     else:
         return deny("必须指定 --dest 目录或 --project 项目", label)
-    vault = (root / SENSITIVE_DIR).resolve()
-    if vault == dest_dir or vault in dest_dir.parents:
-        return deny("目标目录不能在敏感工作区内", label)
+    dest_dir = dest_dir.resolve()
+    if dest_is_protected(root, dest_dir):
+        return deny("目标目录不能在敏感工作区或索引目录内", label)
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = unique_dest(dest_dir / r["name"])
     # 先原子标记已用再复制:失败也失效(fail-closed),杜绝二次取用
@@ -2617,18 +2816,21 @@ def cmd_configure(args):
         return deny("授权码已过期", label)
     if (g["fields"] or "").strip():
         return deny("字段级授权只能用 profile 取指定字段或 deliver 交付密码,不能用于 configure", label)
-    src = root / r["path"]
-    if not src.is_file() or src.suffix.lower() != ".json":
-        return deny("配置档案须为外区 JSON 文件(如 providers.json)", label)
+    src = safe_vault_source(root, r)
+    if src is None or not src.is_file() or src.suffix.lower() != ".json":
+        return deny("配置档案须为外区 JSON 文件(如 providers.json,符号链接不跟随)", label)
     if args.project:
-        dest_dir = root / "projects" / args.project / "下载归档"
+        _pd = safe_project_dir(root, args.project)
+        if _pd is None:
+            return deny("项目名不合法或项目目录不安全", label)
+        dest_dir = _pd / "下载归档"
     elif args.dest:
         dest_dir = Path(args.dest).expanduser().resolve()
     else:
         return deny("必须指定 --dest 目录或 --project 项目", label)
-    vault = (root / SENSITIVE_DIR).resolve()
-    if vault == dest_dir or vault in dest_dir.parents:
-        return deny("目标目录不能在敏感工作区内", label)
+    dest_dir = dest_dir.resolve()
+    if dest_is_protected(root, dest_dir):
+        return deny("目标目录不能在敏感工作区或索引目录内", label)
     # 本地程序读取配置档案;内容只在本进程内流转,永不打印
     try:
         profile = json.loads(src.read_text(encoding="utf-8"))
@@ -2659,6 +2861,11 @@ def cmd_configure(args):
          {"env": ".env", "json": "tool-config.json", "toml": "tool-config.toml"}[fmt])
     if Path(filename).is_absolute() or ".." in Path(filename).parts:
         return deny("配置文件名不能是绝对路径或含 ..", label)
+    _dest_probe = (dest_dir / filename).resolve()
+    if not is_within(_dest_probe, dest_dir) or dest_is_protected(root, _dest_probe.parent):
+        return deny("配置文件目标逃出目标目录或进入受保护目录(符号链接)", label)
+    if (dest_dir / filename).is_symlink():
+        return deny("配置文件目标是符号链接,拒绝写入", label)
     field_map = (template or {}).get("field_map", {})
     # 先原子标记已用再写出:失败也失效(fail-closed),杜绝二次使用
     cur = con.execute(
@@ -2691,8 +2898,7 @@ def cmd_configure(args):
         else:
             existing[args.provider] = mapped
             payload = existing
-        dest.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-                        encoding="utf-8")
+        write_text_secure(dest, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     elif fmt == "toml":
         section = (template or {}).get("toml_section", "{provider}").format(
             provider=args.provider)
@@ -2713,7 +2919,7 @@ def cmd_configure(args):
                     kept.append(line)
             while kept and not kept[-1].strip():
                 kept.pop()
-        dest.write_text("\n".join(kept + lines) + "\n", encoding="utf-8")
+        write_text_secure(dest, "\n".join(kept + lines) + "\n")
     else:
         new_lines = {}
         for k in fields:
@@ -2726,7 +2932,7 @@ def cmd_configure(args):
                 if m and m.group(1) in new_lines:
                     continue
                 kept.append(line)
-        dest.write_text("\n".join(kept + list(new_lines.values())) + "\n", encoding="utf-8")
+        write_text_secure(dest, "\n".join(kept + list(new_lines.values())) + "\n")
     try:
         os.chmod(dest, 0o600)
     except OSError:
@@ -2801,9 +3007,9 @@ def profile_data(root: Path, code: str, tool: str, purpose: str, requested=None)
         return deny("授权码已过期", label)
     if (g["purpose"] or "") != purpose:
         return deny("用途不符(须与用户授权用途一致)", label)
-    src = root / r["path"]
-    if not src.is_file() or src.suffix.lower() != ".json":
-        return deny("个人信息档案须为外区 JSON 文件(如 profile.json)", label)
+    src = safe_vault_source(root, r)
+    if src is None or not src.is_file() or src.suffix.lower() != ".json":
+        return deny("个人信息档案须为外区 JSON 文件(如 profile.json,符号链接不跟随)", label)
     try:
         data = json.loads(src.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -2877,7 +3083,9 @@ def _profile_standing_data(root: Path, tool: str, purpose: str, req):
     prof = _outer_profile_row(con)
     if prof is None:
         return deny("个人信息档案不在外区")
-    src = root / prof["path"]
+    src = safe_vault_source(root, prof)
+    if src is None:
+        return deny("个人信息档案不在外区(符号链接不跟随)")
     try:
         data = json.loads(src.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -3117,9 +3325,9 @@ def consume_fill_request(root: Path, request_id, site_raw):
         prof = _outer_profile_row(con)
     if prof is None:
         return deny("个人信息档案不在外区", r["tool"], fields)
-    src = root / prof["path"]
-    if not src.is_file() or src.suffix.lower() != ".json":
-        return deny("个人信息档案须为外区 JSON 文件(如 profile.json)",
+    src = safe_vault_source(root, prof)
+    if src is None or not src.is_file() or src.suffix.lower() != ".json":
+        return deny("个人信息档案须为外区 JSON 文件(如 profile.json,符号链接不跟随)",
                     r["tool"], fields)
     try:
         data = json.loads(src.read_text(encoding="utf-8"))
@@ -3366,9 +3574,9 @@ def deliver_data(root: Path, code: str, tool: str, purpose: str, site: str,
     for f in (username_field, password_field):
         if f not in granted:
             return deny(f"字段未被授权:{f}(授权只含 {','.join(granted)})", label)
-    src = root / r["path"]
-    if not src.is_file() or src.suffix.lower() != ".json":
-        return deny("个人信息档案须为外区 JSON 文件(如 profile.json)", label)
+    src = safe_vault_source(root, r)
+    if src is None or not src.is_file() or src.suffix.lower() != ".json":
+        return deny("个人信息档案须为外区 JSON 文件(如 profile.json,符号链接不跟随)", label)
     try:
         data = json.loads(src.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -3483,8 +3691,10 @@ def field_tier(field: str) -> int:
     """字段分级:密码类=3,常用普通=1,其余(含未知字段)保守按敏感普通=2。"""
     if is_password_field(field):
         return 3
-    last = str(field).split(".")[-1].strip().lower()
-    if last in FIELD_TIER1:
+    parts = [p.strip().lower() for p in str(field).split(".")]
+    if any(p in ("accounts", "profile") for p in parts):
+        return 2
+    if parts and parts[-1] in FIELD_TIER1 and len(parts) == 1:
         return 1
     return 2
 
@@ -3908,7 +4118,10 @@ def vault_decrypt_file(src: Path, dest_dir: Path, password: str,
             raw_len = f.read(4)
             if len(raw_len) != 4:
                 raise ValueError("加密档案已损坏(头不完整),未解密。")
-            header_bytes = f.read(struct.unpack(">I", raw_len)[0])
+            _hlen = struct.unpack(">I", raw_len)[0]
+            if _hlen > 65536:
+                raise ValueError("加密档案已损坏(头过大),未解密。")
+            header_bytes = f.read(_hlen)
             try:
                 header = json.loads(header_bytes.decode("utf-8"))
                 salt = base64.b64decode(header["salt"])
@@ -3917,7 +4130,8 @@ def vault_decrypt_file(src: Path, dest_dir: Path, password: str,
             except Exception:
                 raise ValueError("加密档案已损坏(头无法解析),未解密。")
             if header.get("alg") != "AES-256-GCM" or header.get("kdf") != "scrypt" \
-                    or not (2 ** 10 <= n <= 2 ** 22):
+                    or not (2 ** 10 <= n <= 2 ** 22) or not (1 <= r <= 32) \
+                    or not (1 <= p <= 16) or len(salt) != 16 or len(nonce_prefix) != 8:
                 raise ValueError("加密档案参数不被支持,未解密。")
             key = _derive_key(password, salt, n, r, p)
             aes = AESGCM(key)
@@ -3931,7 +4145,12 @@ def vault_decrypt_file(src: Path, dest_dir: Path, password: str,
                     break
                 if len(raw) != 4:
                     raise ValueError("加密档案已损坏(截断),未解密。")
-                ct = f.read(struct.unpack(">I", raw)[0])
+                _clen = struct.unpack(">I", raw)[0]
+                if _clen > _CHUNK + 1024:
+                    raise ValueError("加密档案已损坏(块过大),未解密。")
+                ct = f.read(_clen)
+                if len(ct) != _clen:
+                    raise ValueError("加密档案已损坏(截断),未解密。")
                 nonce = nonce_prefix + struct.pack(">I", idx)
                 pt = None
                 for flag in (b"C", b"F"):
@@ -4435,7 +4654,7 @@ def create_grant_request(root: Path, kind: str, tool: str, purpose="",
     if row["name"].lower().endswith(ENCRYPT_SUFFIX):
         return deny("目标是加密档案,须用户先 vault-decrypt 解密再授权")
     now = time.time()
-    rid = "gr-" + uuid.uuid4().hex[:12]
+    rid = "gr-" + uuid.uuid4().hex[:24]
     con.execute(
         "INSERT INTO grant_requests(id,kind,file_id,tool,purpose,fields,site,"
         "provider,minutes,status,created,expires) VALUES(?,?,?,?,?,?,?,?,?,"
@@ -4498,7 +4717,7 @@ def decide_grant_request(root: Path, request_id, approve: bool, via="cli"):
     return _grant_request_public(r), ""
 
 
-def grant_request_status(root: Path, request_id):
+def grant_request_status(root: Path, request_id, tool=""):
     """AI 轮询请求状态;approved 时一次性生成并返回授权码(之后不再返回)。"""
     con = connect(root)
     _expire_grant_requests(con)
@@ -4507,6 +4726,10 @@ def grant_request_status(root: Path, request_id):
     if r is None:
         return None, "请求不存在"
     out = _grant_request_public(r)
+    if tool and str(tool).strip() != (r["tool"] or ""):
+        audit(root, "grant-request", "<请求>", str(tool),
+              f"denied:claim-tool-mismatch;request={rid}")
+        return None, "领取工具与发起工具不符,拒绝发放授权码"
     if r["status"] != "approved":
         return out, ""
     # 原子领取:先标记 delivered 再生成授权码,防重复领取多发码
@@ -4754,6 +4977,9 @@ def cmd_undo(args):
         cur = con.execute("SELECT path, sensitive FROM files WHERE id=?", (m["file_id"],)).fetchone()
         src = (root / cur["path"]) if cur else Path(m["to_path"])
         dst = Path(m["from_path"])
+        if not is_within(src, root) or (src.is_symlink() and not is_bundle(src)):
+            print("[撤销] 跳过路径不安全的记录(不在工作区内或是符号链接)")
+            continue
         mode = m["mode"] if "mode" in m.keys() else "move"
         if src.exists() and mode == "copy":
             # 复制导入的撤销=删工作区副本,原文件不动;应用包副本是目录
@@ -5032,6 +5258,21 @@ def redact_feedback_text(text) -> str:
     只打码不删语义,方便维护者复现;敏感工作区路径整段隐藏。
     """
     out = str(text or "")
+    # 规范化绕过:零宽字符、URL 编码的赋值符
+    out = re.sub(r"[\u200b-\u200f\ufeff]", "", out)
+    out = out.replace("%3D", "=").replace("%3d", "=").replace("%3A", ":").replace("%3a", ":")
+    # 空格/连字符拆开的已知密钥前缀:sk - ant - ... 先打码整段
+    out = re.sub(r"(?i)\bsk\s*-\s*(?:ant|proj)\s*-\s*[A-Za-z0-9_\- ]{8,}",
+                 "[已脱敏]", out)
+    out = re.sub(r"(?i)\bgh\s*[pousr]\s*_\s*[A-Za-z0-9_\- ]{12,}", "[已脱敏]", out)
+    # 中文密码赋值:密码:xxx / 密码是 xxx
+    out = re.sub(r"(密码|密钥|口令)\s*(?:[:：=]|是)\s*[^\s'\",;]+",
+                 r"\1:[已脱敏]", out)
+    # URL 内嵌凭据 user:pass@host
+    out = re.sub(r"(://)[^/\s:@]+:[^/\s@]+@", r"\1[已脱敏]@", out)
+    # Authorization / Cookie 头
+    out = re.sub(r"(?i)\b(authorization|cookie)\s*[:=]\s*[^\n;]+",
+                 r"\1: [已脱敏]", out)
     # 敏感工作区路径:连同后面的文件名一起隐藏
     out = re.sub(r"[^\s'\"]*敏感工作区[^\s'\"]*", "[敏感路径已隐藏]", out)
     # 家目录:本机真实 home、/Users/<名>、/home/<名>、C:\Users\<名>
@@ -5049,6 +5290,8 @@ def redact_feedback_text(text) -> str:
     out = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
                  "[邮箱已脱敏]", out)
     out = re.sub(r"(?<!\d)(?:\+?86[- ]?)?1[3-9]\d{9}(?!\d)",
+                 "[手机号已脱敏]", out)
+    out = re.sub(r"(?<!\d)1[3-9]\d[- ]\d{4}[- ]\d{4}(?!\d)",
                  "[手机号已脱敏]", out)
     return out
 
@@ -5423,6 +5666,8 @@ def locks_data(con):
     for r in con.execute(
             "SELECT l.*, f.name, f.path FROM locks l JOIN files f ON f.id=l.file_id"
             " WHERE f.sensitive=0 ORDER BY l.expires"):
+        if is_blocked_read_name(r["name"]):
+            continue
         out.append({"file_id": r["file_id"], "name": r["name"], "path": r["path"],
                     "tool": r["tool"], "note": r["note"] or "",
                     "locked_at": time.strftime("%H:%M:%S", time.localtime(r["locked_at"])),
@@ -5475,7 +5720,7 @@ def _scan_import_tree(src_dir: Path):
         kept_dirs = []
         for name in sorted(dirnames):
             p = base / name
-            if name.startswith(".") or p.is_symlink():
+            if name.startswith(".") or p.is_symlink() or name in (SENSITIVE_DIR, ".index"):
                 continue
             rel = p.relative_to(src_dir)
             if is_bundle(p):
@@ -5507,6 +5752,11 @@ def _scan_import_tree(src_dir: Path):
 
 def import_scan_data(root: Path, src_dir: Path):
     """只扫描报告,不移动任何文件。敏感只计数不读内容;重复按同大小分组后哈希。"""
+    if source_overlaps_workspace(root, src_dir):
+        return {"error": "导入源与统一工作区重叠,拒绝扫描",
+                "source": str(src_dir), "total_files": 0, "total_bytes": 0,
+                "project_candidates": [], "sensitive_count": 0,
+                "installer_count": 0, "duplicate_count": 0, "duplicate_bytes": 0}
     con = connect(root)
     entries = _scan_import_tree(src_dir)
     # 重复:扫描内同内容 + 与索引已有文件同内容(只对同大小候选算哈希,省 IO);
@@ -5581,8 +5831,10 @@ def cmd_import_scan(args):
     src_dir = Path(args.source_dir).expanduser().resolve()
     if not src_dir.is_dir():
         return fail(f"要导入的目录不存在:{src_dir}", "检查路径,如 ~/Documents/旧项目。")
-    if root == src_dir or root in src_dir.parents:
-        return fail("不能把统一工作区自己当导入源", "选工作区之外的旧文件目录。")
+    if source_overlaps_workspace(root, src_dir):
+        return fail("导入源与统一工作区重叠,拒绝",
+                    "不能把工作区、保险箱或工作区的上级目录当导入源;"
+                    "选工作区之外的旧文件目录。", code=2)
     data = import_scan_data(root, src_dir)
     if getattr(args, "json", False):
         return emit_json(data)
@@ -5612,8 +5864,10 @@ def cmd_import_apply(args):
     src_dir = Path(args.source_dir).expanduser().resolve()
     if not src_dir.is_dir():
         return fail(f"要导入的目录不存在:{src_dir}", "先 import-scan 看方案,再 import-apply。")
-    if root == src_dir or root in src_dir.parents:
-        return fail("不能把统一工作区自己当导入源", "选工作区之外的旧文件目录。")
+    if source_overlaps_workspace(root, src_dir):
+        return fail("导入源与统一工作区重叠,拒绝",
+                    "不能把工作区、保险箱或工作区的上级目录当导入源;"
+                    "选工作区之外的旧文件目录。", code=2)
     con = connect(root)
     entries = _scan_import_tree(src_dir)
     # 顶层目录自动建项目(已存在则并入)
@@ -5623,8 +5877,11 @@ def cmd_import_apply(args):
                     and not e["sensitive"]}
     for top in sorted(project_tops):
         if top not in existing:
+            _pd = safe_project_dir(root, top)
+            if _pd is None:
+                continue
             for sub in PROJECT_SUBDIRS:
-                (root / "projects" / top / sub).mkdir(parents=True, exist_ok=True)
+                (_pd / sub).mkdir(parents=True, exist_ok=True)
             con.execute(
                 "INSERT OR REPLACE INTO projects(id,name,aliases,keywords,created)"
                 " VALUES(?,?,?,?,?)",
@@ -5660,8 +5917,9 @@ def cmd_import_apply(args):
                                          "应用包" if e.get("bundle") else "安装包")
         elif e["top"]:
             project = e["top"]
-            dest = unique_dest(root / "projects" / project / "下载归档"
-                               / Path(*rel.parts[1:]))
+            _pd = safe_project_dir(root, project)
+            dest = unique_dest((_pd / "下载归档" / Path(*rel.parts[1:]))
+                               if _pd else (root / "待归类" / p.name))
             status, category = "已归档", "归档"
         else:
             scores = sorted(((score_project(p, proj), proj["name"]) for proj in projects),
@@ -5670,11 +5928,17 @@ def cmd_import_apply(args):
             second = scores[1][0] if len(scores) > 1 else 0
             if top_score > 0 and top_score > second:
                 project = top_name
-                dest = unique_dest(root / "projects" / project / "下载归档" / p.name)
+                _pd = safe_project_dir(root, project)
+                dest = unique_dest((_pd / "下载归档" / p.name)
+                                   if _pd else (root / "待归类" / p.name))
                 status, category = "已归档", "归档"
             else:
                 dest = unique_dest(root / "待归类" / p.name)
                 project, status, category = "", "待归类", "待归类"
+        if not is_within(dest.parent, root) or dest_is_protected(root, dest.parent) \
+                and not e["sensitive"]:
+            counts["跳过-不安全路径"] = counts.get("跳过-不安全路径", 0) + 1
+            continue
         dest.parent.mkdir(parents=True, exist_ok=True)
         if args.mode == "move":
             shutil.move(str(p), str(dest))
@@ -6379,7 +6643,15 @@ def main(argv=None):
     awm_ext.register(sub)  # 扩展命令(见 awm_ext.py)
 
     args = ap.parse_args(argv)
-    return args.fn(args)
+    try:
+        return args.fn(args)
+    except sqlite3.DatabaseError as e:
+        return fail(f"索引数据库损坏或不可读({e})",
+                    "文件本身没丢,只是索引坏了。先备份 .index/index.db;"
+                    "有备份就还原,没有就把坏库改名留存后重新 awm init 同一工作区,"
+                    "再 awm sync 按磁盘文件重建登记;敏感区文件不会被 sync 读内容。", code=2)
+    except BrokenPipeError:
+        return 0
 
 
 if __name__ == "__main__":

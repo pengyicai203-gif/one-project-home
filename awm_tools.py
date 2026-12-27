@@ -366,7 +366,13 @@ def adapt_tools(root: Path, home=None, os_name="", only_tool="",
 
 
 def _ensure_project(root: Path, con, name: str) -> Path:
-    proj_dir = root / "projects" / name
+    import awm as _awm
+    name = _awm.validate_project_name(name)
+    if not name:
+        raise ValueError("项目名不合法")
+    proj_dir = _awm.safe_project_dir(root, name)
+    if proj_dir is None:
+        raise ValueError("项目目录不安全")
     for sub in PROJECT_SUBDIRS:
         (proj_dir / sub).mkdir(parents=True, exist_ok=True)
     con.execute(

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""免费层A安全补全模拟实测:加密/本地确认+分级/keychain mock/模板库/
-读取拦截/密钥形态扫描。临时目录+假数据;keychain/通知用 mock runner,
+"""安全功能测试:加密/本地确认+分级/keychain mock/模板库/
+读取拦截/密钥形态扫描。临时目录样例数据;keychain/通知用 mock runner,
 不真写系统钥匙串、不发真通知。加密需 cryptography(可选依赖),
 缺失时验证明确报错降级路径。"""
 import json
@@ -134,14 +134,14 @@ def main():
         assert req["field_tiers"]["phone"].startswith("敏感普通")
         assert "demo@example.com" not in json.dumps(req)
         # 未批准领不到码
-        st = tools.grant_request_status({"request_id": req["request_id"]})
+        st = tools.grant_request_status({"request_id": req["request_id"], "tool": "codex"})
         assert st["status"] == "pending" and "code" not in st
         # 用户本地批准(CLI),AI 轮询一次性领码,第二次不再给
         run("grant-approve", root, req["request_id"])
-        st = tools.grant_request_status({"request_id": req["request_id"]})
+        st = tools.grant_request_status({"request_id": req["request_id"], "tool": "codex"})
         assert st["status"] == "code_delivered" and st["code"], st
         code = st["code"]
-        st2 = tools.grant_request_status({"request_id": req["request_id"]})
+        st2 = tools.grant_request_status({"request_id": req["request_id"], "tool": "codex"})
         assert "code" not in st2
         data, err = awm.profile_data(root, code, "codex", "注册某平台")
         assert not err and data["fields"]["phone"] == "13800000000", (data, err)
@@ -149,7 +149,7 @@ def main():
         req2 = tools.request_grant({"kind": "fetch", "tool": "codex",
                                     "file": "profile.json"})
         run("grant-reject", root, req2["request_id"])
-        st = tools.grant_request_status({"request_id": req2["request_id"]})
+        st = tools.grant_request_status({"request_id": req2["request_id"], "tool": "codex"})
         assert st["status"] == "rejected" and "code" not in st
         try:
             tools.request_grant({"kind": "fetch", "tool": "codex",

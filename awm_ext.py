@@ -81,8 +81,13 @@ I18N_EN = {
 }
 
 
+_SCHEMA_DONE = []  # 已补过 schema 的连接(保引用防 id 复用);ingest 每文件调用,不能重复 PRAGMA+commit
+
+
 def ensure_schema(con):
     """幂等补 B 功能的列与表(不改 awm.connect,避免与安全部分改动冲突)。"""
+    if any(c is con for c in _SCHEMA_DONE):
+        return
     fcols = [r[1] for r in con.execute("PRAGMA table_info(files)")]
     for col, ddl in (
             ("source_url", "TEXT DEFAULT ''"), ("source_platform", "TEXT DEFAULT ''"),
@@ -123,6 +128,7 @@ def ensure_schema(con):
         if col not in scols:
             con.execute(f"ALTER TABLE source_pending ADD COLUMN {col} TEXT DEFAULT ''")
     con.commit()
+    _SCHEMA_DONE.append(con)
 
 
 def _root_or_none(args):
@@ -411,10 +417,13 @@ def correct_data(root: Path, file_ref: str, project: str, tool: str = "user") ->
     if blocker:
         return {"ok": False, "error": f"文件被 {blocker['tool']} 锁定,纠正已拒绝",
                 "hint": "等对方 unlock 或锁过期后再纠正。"}
-    src = root / row["path"]
-    if not src.is_file():
-        return {"ok": False, "error": "文件在磁盘上找不到", "hint": "先 sync/doctor。"}
-    dest_dir = root / "projects" / project / "下载归档"
+    src = awm.safe_indexed_path(root, row)
+    if src is None or not src.is_file():
+        return {"ok": False, "error": "文件路径不安全或在磁盘上找不到", "hint": "先 sync/doctor。"}
+    _pd = awm.safe_project_dir(root, project)
+    if _pd is None:
+        return {"ok": False, "error": "项目目录不安全,拒绝移动"}
+    dest_dir = _pd / "下载归档"
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = awm.unique_dest(dest_dir / row["name"])
     batch = "correct-" + uuid.uuid4().hex[:8]
@@ -463,8 +472,12 @@ def project_lifecycle_data(root: Path, project: str, action: str, note: str = ""
         return {"ok": False, "error": f"未知动作:{action}", "hint": "pause/archive/revive/status"}
     if target == cur:
         return {"ok": True, "project": project, "lifecycle": cur, "note": "已经是该状态,未改动"}
+    if not awm.validate_project_name(project):
+        return {"ok": False, "error": "项目名不合法,拒绝移动目录"}
     src_dir = root / "projects" / project
     arch_dir = root / "归档项目" / project
+    if src_dir.is_symlink() or arch_dir.is_symlink():
+        return {"ok": False, "error": "项目目录是符号链接,拒绝移动"}
     moved = ""
     if action == "archive" or (action == "revive" and cur == "已归档"):
         # 项目内任一文件被其他工具锁定 -> 整项目拒绝移动,不半搬
@@ -540,7 +553,9 @@ def project_context_data(root: Path, project: str, ptype: str = "",
     if ptype not in PROJECT_TYPES:
         return {"ok": False, "error": f"未知项目类型:{ptype}",
                 "hint": "可选:" + "/".join(PROJECT_TYPES)}
-    base = root / "projects" / project
+    base = awm.safe_project_dir(root, project)
+    if base is None:
+        return {"ok": False, "error": "项目目录不安全,拒绝写入"}
     if not base.is_dir() and (root / "归档项目" / project).is_dir():
         base = root / "归档项目" / project
     base.mkdir(parents=True, exist_ok=True)
@@ -568,7 +583,12 @@ def project_init_data(root: Path, name: str, ptype: str = "generic",
     ensure_schema(con)
     aliases = [a.strip() for a in alias.split(",") if a.strip()]
     kws = [k.strip() for k in keywords.split(",") if k.strip()]
-    proj_dir = root / "projects" / name
+    name = awm.validate_project_name(name)
+    if not name:
+        return {"ok": False, "error": "项目名不合法(不能含 / 或 ..,不能用保留名)"}
+    proj_dir = awm.safe_project_dir(root, name)
+    if proj_dir is None:
+        return {"ok": False, "error": "项目目录不安全,拒绝创建"}
     for sub in PROJECT_TYPES[ptype]["subdirs"]:
         (proj_dir / sub).mkdir(parents=True, exist_ok=True)
     con.execute(
@@ -1029,6 +1049,8 @@ def adapt_apply_data(root: Path, target: str, fragment: str,
     """把 adapt 生成的片段合并进工具真实配置:先备份、默认只出方案(dry-run),
     --confirm 才写;JSON 深合并,文本用标记块幂等追加/替换;可 adapt-restore 恢复。"""
     tgt, frag = Path(target).expanduser(), Path(fragment).expanduser()
+    if tgt.is_symlink() or awm.dest_is_protected(root, tgt.parent):
+        return {"ok": False, "error": "目标配置是符号链接或在受保护目录内,拒绝写入"}
     if not frag.is_file():
         return {"ok": False, "error": f"片段文件不存在:{frag}",
                 "hint": "先 awm adapt 生成待应用片段,再合并。"}
@@ -1081,6 +1103,8 @@ def adapt_apply_data(root: Path, target: str, fragment: str,
 
 
 def adapt_restore_data(root: Path, backup_id: str) -> dict:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,80}", str(backup_id or "")):
+        return {"ok": False, "error": "backup_id 不合法"}
     bdir = root / ".index" / "adapt-backups" / backup_id
     meta_p = bdir / "meta.json"
     if not meta_p.is_file():
@@ -1250,8 +1274,12 @@ def cold_archive_data(root: Path, file_ref: str, dest_dir: str,
     if blocker:
         return {"ok": False, "error": f"文件被 {blocker['tool']} 锁定,冷归档已拒绝",
                 "hint": "等 unlock/过期后再归档。"}
-    src = root / row["path"]
-    dest_root = Path(dest_dir).expanduser()
+    src = awm.safe_indexed_path(root, row)
+    if src is None:
+        return {"ok": False, "error": "文件路径不安全,拒绝冷归档"}
+    dest_root = Path(dest_dir).expanduser().resolve()
+    if awm.dest_is_protected(root, dest_root):
+        return {"ok": False, "error": "冷归档目标不能在敏感工作区或索引目录内"}
     plan = {"ok": True, "file_id": row["id"], "name": row["name"],
             "from": row["path"], "to_dir": str(dest_root),
             "size": row["size"], "size_human": awm.human_size(row["size"] or 0)}
@@ -1282,9 +1310,12 @@ def cold_restore_data(root: Path, file_ref: str, tool: str = "user") -> dict:
         return {"ok": False, "error": "该文件没有冷归档登记",
                 "hint": "storage-report/cold-archive 先登记,或 search 查文件ID。"}
     src = Path(row["cold_archive"])
-    if not src.is_file():
+    if src.is_symlink() or not src.is_file():
         return {"ok": False, "error": f"冷归档文件不在登记地址:{src}",
                 "hint": "接上移动硬盘,或确认文件没被手动改名。"}
+    _probe = (root / row["path"]).resolve()
+    if not awm.is_within(_probe, root) or awm.dest_is_protected(root, _probe.parent):
+        return {"ok": False, "error": "原路径不安全,拒绝取回"}
     dest = awm.unique_dest(root / row["path"])
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(src), str(dest))
@@ -1332,8 +1363,8 @@ def import_apply_decisions(root: Path, source_dir, mode: str = "copy",
     src_dir = Path(source_dir).expanduser().resolve()
     if not src_dir.is_dir():
         return {"ok": False, "error": f"要导入的目录不存在:{src_dir}", "hint": "先 import-scan。"}
-    if root == src_dir or root in src_dir.parents:
-        return {"ok": False, "error": "不能把统一工作区自己当导入源", "hint": "选工作区之外的目录。"}
+    if awm.source_overlaps_workspace(root, src_dir):
+        return {"ok": False, "error": "导入源与统一工作区重叠,拒绝", "hint": "选工作区之外的目录。"}
     con = awm.connect(root)
     ensure_schema(con)
     entries = awm._scan_import_tree(src_dir)
@@ -1345,14 +1376,21 @@ def import_apply_decisions(root: Path, source_dir, mode: str = "copy",
         if d.get("action") == "exclude":
             target_of[top] = None
             continue
-        target = (d.get("merge_into") or d.get("rename") or top).strip()
+        target = awm.validate_project_name(d.get("merge_into") or d.get("rename") or top)
+        if not target:
+            target_of[top] = None
+            continue
         target_of[top] = target
         needs_project = any(e["top"] == top and not e.get("bundle")
                             and not e["installer"] and not e["sensitive"]
                             for e in entries)
         if needs_project and target not in existing:
+            _pd = awm.safe_project_dir(root, target)
+            if _pd is None:
+                target_of[top] = None
+                continue
             for sub in awm.PROJECT_SUBDIRS:
-                (root / "projects" / target / sub).mkdir(parents=True, exist_ok=True)
+                (_pd / sub).mkdir(parents=True, exist_ok=True)
             con.execute("INSERT OR IGNORE INTO projects(id,name,aliases,keywords,created)"
                         " VALUES(?,?,?,?,?)",
                         (uuid.uuid4().hex[:12], target, "[]", "[]", time.time()))
@@ -1388,7 +1426,7 @@ def import_apply_decisions(root: Path, source_dir, mode: str = "copy",
                                          "应用包" if e.get("bundle") else "安装包")
         elif e["top"]:
             project = target_of[e["top"]]
-            dest = awm.unique_dest(root / "projects" / project / "下载归档"
+            dest = awm.unique_dest((awm.safe_project_dir(root, project) or (root / "待归类")) / "下载归档"
                                    / Path(*rel.parts[1:]))
             status, category = "已归档", "归档"
         else:
@@ -1399,7 +1437,7 @@ def import_apply_decisions(root: Path, source_dir, mode: str = "copy",
             second = scores[1][0] if len(scores) > 1 else 0
             if top_score > 0 and top_score > second:
                 project = top_name
-                dest = awm.unique_dest(root / "projects" / project / "下载归档" / p.name)
+                dest = awm.unique_dest((awm.safe_project_dir(root, project) or (root / "待归类")) / "下载归档" / p.name)
                 status, category = "已归档", "归档"
             else:
                 dest = awm.unique_dest(root / "待归类" / p.name)

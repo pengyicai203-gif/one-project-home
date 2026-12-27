@@ -111,3 +111,134 @@ node --check plugins/browser-extension/popup.js
 审核清单：逐行看 diff；查新增依赖与网络请求（默认不联网、不上传）；
 查敏感工作区/授权/密码路径是否被削弱；查测试是否真实运行；
 CI 全绿才合并。涉及安全核心（保险箱、授权、密码交付）的 PR 额外复核。
+
+---
+
+## Contributing (English)
+
+Thanks for helping make this project better. One Project Home is a
+local-first file manager for AI projects: the unified workspace is organized
+by project (not by AI tool), deterministic local code does the filing and
+indexing with zero model-token cost, sensitive files live in a layered vault,
+and passwords never enter model context.
+
+### Easiest ways to contribute (start here)
+
+1. **New AI-tool adapters** — highest value, lowest barrier. Each tool is one
+   record in the `TOOL_REGISTRY` in `awm_tools.py` (detection paths, config
+   locations, rules file, MCP format, adaptation method); no core-logic
+   changes needed. See [docs/adapter-guide.md](docs/adapter-guide.md).
+2. **Browser-extension support** — `plugins/browser-extension/` covers
+   Chrome/Edge (MV3) and Firefox (manifest variant). Safari packaging, more
+   login-form structures, and per-browser native-messaging differences are
+   welcome.
+3. **Translations** — README, CLI help and extension popup text are primarily
+   Chinese; English and other languages welcome. Keep security terms precise
+   (sensitive vault / outer zone / inner zone / grant / fill) — don't
+   paraphrase away the security boundary.
+4. **Docs** — install guides, real-hardware validation records (a tool's real
+   paths on a given OS version), troubleshooting, use cases. Real-hardware
+   evidence matters most for adapters.
+
+Other areas: core filing/index logic, MCP tools, local-model integration,
+the VS Code extension, the GUI. Please open an issue before changing core
+logic, to avoid clashing with the existing design.
+
+### Dev environment
+
+- Python 3.9+, **zero third-party dependencies** (standard library only).
+  Don't add packages; if truly necessary, open an issue first with the reason
+  and license.
+- Run without installing: `./awm <command>` or `python3 awm.py <command>`.
+- Plugins: Node.js only for `node --check` syntax validation, no build step.
+
+### Tests
+
+Run all test scripts before submitting; exit codes must be 0:
+
+```bash
+python3 demo.py
+python3 test_cli.py
+python3 test_mcp.py
+python3 test_model.py
+python3 test_model_discover.py
+python3 test_tools.py
+python3 plugins/browser-extension/test_native_host.py
+node --check plugins/vscode/extension.js
+node --check plugins/browser-extension/background.js
+node --check plugins/browser-extension/content.js
+node --check plugins/browser-extension/popup.js
+```
+
+- New features need tests; bug fixes need a regression test that reproduces
+  the bug.
+- Tests use temp directories and sample data only — **never real user files,
+  real keychains, or a real browser**.
+- Emails/passwords/keys in test data must be obviously fake
+  (e.g. `demo@example.invalid`).
+
+### Security red lines (violations close the PR)
+
+1. **Passwords never enter model context**: no code path may print passwords,
+   API keys or tokens to stdout, logs, audit trails, MCP responses, extension
+   popups, or chat-visible text.
+2. **The vault stays invisible**: inner-zone names/paths/content must not
+   appear in any command output, index query, audit log or test assertion
+   printout; the outer zone is accessible only via one-file/field-level,
+   single-tool, single-purpose, expiring, one-time user grants.
+3. **AI cannot authorize or approve itself**: `grant`/`approve`/`reject`
+   must never become MCP tools or any AI-callable auto-approval path.
+4. **Move, never delete**: filing logic must not delete user files; duplicates
+   go to the duplicates area and only the user deletes. Every move is
+   undoable.
+5. **Don't touch real user configs**: adapters only generate staging
+   snippets; merging into a tool's real config requires user confirmation
+   with backup/restore.
+6. **Don't bypass security mechanisms**: no circumventing tool vaults, browser
+   same-origin policy, or human verification; CAPTCHAs/SMS codes are never
+   auto-filled.
+7. **Local-first**: core features don't use the network or upload user data;
+   local models connect to 127.0.0.1 only; training-data export is
+   de-identified and never uploaded by default.
+
+Found a security issue? Don't open a public issue — report privately per
+[SECURITY.md](SECURITY.md).
+
+### Submission conventions
+
+- One PR, one thing. Titles say what changed, e.g.
+  `adapter: add XXX tool support`, `fix: undo missing moved files`,
+  `docs: Windows install notes`.
+- PR descriptions cover: what changed, why, how it was tested, and whether
+  security-red-line code is touched.
+- Adapter PRs must state the evidence level (verified/partial/unverified)
+  with source links, and whether it was validated on real hardware
+  (OS + tool version).
+- Don't commit `__pycache__/`, demo workspace output, screenshots with real
+  paths, or any real credentials.
+- Match the existing code style: comments explain intent; error messages are
+  plain-language with a suggested next step.
+
+### License
+
+This project uses the **Apache License 2.0** (see [LICENSE](LICENSE)):
+commercial use, modification and distribution are allowed, lowering adoption
+barriers for companies and indie developers; it includes explicit patent and
+trademark terms, more complete protection than MIT for contributors and
+users; it's compatible with the default local models (Qwen family, Apache
+2.0) and common components. GPL/AGPL were not chosen: they'd restrict
+closed-tool adaptation and commercial distribution, conflicting with the
+"neutral cross-tool butler" positioning — which is also why code from
+TagSpaces/Khoj (AGPL) and Paperless-ngx/Ordivo (GPL) is not merged in, and
+contributions must not paste GPL/AGPL-sourced code.
+
+By contributing, you agree your contribution is released under Apache-2.0.
+
+### Merge review (maintainers)
+
+Every community PR must pass maintainer review before merging; direct pushes
+to main are not allowed. Review checklist: read the diff line by line; check
+new dependencies and network calls (default: no network, no uploads); verify
+vault/grant/password paths aren't weakened; confirm tests actually ran; CI
+must be green. PRs touching the security core (vault, grants, password
+delivery) get an extra review pass.

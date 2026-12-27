@@ -96,8 +96,9 @@ class Tools:
             sql += " AND type = ?"
             params.append(str(args["type"]))
         if args.get("keyword"):
-            sql += " AND (name LIKE ? OR project LIKE ?)"
-            kw = f"%{args['keyword']}%"
+            sql += " AND (name LIKE ? ESCAPE '\\' OR project LIKE ? ESCAPE '\\')"
+            _k = str(args['keyword']).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            kw = f"%{_k}%"
             params += [kw, kw]
         sql += " ORDER BY updated DESC LIMIT ?"
         limit = clamp_limit(args.get("limit"), default=5, maximum=20)
@@ -181,8 +182,11 @@ class Tools:
         if r["status"] == "丢失":
             return {"id": r["id"], "status": "丢失",
                     "note": "索引中标记丢失,请让用户确认或运行 sync"}
+        _safe = awm.safe_indexed_path(self.root, r)
+        if _safe is None:
+            raise ValueError("该文件路径不安全(符号链接或逃出工作区),AI禁止访问")
         out = compact_file(r)
-        out["exists"] = (self.root / r["path"]).exists()
+        out["exists"] = _safe.exists()
         out["size"] = awm.human_size(r["size"] or 0)
         return out
 
@@ -190,8 +194,8 @@ class Tools:
     def lock_file(self, args):
         con = awm.connect(self.root)
         row = awm.find_file(con, str(args.get("file_id") or ""))
-        if row is None:
-            raise ValueError("文件不存在或为敏感文件(敏感区不加锁也不暴露)")
+        if row is None or awm.blocked_file_row(self.root, row):
+            raise ValueError("文件不存在或为敏感/受拦截文件(不加锁也不暴露)")
         try:
             minutes = float(args.get("minutes") or 30)
         except (TypeError, ValueError):
@@ -208,8 +212,8 @@ class Tools:
     def unlock_file(self, args):
         con = awm.connect(self.root)
         row = awm.find_file(con, str(args.get("file_id") or ""))
-        if row is None:
-            raise ValueError("文件不存在或为敏感文件")
+        if row is None or awm.blocked_file_row(self.root, row):
+            raise ValueError("文件不存在或为敏感/受拦截文件")
         ok, msg = awm.release_lock(con, row["id"], str(args.get("tool") or ""))
         if not ok:
             raise ValueError(msg)
@@ -310,8 +314,11 @@ class Tools:
 
     def grant_request_status(self, args):
         """查授权请求状态;用户批准后一次性返回授权码,之后不再返回。"""
+        tool = str(args.get("tool") or "").strip()
+        if not tool:
+            raise ValueError("必须写明发起请求的工具名 tool 才能领取授权码")
         data, err = awm.grant_request_status(
-            self.root, str(args.get("request_id") or ""))
+            self.root, str(args.get("request_id") or ""), tool=tool)
         if err:
             raise ValueError(err)
         return data
@@ -441,8 +448,10 @@ TOOL_DEFS = [
                              "configure_tool/fetch_file。",
      {"type": "object", "properties": {
          "request_id": {"type": "string",
-                        "description": "request_grant 返回的请求ID"}},
-      "required": ["request_id"]}),
+                        "description": "request_grant 返回的请求ID"},
+         "tool": {"type": "string",
+                  "description": "发起请求的本AI工具名(领取授权码必须与发起工具一致)"}},
+      "required": ["request_id", "tool"]}),
     ("fill_request_status", "查浏览器代填请求状态:只回状态(pending/approved/rejected/"
                             "used/expired)、站点、字段名与已填字段名,不回任何字段值。",
      {"type": "object", "properties": {
