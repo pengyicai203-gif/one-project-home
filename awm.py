@@ -5663,7 +5663,7 @@ FEEDBACK_TEMPLATES = {"bug": "bug_report.md", "feature": "feature_request.md",
                       "adapter": "adapter_request.md"}
 FEEDBACK_TITLE_PREFIX = {"bug": "[Bug] ", "feature": "[Feature] ",
                          "adapter": "[Adapter] "}
-AWM_VERSION = "0.1.4"
+AWM_VERSION = "0.1.5"
 
 
 def redact_feedback_text(text) -> str:
@@ -6501,7 +6501,7 @@ def main(argv=None):
                     "零模型、零 token;一个项目只有一个工作区,所有 AI 工具进来干活。",
         epilog=HELP_GROUPS,
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--version", action="version", version="awm 0.1.4")
+    ap.add_argument("--version", action="version", version="awm 0.1.5")
     sub = ap.add_subparsers(dest="cmd", required=True, metavar="<命令>")
 
     p = sub.add_parser("init", help="建统一工作区",

@@ -883,7 +883,7 @@ link, never submits** — you open it, check it over, and hit submit yourself.
 
 ## Versions and rollback
 
-Current version: v0.1.4. See `CHANGELOG.md` for the history. Every release is
+Current version: v0.1.5. See `CHANGELOG.md` for the history. Every release is
 tagged on GitHub Releases with a source archive; if a new version misbehaves,
 download an older release and roll back — workspace files are plain files and
 never locked in. Rollback steps are in the CHANGELOG.

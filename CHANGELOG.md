@@ -5,7 +5,7 @@
 每个版本在 GitHub Releases 打标签（如 `v0.1.0`）并附源码包；
 用户可随时下载旧版 Release 回退，工作区文件与索引不被软件绑死。
 
-## 未发布
+## 0.1.5 — 2026-12-28
 
 - 修 CI#34 Windows 剩余 6 失败:doctor 敏感索引前缀误用 os.sep
   (索引 POSIX 存 /,Windows \\ 把全部敏感误判不在保险箱)+ root

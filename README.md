@@ -703,6 +703,6 @@ AI 先征得你同意、收集命令与报错，调用 MCP 工具 `prepare_feedb
 
 ## 版本与回退
 
-当前版本 v0.1.4，更新记录见 `CHANGELOG.md`。每个版本在 GitHub Releases
+当前版本 v0.1.5，更新记录见 `CHANGELOG.md`。每个版本在 GitHub Releases
 打标签并附源码包；新版有问题可下载旧版 Release 回退，工作区文件是普通
 文件、不会被绑死，回退步骤见 CHANGELOG。

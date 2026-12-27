@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-workspace-manager"
-version = "0.1.4"
+version = "0.1.5"
 description = "本地文件管家:统一工作区按项目分,自动归档/索引/查重/敏感保险箱,零模型零 token"
 requires-python = ">=3.9"
 dependencies = []
@@ -21,4 +21,4 @@ crypto = ["cryptography>=42"]
 awm = "awm:main"
 
 [tool.setuptools]
-py-modules = ["awm", "awm_ext", "awm_mcp", "awm_tools", "gui"]
+py-modules = ["awm", "awm_ext", "awm_mcp", "awm_tools", "awm_personal", "awm_macos", "awm_space", "awm_context", "awm_snapshot", "awm_tags", "gui"]
