@@ -49,12 +49,22 @@ class McpClient:
         return resp["result"]
 
     def close(self):
-        self.p.stdin.close()
-        assert self.p.wait(timeout=10) == 0
+        try:
+            self.p.stdin.close()
+        except OSError:
+            pass
+        try:
+            rc = self.p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.p.kill(); rc = self.p.wait(timeout=10)
+        finally:
+            self.p.stdout.close()
+        assert rc == 0
 
 
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="awm-mcp-test-"))
+    _mcp_ref = [None]
     try:
         root, downloads = tmp / "ws", tmp / "downloads"
         downloads.mkdir(parents=True)
@@ -66,6 +76,7 @@ def main():
         cli("ingest", root, downloads)
 
         mcp = McpClient(root)
+        _mcp_ref[0] = mcp
         # initialize:协议版本协商回客户端请求版本
         r = mcp.send("initialize", {"protocolVersion": "2024-11-05",
                                     "capabilities": {}, "clientInfo": {"name": "test"}})
@@ -229,6 +240,9 @@ def main():
         mcp.close()
         print("\nMCP 测试全部通过。")
     finally:
+        if _mcp_ref[0] is not None and _mcp_ref[0].p.poll() is None:
+            try: _mcp_ref[0].close()
+            except Exception: pass
         shutil.rmtree(tmp, ignore_errors=True)
 
 

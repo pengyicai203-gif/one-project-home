@@ -153,6 +153,9 @@ def main():
         assert auto_proj.is_symlink() or (os.name=="nt" and bool(getattr(auto_proj.lstat(),"st_file_attributes",0)&0x400))
         assert (ws / "projects" / "自动桥接剧" / "素材.txt").exists()
         print("4. watch-tools 通过:新项目登记提示/不重复/auto-link 自动桥接")
+        for _link in (other, auto_proj):  # junction 先摘,防 rmtree 穿透
+            try: os.rmdir(_link)
+            except OSError: pass
 
     print("全部通过:test_tools")
 

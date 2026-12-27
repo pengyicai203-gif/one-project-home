@@ -16,8 +16,8 @@ class TestPlatformPackages(unittest.TestCase):
         dist = sorted((root / "dist").glob("one-project-home-*-*.zip"))
         cls.mac = [p for p in dist if p.name.endswith("-macos.zip")][-1]
         cls.win = [p for p in dist if p.name.endswith("-windows.zip")][-1]
-        cls.mac_names = zipfile.ZipFile(cls.mac).namelist()
-        cls.win_names = zipfile.ZipFile(cls.win).namelist()
+        with zipfile.ZipFile(cls.mac) as z: cls.mac_names = z.namelist()
+        with zipfile.ZipFile(cls.win) as z: cls.win_names = z.namelist()
 
     def test_platform_files_not_crossed(self):
         self.assertTrue(any(n.endswith("双击安装.command") for n in self.mac_names))
@@ -38,7 +38,7 @@ class TestPlatformPackages(unittest.TestCase):
     def test_unzip_smoke_both(self):
         for pkg in (self.mac, self.win):
             with tempfile.TemporaryDirectory() as td:
-                zipfile.ZipFile(pkg).extractall(td)
+                with zipfile.ZipFile(pkg) as z: z.extractall(td)
                 top = next(Path(td).iterdir())
                 r = subprocess.run([sys.executable, str(top / "awm.py"), "--version"],
                                    capture_output=True, text=True)

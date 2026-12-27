@@ -139,8 +139,8 @@ def main():
         blob2 = (Path(out2["out_dir"]) / "train.jsonl").read_text(encoding="utf-8") + \
             (Path(out2["out_dir"]) / "eval.jsonl").read_text(encoding="utf-8")
         assert "afu-剧情" not in blob2, blob2
-    ollama.shutdown()
-    lm.shutdown()
+    ollama.shutdown(); ollama.server_close()
+    lm.shutdown(); lm.server_close()
 
     # 探测不到:优雅提示安装建议,不崩溃(默认端点在测试环境未启动时)
     with tempfile.TemporaryDirectory() as td:

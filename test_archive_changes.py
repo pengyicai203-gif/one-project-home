@@ -75,10 +75,12 @@ def main():
         inc = json.loads(run("changes", str(root), "--since",
                              str(ch["next_since"]), "--json"))
         assert inc["count"] == 1 and "afu-新稿" in inc["changes"][0]["path"], inc
+        con.close()
         # undo 后清单清理、变化续记
         run("undo", str(root))
         con2 = awm.connect(root)
         assert awm.changes_data(con2, since=inc["next_since"])["count"] == 1
+        con2.close()
 
         # MCP recent_changes 增量模式
         import awm_mcp

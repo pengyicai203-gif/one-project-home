@@ -25,11 +25,11 @@ class RelayTest(unittest.TestCase):
         (dl / "demo-分镜稿.md").write_text("分镜 v1", encoding="utf-8")
         (dl / "backup-codes.txt").write_text("fake-secret-value", encoding="utf-8")
         awm.main(["ingest", str(self.root), str(dl)])
-        con = awm.connect(self.root)
-        self.fid = con.execute(
-            "SELECT id FROM files WHERE name='demo-分镜稿.md'").fetchone()["id"]
-        self.sid = con.execute(
-            "SELECT id FROM files WHERE sensitive=1").fetchone()["id"]
+        with awm.connect(self.root) as con:
+            self.fid = con.execute(
+                "SELECT id FROM files WHERE name='demo-分镜稿.md'").fetchone()["id"]
+            self.sid = con.execute(
+                "SELECT id FROM files WHERE sensitive=1").fetchone()["id"]
 
     def tearDown(self):
         self._td.cleanup()
@@ -69,32 +69,32 @@ class RelayTest(unittest.TestCase):
     def test_move_file_resolves_current_path_and_stale(self):
         r = self._create()
         self.assertTrue(r["ok"])
-        con = awm.connect(self.root)
-        old = con.execute("SELECT path FROM files WHERE id=?",
-                          (self.fid,)).fetchone()["path"]
-        src = self.root / old
-        dst = src.parent.parent / "成品" / "demo-分镜稿-定稿.md"
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        src.rename(dst)
-        awm.main(["sync", str(self.root)])
-        got = awm_ext.relay_show_data(self.root, relay_id=r["id"])
-        ref = got["file_refs"][0]
-        self.assertIn("定稿", ref["current_path"], ref)
-        self.assertTrue(ref["stale"])
-        # 人类可读输出:字段齐全 + stale 大白话提示含旧/当前路径,不暴露敏感名
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            awm.main(["relay-show", str(self.root), "--id", r["id"]])
-        text = buf.getvalue()
-        self.assertIn("待解决问题:配音未定", text)
-        self.assertIn("已做决策:用竖屏:抖音优先", text)
-        self.assertIn("检查结果:自检通过", text)
-        self.assertIn("已移动/旧版本提示", text)
-        self.assertIn("记录里的路径已过期,以当前路径为准", text)
-        self.assertIn("旧路径:", text)
-        self.assertIn("demo-分镜稿.md", text)
-        self.assertIn("demo-分镜稿-定稿.md", text)
-        self.assertNotIn("backup-codes", text)
+        with awm.connect(self.root) as con:
+            old = con.execute("SELECT path FROM files WHERE id=?",
+                              (self.fid,)).fetchone()["path"]
+            src = self.root / old
+            dst = src.parent.parent / "成品" / "demo-分镜稿-定稿.md"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            src.rename(dst)
+            awm.main(["sync", str(self.root)])
+            got = awm_ext.relay_show_data(self.root, relay_id=r["id"])
+            ref = got["file_refs"][0]
+            self.assertIn("定稿", ref["current_path"], ref)
+            self.assertTrue(ref["stale"])
+            # 人类可读输出:字段齐全 + stale 大白话提示含旧/当前路径,不暴露敏感名
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                awm.main(["relay-show", str(self.root), "--id", r["id"]])
+            text = buf.getvalue()
+            self.assertIn("待解决问题:配音未定", text)
+            self.assertIn("已做决策:用竖屏:抖音优先", text)
+            self.assertIn("检查结果:自检通过", text)
+            self.assertIn("已移动/旧版本提示", text)
+            self.assertIn("记录里的路径已过期,以当前路径为准", text)
+            self.assertIn("旧路径:", text)
+            self.assertIn("demo-分镜稿.md", text)
+            self.assertIn("demo-分镜稿-定稿.md", text)
+            self.assertNotIn("backup-codes", text)
 
     def test_conflict_correct_void_permissions(self):
         r1 = self._create()

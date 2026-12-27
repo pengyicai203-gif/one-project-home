@@ -185,7 +185,7 @@ def main():
         data = run_json("vision", root, "--file", img["id"])
         assert data["suggested_project"] is None, data
         assert data["rejected_project"] == "阿福" and "无证据" in data["gate_reason"], data
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
         # 单候选更严:只有一个项目时置信 0.8 不够;只命中单个泛关键词也不够
         import awm_ext
         one = [{"name": "阿福项目", "aliases": ["afu"], "keywords": ["福气", "麒麟"]}]
@@ -339,9 +339,10 @@ def main():
         assert (root / "projects" / "阿福" / "下载归档" / "a.txt").is_file()
         audit = api("/api/audit?limit=50")
         assert audit["total"] >= 3 and "import-apply-gui" in audit["by_action"], audit
-        page = urllib.request.urlopen(base + "/", timeout=10).read().decode()
+        with urllib.request.urlopen(base + "/", timeout=10) as _r:
+            page = _r.read().decode()
         assert "首次导入确认" in page and "审计一屏" in page
-        server.shutdown()
+        server.shutdown(); server.server_close()
 
         # 13) CLI 审计一屏 + 14) 英文文案
         data = run_json("audit-screen", root, "--limit", "20")

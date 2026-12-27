@@ -27,20 +27,20 @@ class StorageTest(unittest.TestCase):
         (dl / "demo-说明.md").write_text("说明", encoding="utf-8")
         (dl / "backup-codes.txt").write_text("fake-secret-value", encoding="utf-8")
         awm.main(["ingest", str(self.root), str(dl)])
-        con = awm.connect(self.root)
-        self.fid = con.execute(
-            "SELECT id FROM files WHERE name='demo-大素材.bin'").fetchone()["id"]
-        reg = awm_ext.storage_register_data(self.root, "移动硬盘", str(self.drive))
-        self.assertTrue(reg["ok"], reg)
-        self.device_id = reg["device"]["device_id"]
+        with awm.connect(self.root) as con:
+            self.fid = con.execute(
+                "SELECT id FROM files WHERE name='demo-大素材.bin'").fetchone()["id"]
+            reg = awm_ext.storage_register_data(self.root, "移动硬盘", str(self.drive))
+            self.assertTrue(reg["ok"], reg)
+            self.device_id = reg["device"]["device_id"]
 
     def tearDown(self):
         self._td.cleanup()
 
     def _local(self):
-        con = awm.connect(self.root)
-        row = con.execute("SELECT * FROM files WHERE id=?", (self.fid,)).fetchone()
-        return self.root / row["path"], row
+        with awm.connect(self.root) as con:
+            row = con.execute("SELECT * FROM files WHERE id=?", (self.fid,)).fetchone()
+            return self.root / row["path"], row
 
     def test_manual_preview_move_offline_pull_and_passport(self):
         preview = awm_ext.storage_move_preview_data(
@@ -115,46 +115,47 @@ class StorageTest(unittest.TestCase):
         self.assertFalse(failed["ok"], failed)
         self.assertTrue(local.is_file())
         self.assertFalse(dest.exists())
-        con = awm.connect(self.root); awm_ext.ensure_schema(con)
-        self.assertIsNone(con.execute(
-            "SELECT file_id FROM asset_locations WHERE file_id=?",
-            (self.fid,)).fetchone())
+        with awm.connect(self.root) as con:
+            awm_ext.ensure_schema(con)
+            self.assertIsNone(con.execute(
+                "SELECT file_id FROM asset_locations WHERE file_id=?",
+                (self.fid,)).fetchone())
 
     def test_auto_rule_move_pause_pull_undo(self):
-        con = awm.connect(self.root)
-        con.execute("UPDATE files SET updated=? WHERE id=?",
-                    (time.time() - 100 * 86400, self.fid)); con.commit()
-        cfg = awm_ext.storage_auto_config_data(
-            self.root, device="移动硬盘", idle_days=90, min_size_mb=0.001,
-            projects=["示例"], pull_idle_days=7)
-        self.assertTrue(cfg["ok"], cfg)
-        dry = awm_ext.storage_auto_run_data(self.root, dry_run=True)
-        self.assertEqual(dry["mode"], "dry-run")
-        local, _ = self._local(); self.assertTrue(local.is_file())
-        # 暂停不执行
-        awm_ext.storage_auto_pause_data(self.root, True)
-        paused = awm_ext.storage_auto_run_data(self.root)
-        self.assertEqual(paused["mode"], "paused"); self.assertTrue(local.is_file())
-        awm_ext.storage_auto_pause_data(self.root, False)
-        ran = awm_ext.storage_auto_run_data(self.root)
-        self.assertTrue(ran["ok"], ran); self.assertGreaterEqual(ran["moved"], 1)
-        self.assertFalse(local.exists())
-        # 撤销自动批次
-        undone = awm_ext.storage_undo_data(self.root)
-        self.assertTrue(undone["ok"], undone); self.assertTrue(local.is_file())
-        # 再次自动移出后,设为自动拉回项目并执行
-        con = awm.connect(self.root)
-        con.execute("UPDATE files SET updated=? WHERE id=?",
-                    (time.time() - 100 * 86400, self.fid)); con.commit()
-        awm_ext.storage_auto_run_data(self.root)
-        self.assertFalse(local.exists())
-        awm_ext.storage_auto_config_data(
-            self.root, device="移动硬盘", pull_projects=["示例"])
-        ran2 = awm_ext.storage_auto_run_data(self.root)
-        self.assertTrue(ran2["ok"], ran2); self.assertGreaterEqual(ran2["pulled"], 1)
-        self.assertTrue(local.is_file())
-        # 敏感文件从未被移动到外接盘
-        self.assertEqual(list(self.drive.rglob("backup-codes.txt")), [])
+        with awm.connect(self.root) as con:
+            con.execute("UPDATE files SET updated=? WHERE id=?",
+                        (time.time() - 100 * 86400, self.fid)); con.commit()
+            cfg = awm_ext.storage_auto_config_data(
+                self.root, device="移动硬盘", idle_days=90, min_size_mb=0.001,
+                projects=["示例"], pull_idle_days=7)
+            self.assertTrue(cfg["ok"], cfg)
+            dry = awm_ext.storage_auto_run_data(self.root, dry_run=True)
+            self.assertEqual(dry["mode"], "dry-run")
+            local, _ = self._local(); self.assertTrue(local.is_file())
+            # 暂停不执行
+            awm_ext.storage_auto_pause_data(self.root, True)
+            paused = awm_ext.storage_auto_run_data(self.root)
+            self.assertEqual(paused["mode"], "paused"); self.assertTrue(local.is_file())
+            awm_ext.storage_auto_pause_data(self.root, False)
+            ran = awm_ext.storage_auto_run_data(self.root)
+            self.assertTrue(ran["ok"], ran); self.assertGreaterEqual(ran["moved"], 1)
+            self.assertFalse(local.exists())
+            # 撤销自动批次
+            undone = awm_ext.storage_undo_data(self.root)
+            self.assertTrue(undone["ok"], undone); self.assertTrue(local.is_file())
+            # 再次自动移出后,设为自动拉回项目并执行
+            with awm.connect(self.root) as con:
+                con.execute("UPDATE files SET updated=? WHERE id=?",
+                            (time.time() - 100 * 86400, self.fid)); con.commit()
+                awm_ext.storage_auto_run_data(self.root)
+                self.assertFalse(local.exists())
+                awm_ext.storage_auto_config_data(
+                    self.root, device="移动硬盘", pull_projects=["示例"])
+                ran2 = awm_ext.storage_auto_run_data(self.root)
+                self.assertTrue(ran2["ok"], ran2); self.assertGreaterEqual(ran2["pulled"], 1)
+                self.assertTrue(local.is_file())
+                # 敏感文件从未被移动到外接盘
+                self.assertEqual(list(self.drive.rglob("backup-codes.txt")), [])
 
     def test_auto_offline_stops_without_delete(self):
         awm_ext.storage_auto_config_data(

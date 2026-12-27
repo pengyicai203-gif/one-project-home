@@ -26,15 +26,15 @@ class PassportTest(unittest.TestCase):
         (dl / "demo-分镜稿.md").write_text("分镜 v1", encoding="utf-8")
         (dl / "backup-codes.txt").write_text("fake-secret-value", encoding="utf-8")
         awm.main(["ingest", str(self.root), str(dl)])
-        con = awm.connect(self.root)
-        self.fid = con.execute(
-            "SELECT id FROM files WHERE name='demo-分镜稿.md'").fetchone()["id"]
-        self.pid = con.execute(
-            "SELECT id FROM projects WHERE name='示例'").fetchone()["id"]
-        awm_ext.relay_create_data(
-            self.root, "demo", task_id="task-1", goal="做完分镜",
-            progress="初稿", next_steps="出预览", decisions=["用竖屏"],
-            file_ids=[self.fid], source_tool="tool-a", to_tool="tool-b")
+        with awm.connect(self.root) as con:
+            self.fid = con.execute(
+                "SELECT id FROM files WHERE name='demo-分镜稿.md'").fetchone()["id"]
+            self.pid = con.execute(
+                "SELECT id FROM projects WHERE name='示例'").fetchone()["id"]
+            awm_ext.relay_create_data(
+                self.root, "demo", task_id="task-1", goal="做完分镜",
+                progress="初稿", next_steps="出预览", decisions=["用竖屏"],
+                file_ids=[self.fid], source_tool="tool-a", to_tool="tool-b")
 
     def tearDown(self):
         self._td.cleanup()
@@ -69,9 +69,9 @@ class PassportTest(unittest.TestCase):
         self.assertTrue(v["ok"], v)
         # sync 不把 .oph/project.json 当普通资产登记
         awm.main(["sync", str(self.root)])
-        con = awm.connect(self.root)
-        self.assertIsNone(con.execute(
-            "SELECT id FROM files WHERE path LIKE '%/.oph/%'").fetchone())
+        with awm.connect(self.root) as con:
+            self.assertIsNone(con.execute(
+                "SELECT id FROM files WHERE path LIKE '%/.oph/%'").fetchone())
 
     def test_two_environment_import_restores_mapping(self):
         r = self._export()
@@ -89,25 +89,25 @@ class PassportTest(unittest.TestCase):
         # 默认导入只预览不应用
         no_confirm = awm_ext.passport_import_data(root_b, r["path"])
         self.assertEqual(no_confirm["mode"], "preview")
-        con_b = awm.connect(root_b)
-        self.assertIsNone(con_b.execute(
-            "SELECT id FROM projects WHERE name='示例'").fetchone())
-        applied = awm_ext.passport_import_data(root_b, r["path"], confirm=True)
-        self.assertTrue(applied["ok"], applied)
-        self.assertEqual(applied["project_id"], self.pid)
-        self.assertTrue(Path(applied["backup"]).is_file())
-        row = con_b.execute("SELECT * FROM files WHERE id=?",
-                            (self.fid,)).fetchone()
-        self.assertIsNotNone(row)
-        self.assertTrue((root_b / row["path"]).is_file())
-        relay = awm_ext.relay_show_data(root_b, project="示例", task_id="task-1")
-        self.assertTrue(relay["ok"], relay)
-        self.assertEqual(relay["decisions"], ["用竖屏"])
-        # MCP 只读预览
-        tools = awm_mcp.Tools(root_b)
-        mp = tools.passport_preview({"project": "示例"})
-        self.assertEqual(mp["assets_present"], 1)
-        self.assertTrue(awm_mcp.tool_annotations("passport_preview")["readOnlyHint"])
+        with awm.connect(root_b) as con_b:
+            self.assertIsNone(con_b.execute(
+                "SELECT id FROM projects WHERE name='示例'").fetchone())
+            applied = awm_ext.passport_import_data(root_b, r["path"], confirm=True)
+            self.assertTrue(applied["ok"], applied)
+            self.assertEqual(applied["project_id"], self.pid)
+            self.assertTrue(Path(applied["backup"]).is_file())
+            row = con_b.execute("SELECT * FROM files WHERE id=?",
+                                (self.fid,)).fetchone()
+            self.assertIsNotNone(row)
+            self.assertTrue((root_b / row["path"]).is_file())
+            relay = awm_ext.relay_show_data(root_b, project="示例", task_id="task-1")
+            self.assertTrue(relay["ok"], relay)
+            self.assertEqual(relay["decisions"], ["用竖屏"])
+            # MCP 只读预览
+            tools = awm_mcp.Tools(root_b)
+            mp = tools.passport_preview({"project": "示例"})
+            self.assertEqual(mp["assets_present"], 1)
+            self.assertTrue(awm_mcp.tool_annotations("passport_preview")["readOnlyHint"])
 
     def test_missing_asset_registered_then_sync_recovers(self):
         r = self._export()
@@ -125,10 +125,10 @@ class PassportTest(unittest.TestCase):
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
         awm.main(["sync", str(root_b)])
-        con_b = awm.connect(root_b)
-        row = con_b.execute("SELECT * FROM files WHERE id=?",
-                            (self.fid,)).fetchone()
-        self.assertNotEqual(row["status"], "丢失")
+        with awm.connect(root_b) as con_b:
+            row = con_b.execute("SELECT * FROM files WHERE id=?",
+                                (self.fid,)).fetchone()
+            self.assertNotEqual(row["status"], "丢失")
 
     def test_conflict_and_hash_mismatch_refuse_overwrite(self):
         r = self._export()

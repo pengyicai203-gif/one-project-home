@@ -90,36 +90,36 @@ def _compact(root, con, row):
 
 def tag_add_data(root, ref, tag):
     root = Path(root)
-    con = awm.connect(root)
-    ensure_schema(con)
-    row = _file_or_raise(root, con, ref)
-    code, zh, en = normalize_tag(tag)
-    con.execute(
-        "INSERT INTO file_tags(file_id,tag_code,tag_zh,tag_en,source,created)"
-        " VALUES(?,?,?,?, 'manual',?)"
-        " ON CONFLICT(file_id,tag_code) DO UPDATE SET source='manual',"
-        " tag_zh=excluded.tag_zh, tag_en=excluded.tag_en",
-        (row["id"], code, zh, en, time.time()))
-    con.commit()
-    return {"ok": True, "file": _compact(root, con, row),
-            "note": f"已打标签「{zh} / {en}」。"}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        row = _file_or_raise(root, con, ref)
+        code, zh, en = normalize_tag(tag)
+        con.execute(
+            "INSERT INTO file_tags(file_id,tag_code,tag_zh,tag_en,source,created)"
+            " VALUES(?,?,?,?, 'manual',?)"
+            " ON CONFLICT(file_id,tag_code) DO UPDATE SET source='manual',"
+            " tag_zh=excluded.tag_zh, tag_en=excluded.tag_en",
+            (row["id"], code, zh, en, time.time()))
+        con.commit()
+        return {"ok": True, "file": _compact(root, con, row),
+                "note": f"已打标签「{zh} / {en}」。"}
 
 
 def tag_remove_data(root, ref, tag):
     root = Path(root)
-    con = awm.connect(root)
-    ensure_schema(con)
-    row = _file_or_raise(root, con, ref)
-    code, zh, en = normalize_tag(tag)
-    cur = con.execute(
-        "DELETE FROM file_tags WHERE file_id=? AND tag_code=? AND source='manual'",
-        (row["id"], code))
-    con.commit()
-    if cur.rowcount != 1:
-        return {"ok": False,
-                "error": f"没有手动标签「{zh}」(自动标签由 tag-auto 管理)"}
-    return {"ok": True, "file": _compact(root, con, row),
-            "note": f"已去掉标签「{zh}」。"}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        row = _file_or_raise(root, con, ref)
+        code, zh, en = normalize_tag(tag)
+        cur = con.execute(
+            "DELETE FROM file_tags WHERE file_id=? AND tag_code=? AND source='manual'",
+            (row["id"], code))
+        con.commit()
+        if cur.rowcount != 1:
+            return {"ok": False,
+                    "error": f"没有手动标签「{zh}」(自动标签由 tag-auto 管理)"}
+        return {"ok": True, "file": _compact(root, con, row),
+                "note": f"已去掉标签「{zh}」。"}
 
 
 def _auto_tags_for(row):
@@ -145,120 +145,120 @@ def _auto_tags_for(row):
 def tag_auto_data(root, project=""):
     """刷新自动标签:先清旧自动标签再按规则重打,手动标签不动。"""
     root = Path(root)
-    con = awm.connect(root)
-    ensure_schema(con)
-    sql = ("SELECT * FROM files WHERE sensitive=0"
-           " AND status NOT IN ('丢失','重复')")
-    params = []
-    if project:
-        sql += " AND project=?"
-        params.append(project)
-    rows = [r for r in con.execute(sql, params)
-            if not awm.blocked_file_row(root, r)]
-    # 增量刷新:与现有自动标签比对,只写变化的文件。
-    # 旧版每轮全删全插,定时自动跑时万级文件反复写库(压力测试实测)。
-    existing = {}
-    for t in con.execute(
-            "SELECT file_id,tag_code,tag_zh,tag_en FROM file_tags"
-            " WHERE source='auto'"):
-        existing.setdefault(t["file_id"], set()).add(
-            (t["tag_code"], t["tag_zh"], t["tag_en"]))
-    now = time.time()
-    to_delete, to_insert, added = [], [], 0
-    for r in rows:
-        want = set(_auto_tags_for(r))
-        added += len(want)
-        if existing.get(r["id"], set()) == want:
-            continue
-        to_delete.append((r["id"],))
-        to_insert += [(r["id"], c, zh, en, now) for c, zh, en in want]
-    if to_delete:
-        con.executemany(
-            "DELETE FROM file_tags WHERE source='auto' AND file_id=?",
-            to_delete)
-    if to_insert:
-        con.executemany(
-            "INSERT OR IGNORE INTO file_tags"
-            "(file_id,tag_code,tag_zh,tag_en,source,created)"
-            " VALUES(?,?,?,?, 'auto',?)", to_insert)
-    con.commit()
-    return {"ok": True, "files": len(rows), "auto_tags": added,
-            "note": "自动标签已按类型/用途/项目/成品刷新;手动标签未动。"}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        sql = ("SELECT * FROM files WHERE sensitive=0"
+               " AND status NOT IN ('丢失','重复')")
+        params = []
+        if project:
+            sql += " AND project=?"
+            params.append(project)
+        rows = [r for r in con.execute(sql, params)
+                if not awm.blocked_file_row(root, r)]
+        # 增量刷新:与现有自动标签比对,只写变化的文件。
+        # 旧版每轮全删全插,定时自动跑时万级文件反复写库(压力测试实测)。
+        existing = {}
+        for t in con.execute(
+                "SELECT file_id,tag_code,tag_zh,tag_en FROM file_tags"
+                " WHERE source='auto'"):
+            existing.setdefault(t["file_id"], set()).add(
+                (t["tag_code"], t["tag_zh"], t["tag_en"]))
+        now = time.time()
+        to_delete, to_insert, added = [], [], 0
+        for r in rows:
+            want = set(_auto_tags_for(r))
+            added += len(want)
+            if existing.get(r["id"], set()) == want:
+                continue
+            to_delete.append((r["id"],))
+            to_insert += [(r["id"], c, zh, en, now) for c, zh, en in want]
+        if to_delete:
+            con.executemany(
+                "DELETE FROM file_tags WHERE source='auto' AND file_id=?",
+                to_delete)
+        if to_insert:
+            con.executemany(
+                "INSERT OR IGNORE INTO file_tags"
+                "(file_id,tag_code,tag_zh,tag_en,source,created)"
+                " VALUES(?,?,?,?, 'auto',?)", to_insert)
+        con.commit()
+        return {"ok": True, "files": len(rows), "auto_tags": added,
+                "note": "自动标签已按类型/用途/项目/成品刷新;手动标签未动。"}
 
 
 def favorite_data(root, ref, on=True, note=""):
     root = Path(root)
-    con = awm.connect(root)
-    ensure_schema(con)
-    row = _file_or_raise(root, con, ref)
-    if on:
-        con.execute(
-            "INSERT INTO favorites(file_id,note,created) VALUES(?,?,?)"
-            " ON CONFLICT(file_id) DO UPDATE SET note=excluded.note",
-            (row["id"], str(note or "")[:200], time.time()))
-    else:
-        con.execute("DELETE FROM favorites WHERE file_id=?", (row["id"],))
-    con.commit()
-    return {"ok": True, "file": _compact(root, con, row),
-            "note": "已收藏。" if on else "已取消收藏。"}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        row = _file_or_raise(root, con, ref)
+        if on:
+            con.execute(
+                "INSERT INTO favorites(file_id,note,created) VALUES(?,?,?)"
+                " ON CONFLICT(file_id) DO UPDATE SET note=excluded.note",
+                (row["id"], str(note or "")[:200], time.time()))
+        else:
+            con.execute("DELETE FROM favorites WHERE file_id=?", (row["id"],))
+        con.commit()
+        return {"ok": True, "file": _compact(root, con, row),
+                "note": "已收藏。" if on else "已取消收藏。"}
 
 
 def favorites_data(root, limit=50):
     root = Path(root)
-    con = awm.connect(root)
-    ensure_schema(con)
-    rows = [r for r in con.execute(
-        "SELECT f.* FROM favorites v JOIN files f ON f.id=v.file_id"
-        " WHERE f.sensitive=0 AND f.status!='丢失'"
-        " ORDER BY v.created DESC LIMIT ?",
-        (max(1, min(int(limit or 50), 200)),))
-        if not awm.blocked_file_row(root, r)]
-    return {"ok": True, "count": len(rows),
-            "files": [_compact(root, con, r) for r in rows]}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        rows = [r for r in con.execute(
+            "SELECT f.* FROM favorites v JOIN files f ON f.id=v.file_id"
+            " WHERE f.sensitive=0 AND f.status!='丢失'"
+            " ORDER BY v.created DESC LIMIT ?",
+            (max(1, min(int(limit or 50), 200)),))
+            if not awm.blocked_file_row(root, r)]
+        return {"ok": True, "count": len(rows),
+                "files": [_compact(root, con, r) for r in rows]}
 
 
 def tag_list_data(root):
     root = Path(root)
-    con = awm.connect(root)
-    ensure_schema(con)
-    tags = [{"code": r["tag_code"], "zh": r["tag_zh"], "en": r["tag_en"],
-             "source": r["source"], "files": r["c"]} for r in con.execute(
-        "SELECT t.tag_code,t.tag_zh,t.tag_en,t.source,COUNT(*) c"
-        " FROM file_tags t JOIN files f ON f.id=t.file_id"
-        " WHERE f.sensitive=0 AND f.status NOT IN ('丢失','重复')"
-        " GROUP BY t.tag_code,t.source ORDER BY c DESC")]
-    fav = con.execute(
-        "SELECT COUNT(*) c FROM favorites v JOIN files f ON f.id=v.file_id"
-        " WHERE f.sensitive=0").fetchone()["c"]
-    return {"ok": True, "tags": tags, "favorites": fav}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        tags = [{"code": r["tag_code"], "zh": r["tag_zh"], "en": r["tag_en"],
+                 "source": r["source"], "files": r["c"]} for r in con.execute(
+            "SELECT t.tag_code,t.tag_zh,t.tag_en,t.source,COUNT(*) c"
+            " FROM file_tags t JOIN files f ON f.id=t.file_id"
+            " WHERE f.sensitive=0 AND f.status NOT IN ('丢失','重复')"
+            " GROUP BY t.tag_code,t.source ORDER BY c DESC")]
+        fav = con.execute(
+            "SELECT COUNT(*) c FROM favorites v JOIN files f ON f.id=v.file_id"
+            " WHERE f.sensitive=0").fetchone()["c"]
+        return {"ok": True, "tags": tags, "favorites": fav}
 
 
 def tag_search_data(root, keyword="", favorites_only=False, limit=20):
     """按标签(中/英/代码)/文件名/项目查;可只看收藏。"""
     root = Path(root)
-    con = awm.connect(root)
-    ensure_schema(con)
-    kw = str(keyword or "").strip()
-    code = _ALIAS.get(kw.lower(), "")
-    sql = ("SELECT DISTINCT f.* FROM files f"
-           " LEFT JOIN file_tags t ON t.file_id=f.id"
-           " LEFT JOIN favorites v ON v.file_id=f.id"
-           " WHERE f.sensitive=0 AND f.status NOT IN ('丢失','重复')")
-    params = []
-    if favorites_only:
-        sql += " AND v.file_id IS NOT NULL"
-    if kw:
-        like = f"%{kw}%"
-        sql += (" AND (t.tag_code=? OR t.tag_zh LIKE ? OR t.tag_en LIKE ?"
-                " OR f.name LIKE ? OR f.project LIKE ?)")
-        params += [code or kw.lower(), like, like, like, like]
-    sql += " ORDER BY (v.file_id IS NOT NULL) DESC, f.updated DESC LIMIT ?"
-    params.append(max(1, min(int(limit or 20), 100)) * 5)
-    rows = [r for r in con.execute(sql, params)
-            if not awm.blocked_file_row(root, r)]
-    rows = rows[:max(1, min(int(limit or 20), 100))]
-    return {"ok": True, "keyword": kw, "count": len(rows),
-            "files": [_compact(root, con, r) for r in rows]}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        kw = str(keyword or "").strip()
+        code = _ALIAS.get(kw.lower(), "")
+        sql = ("SELECT DISTINCT f.* FROM files f"
+               " LEFT JOIN file_tags t ON t.file_id=f.id"
+               " LEFT JOIN favorites v ON v.file_id=f.id"
+               " WHERE f.sensitive=0 AND f.status NOT IN ('丢失','重复')")
+        params = []
+        if favorites_only:
+            sql += " AND v.file_id IS NOT NULL"
+        if kw:
+            like = f"%{kw}%"
+            sql += (" AND (t.tag_code=? OR t.tag_zh LIKE ? OR t.tag_en LIKE ?"
+                    " OR f.name LIKE ? OR f.project LIKE ?)")
+            params += [code or kw.lower(), like, like, like, like]
+        sql += " ORDER BY (v.file_id IS NOT NULL) DESC, f.updated DESC LIMIT ?"
+        params.append(max(1, min(int(limit or 20), 100)) * 5)
+        rows = [r for r in con.execute(sql, params)
+                if not awm.blocked_file_row(root, r)]
+        rows = rows[:max(1, min(int(limit or 20), 100))]
+        return {"ok": True, "keyword": kw, "count": len(rows),
+                "files": [_compact(root, con, r) for r in rows]}
 
 
 def register_tags(sub, add):

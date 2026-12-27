@@ -49,17 +49,17 @@ class RecursiveIngestTest(unittest.TestCase):
         self.assertEqual(self.counts.get("归档"), 16, self.counts)
         self.assertEqual(self.counts.get("敏感"), 1, self.counts)
         self.assertGreaterEqual(self.counts.get("跳过", 0), 4, self.counts)
-        con = awm.connect(self.root)
-        rows = con.execute(
-            "SELECT path FROM files WHERE project='示例' AND sensitive=0").fetchall()
-        self.assertEqual(len(rows), 16)
-        paths = {r["path"] for r in rows}
-        self.assertTrue(any("src/core/deep/demo-leaf.md" in p for p in paths), paths)
-        # staging 只剩跳过的缓存文件,普通文件无静默残留
-        left = [str(p.relative_to(self.staging)) for p in self.staging.rglob("*")
-                if p.is_file()]
-        self.assertTrue(all(any(s in p for s in (".git", "node_modules",
-                        "__pycache__", ".oph")) for p in left), left)
+        with awm.connect(self.root) as con:
+            rows = con.execute(
+                "SELECT path FROM files WHERE project='示例' AND sensitive=0").fetchall()
+            self.assertEqual(len(rows), 16)
+            paths = {r["path"] for r in rows}
+            self.assertTrue(any("src/core/deep/demo-leaf.md" in p for p in paths), paths)
+            # staging 只剩跳过的缓存文件,普通文件无静默残留
+            left = [str(p.relative_to(self.staging)) for p in self.staging.rglob("*")
+                    if p.is_file()]
+            self.assertTrue(all(any(s in p for s in (".git", "node_modules",
+                            "__pycache__", ".oph")) for p in left), left)
 
     def test_passport_complete_and_migration_restores_ids(self):
         r = awm_ext.passport_export_data(self.root, "demo", tools=["cursor"])
@@ -82,10 +82,10 @@ class RecursiveIngestTest(unittest.TestCase):
         imp = awm_ext.passport_import_data(
             root_b, dest / ".oph" / "project.json", confirm=True)
         self.assertTrue(imp["ok"], imp)
-        con = awm.connect(root_b)
-        ids_b = {row["id"] for row in con.execute(
-            "SELECT id FROM files WHERE sensitive=0").fetchall()}
-        self.assertEqual(ids_a, ids_b)
+        with awm.connect(root_b) as con:
+            ids_b = {row["id"] for row in con.execute(
+                "SELECT id FROM files WHERE sensitive=0").fetchall()}
+            self.assertEqual(ids_a, ids_b)
 
 
 if __name__ == "__main__":

@@ -86,7 +86,7 @@ class ContextTest(unittest.TestCase):
                 d = json.loads(r.read())
             self.assertIn("目标", d["summary"])
         finally:
-            server.shutdown()
+            server.shutdown(); server.server_close()
         self.assertEqual(awm.main(["context", str(self.root),
                                    "--project", "演示项目"]), 0)
 

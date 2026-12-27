@@ -140,7 +140,7 @@ class SnapshotTest(unittest.TestCase):
                     {"project": "演示项目", "snapshot": sid})
             self.assertEqual(cm.exception.code, 400)
         finally:
-            server.shutdown()
+            server.shutdown(); server.server_close()
         self.assertEqual(awm.main(["snapshot-list", str(self.root)]), 0)
         self.assertEqual(awm.main(["snapshot-create", str(self.root),
                                    "--project", "演示项目"]), 0)

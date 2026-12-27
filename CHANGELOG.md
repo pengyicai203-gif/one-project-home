@@ -7,6 +7,23 @@
 
 ## 未发布
 
+- 修 CI#31 Windows 20 失败共同根因:sqlite 连接未关闭且
+  awm_ext._SCHEMA_DONE 全局列表保引用,连接永不释放占 index.db
+  (WinError 32 临时目录删不掉)。connect 返回 ClosingConnection
+  (with 退出即关、回收兜底),全仓连接改 with 上下文,
+  _SCHEMA_DONE 改 WeakSet;回滚覆盖 index.db 前先关连接;
+  Windows junction(reparse 点)遍历一并跳过;native host manifest
+  Windows 不再写仓库目录、测试不写真实注册表;CI 加超时与
+  压力套件守卫,压力套件补 junction 攻击与逐链判定。
+
+- 新增暴力/攻防/性能套件 test_stress_attack.py(三系统 CI 全量循环内跑,
+  默认 3000 文件,workflow_dispatch 可设 10000):模糊输入/SQL 注入形态/
+  路径穿越变体/符号链接攻击/敏感泄露(CLI+MCP 出口)/8 路并发归档搜索/
+  万级性能基准(归档/搜索/同步/快照)/归档中途杀进程中断恢复。
+  实测发现并修复:归档整批才提交索引,中途被杀已移动文件成孤儿丢登记;
+  改逐文件提交+每批次独立意图日志(敏感不入日志),下次 ingest 对账
+  补登记;并发批次日志互不干扰(pid 存活不碰,INSERT OR IGNORE 防竞态)。
+
 - 修 CI#29 三系统失败(Windows 22/28、macOS 10/28、Ubuntu 全过):
   根因路径 resolve 形式不一致(macOS /var→/private/var、Windows 8.3
   短名),已 resolve 的 dest 对未 resolve 的 root 做 relative_to 必炸;

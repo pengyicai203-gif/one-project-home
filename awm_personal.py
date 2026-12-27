@@ -334,7 +334,7 @@ def _scan_roots(roots, max_depth, max_files, workspace_root):
                     stats["truncated"] = True
                     return files, stats
                 low = p.name.lower()
-                if p.is_dir() and not p.is_symlink():
+                if p.is_dir() and not awm.is_link_path(p):
                     if (low in SYSTEM_DIRS or low in
                             {s.lower() for s in SKIP_DIRS} or
                             p.name.startswith(".") or
@@ -348,7 +348,7 @@ def _scan_roots(roots, max_depth, max_files, workspace_root):
                         stack.append((p, depth + 1))
                     else:
                         stats["skipped_dirs"] += 1
-                elif p.is_file() or p.is_symlink():
+                elif p.is_file() or awm.is_link_path(p):
                     if p.name.startswith(".") and not low.endswith(".icloud"):
                         continue
                     key = str(p)
@@ -388,134 +388,134 @@ def _roots_for(cfg, source=""):
 
 
 def _plan(root: Path, src=None, roots=None):
-    con = awm.connect(root)
-    cfg = _config(con)
-    if roots is None:
-        roots = [("custom", Path(src).expanduser())] if src else \
-            _roots_for(cfg)
-    files, scan_stats = _scan_roots(roots, cfg["max_depth"],
-                                    cfg["max_files"], root)
-    lang = _lang(cfg, [p.name for p in files])
-    items, skipped = [], []
-    known_hashes = {r["hash"] for r in
-                    con.execute("SELECT hash FROM personal_files")}
-    for p in files:
-        if p.is_symlink():
-            skipped.append({"name": p.name,
-                            "reason": "符号链接,跳过不跟随不移动"})
-            continue
-        if p.suffix.lower() in SHORTCUT_SUFFIXES:
-            skipped.append({"name": p.name,
-                            "reason": "快捷方式/别名,跳过不移动"})
-            continue
-        if is_cloud_placeholder(p):
-            skipped.append({"name": p.name,
-                            "reason": "iCloud/OneDrive 占位文件,未下载,"
-                                      "跳过不强拉"})
-            continue
-        if awm.is_sensitive(p):
-            skipped.append({"name": p.name, "reason": "敏感文件名,跳过不移动"})
-            continue
-        type_code = EXT_TYPE.get(p.suffix.lower(), "other")
-        purpose = _purpose(p.name)
-        period = _period(p)
-        project = _project_of(con, p.name)
-        li = 0 if lang == "zh" else 1
-        dest_dir = (root / ROOT_NAME[lang] / TYPES[type_code][li] /
-                    PURPOSES[purpose][li] / period)
-        if project:
-            dest_dir = dest_dir / project
-        dest_name = sanitize_filename(p.name)
-        dest = dest_dir / dest_name
-        # 哈希缓存:重复文件留在源目录时,定时自动每轮不再重算哈希
-        _st = p.stat()
-        _seen = con.execute(
-            "SELECT hash FROM personal_seen WHERE path=? AND size=?"
-            " AND mtime=?", (str(p), _st.st_size, _st.st_mtime)).fetchone()
-        if _seen:
-            h = _seen["hash"]
-        else:
-            h = _sha(p)
-            con.execute(
-                "INSERT OR REPLACE INTO personal_seen VALUES(?,?,?,?)",
-                (str(p), _st.st_size, _st.st_mtime, h))
-        action = "duplicate" if h in known_hashes else "move"
-        if action == "move":
-            known_hashes.add(h)  # 同批相同内容也算重复,否则索引按哈希互相覆盖
-        if dest.exists() and action == "move":
-            try:
-                if _sha(dest) == h:
-                    action = "duplicate"
-            except OSError:
-                pass
-        items.append({
-            "name": p.name, "from": str(p), "to": str(dest),
-            "type_code": type_code, "purpose_code": purpose,
-            "period": period, "project": project, "hash": h,
-            "size": p.stat().st_size, "action": action,
-            "dest_name": dest_name,
-            "renamed": dest_name != p.name,
-            "aliases": sorted(set(_aliases(p.name, type_code, purpose,
-                                           project) + [p.name, dest_name])),
-            "folder_zh": "/".join([ROOT_NAME["zh"], TYPES[type_code][0],
-                                   PURPOSES[purpose][0], period]),
-            "folder_en": "/".join([ROOT_NAME["en"], TYPES[type_code][1],
-                                   PURPOSES[purpose][1], period]),
-        })
-    con.commit()  # 哈希缓存落盘并释放写锁,否则调用方写入被锁
-    return cfg, lang, items, skipped, scan_stats
+    with awm.connect(root) as con:
+        cfg = _config(con)
+        if roots is None:
+            roots = [("custom", Path(src).expanduser())] if src else \
+                _roots_for(cfg)
+        files, scan_stats = _scan_roots(roots, cfg["max_depth"],
+                                        cfg["max_files"], root)
+        lang = _lang(cfg, [p.name for p in files])
+        items, skipped = [], []
+        known_hashes = {r["hash"] for r in
+                        con.execute("SELECT hash FROM personal_files")}
+        for p in files:
+            if awm.is_link_path(p):
+                skipped.append({"name": p.name,
+                                "reason": "符号链接,跳过不跟随不移动"})
+                continue
+            if p.suffix.lower() in SHORTCUT_SUFFIXES:
+                skipped.append({"name": p.name,
+                                "reason": "快捷方式/别名,跳过不移动"})
+                continue
+            if is_cloud_placeholder(p):
+                skipped.append({"name": p.name,
+                                "reason": "iCloud/OneDrive 占位文件,未下载,"
+                                          "跳过不强拉"})
+                continue
+            if awm.is_sensitive(p):
+                skipped.append({"name": p.name, "reason": "敏感文件名,跳过不移动"})
+                continue
+            type_code = EXT_TYPE.get(p.suffix.lower(), "other")
+            purpose = _purpose(p.name)
+            period = _period(p)
+            project = _project_of(con, p.name)
+            li = 0 if lang == "zh" else 1
+            dest_dir = (root / ROOT_NAME[lang] / TYPES[type_code][li] /
+                        PURPOSES[purpose][li] / period)
+            if project:
+                dest_dir = dest_dir / project
+            dest_name = sanitize_filename(p.name)
+            dest = dest_dir / dest_name
+            # 哈希缓存:重复文件留在源目录时,定时自动每轮不再重算哈希
+            _st = p.stat()
+            _seen = con.execute(
+                "SELECT hash FROM personal_seen WHERE path=? AND size=?"
+                " AND mtime=?", (str(p), _st.st_size, _st.st_mtime)).fetchone()
+            if _seen:
+                h = _seen["hash"]
+            else:
+                h = _sha(p)
+                con.execute(
+                    "INSERT OR REPLACE INTO personal_seen VALUES(?,?,?,?)",
+                    (str(p), _st.st_size, _st.st_mtime, h))
+            action = "duplicate" if h in known_hashes else "move"
+            if action == "move":
+                known_hashes.add(h)  # 同批相同内容也算重复,否则索引按哈希互相覆盖
+            if dest.exists() and action == "move":
+                try:
+                    if _sha(dest) == h:
+                        action = "duplicate"
+                except OSError:
+                    pass
+            items.append({
+                "name": p.name, "from": str(p), "to": str(dest),
+                "type_code": type_code, "purpose_code": purpose,
+                "period": period, "project": project, "hash": h,
+                "size": p.stat().st_size, "action": action,
+                "dest_name": dest_name,
+                "renamed": dest_name != p.name,
+                "aliases": sorted(set(_aliases(p.name, type_code, purpose,
+                                               project) + [p.name, dest_name])),
+                "folder_zh": "/".join([ROOT_NAME["zh"], TYPES[type_code][0],
+                                       PURPOSES[purpose][0], period]),
+                "folder_en": "/".join([ROOT_NAME["en"], TYPES[type_code][1],
+                                       PURPOSES[purpose][1], period]),
+            })
+        con.commit()  # 哈希缓存落盘并释放写锁,否则调用方写入被锁
+        return cfg, lang, items, skipped, scan_stats
 
 
 def personal_config_data(root, language="", source="", auto=None,
                          scopes=None, sources=None, max_depth=None,
                          max_files=None, authorize_disk=None):
-    con = awm.connect(root)
-    cfg = _config(con)
-    if language:
-        if language not in ("auto", "zh", "en"):
-            raise ValueError("language 只能 auto/zh/en")
-        cfg["language"] = language
-    if source:
-        cfg["source"] = str(Path(source).expanduser())
-    if sources is not None:
-        cfg["sources"] = [str(Path(s).expanduser()) for s in sources if s]
-    if scopes is not None:
-        bad = [s for s in scopes if s not in SCOPES]
-        if bad:
-            raise ValueError(f"未知范围:{bad},可选 {list(SCOPES)}")
-        cfg["scopes"] = list(scopes)
-    if max_depth is not None:
-        cfg["max_depth"] = max(0, int(max_depth))
-    if max_files is not None:
-        cfg["max_files"] = max(1, int(max_files))
-    if authorize_disk is not None:
-        cfg["disk_authorized"] = bool(authorize_disk)
-    if "disk" in cfg["scopes"] and not cfg["disk_authorized"]:
-        raise ValueError("整盘扫描须用户明确授权:先确认范围再加 "
-                         "--authorize-disk,并用 --source 指定盘根目录")
-    if auto is not None:
-        cfg["auto"] = bool(auto)
-    con.execute("UPDATE personal_config SET language=?,source=?,auto=?,"
-                "sources=?,scopes=?,max_depth=?,max_files=?,"
-                "disk_authorized=?,updated=? WHERE id=1",
-                (cfg["language"], cfg["source"], int(cfg["auto"]),
-                 json.dumps(cfg["sources"], ensure_ascii=False),
-                 json.dumps(cfg["scopes"], ensure_ascii=False),
-                 cfg["max_depth"], cfg["max_files"],
-                 int(cfg["disk_authorized"]), time.time()))
-    con.commit()
-    roots = _roots_for(cfg)
-    names = []
-    if roots:
-        found, _st = _scan_roots(roots, 0, 200, root)
-        names = [p.name for p in found]
-    return {"ok": True, "config": cfg, "effective_language": _lang(cfg, names),
-            "platform": platform_info(),
-            "resolved_roots": [{"scope": s, "path": str(p)}
-                               for s, p in roots],
-            "note": "规则已保存:语言决定文件夹命名(zh中文/en英文/auto检测),"
-                    "AI 索引始终带双语别名。范围桌面/下载/文稿/用户目录可选,"
-                    "整盘须明确授权。auto 开后 personal-run 自动执行。"}
+    with awm.connect(root) as con:
+        cfg = _config(con)
+        if language:
+            if language not in ("auto", "zh", "en"):
+                raise ValueError("language 只能 auto/zh/en")
+            cfg["language"] = language
+        if source:
+            cfg["source"] = str(Path(source).expanduser())
+        if sources is not None:
+            cfg["sources"] = [str(Path(s).expanduser()) for s in sources if s]
+        if scopes is not None:
+            bad = [s for s in scopes if s not in SCOPES]
+            if bad:
+                raise ValueError(f"未知范围:{bad},可选 {list(SCOPES)}")
+            cfg["scopes"] = list(scopes)
+        if max_depth is not None:
+            cfg["max_depth"] = max(0, int(max_depth))
+        if max_files is not None:
+            cfg["max_files"] = max(1, int(max_files))
+        if authorize_disk is not None:
+            cfg["disk_authorized"] = bool(authorize_disk)
+        if "disk" in cfg["scopes"] and not cfg["disk_authorized"]:
+            raise ValueError("整盘扫描须用户明确授权:先确认范围再加 "
+                             "--authorize-disk,并用 --source 指定盘根目录")
+        if auto is not None:
+            cfg["auto"] = bool(auto)
+        con.execute("UPDATE personal_config SET language=?,source=?,auto=?,"
+                    "sources=?,scopes=?,max_depth=?,max_files=?,"
+                    "disk_authorized=?,updated=? WHERE id=1",
+                    (cfg["language"], cfg["source"], int(cfg["auto"]),
+                     json.dumps(cfg["sources"], ensure_ascii=False),
+                     json.dumps(cfg["scopes"], ensure_ascii=False),
+                     cfg["max_depth"], cfg["max_files"],
+                     int(cfg["disk_authorized"]), time.time()))
+        con.commit()
+        roots = _roots_for(cfg)
+        names = []
+        if roots:
+            found, _st = _scan_roots(roots, 0, 200, root)
+            names = [p.name for p in found]
+        return {"ok": True, "config": cfg, "effective_language": _lang(cfg, names),
+                "platform": platform_info(),
+                "resolved_roots": [{"scope": s, "path": str(p)}
+                                   for s, p in roots],
+                "note": "规则已保存:语言决定文件夹命名(zh中文/en英文/auto检测),"
+                        "AI 索引始终带双语别名。范围桌面/下载/文稿/用户目录可选,"
+                        "整盘须明确授权。auto 开后 personal-run 自动执行。"}
 
 
 def _check_roots(cfg, source=""):
@@ -532,39 +532,39 @@ def _check_roots(cfg, source=""):
 
 def personal_status_data(root):
     """个人分类规则与已分类计数(图形界面/状态查询,只读)。"""
-    con = awm.connect(root)
-    cfg = _config(con)
-    total = con.execute("SELECT COUNT(*) c FROM personal_files").fetchone()["c"]
-    last = con.execute("SELECT batch,MAX(ts) ts FROM personal_moves "
-                       "WHERE undone=0 GROUP BY batch ORDER BY ts DESC "
-                       "LIMIT 1").fetchone()
-    roots = _roots_for(cfg)
-    return {"ok": True, "config": cfg,
-            "effective_language": _lang(cfg),
-            "resolved_roots": [{"scope": sc, "path": str(rp),
-                                "exists": rp.is_dir()} for sc, rp in roots],
-            "classified_count": total,
-            "last_batch": last["batch"] if last else "",
-            "platform": platform_info(),
-            "note": "规则一次设定;auto 开后 personal-run/定时任务自动分类,"
-                    "预览只读,整批可撤销。整盘扫描须 CLI 明确授权,不在界面开放。"}
+    with awm.connect(root) as con:
+        cfg = _config(con)
+        total = con.execute("SELECT COUNT(*) c FROM personal_files").fetchone()["c"]
+        last = con.execute("SELECT batch,MAX(ts) ts FROM personal_moves "
+                           "WHERE undone=0 GROUP BY batch ORDER BY ts DESC "
+                           "LIMIT 1").fetchone()
+        roots = _roots_for(cfg)
+        return {"ok": True, "config": cfg,
+                "effective_language": _lang(cfg),
+                "resolved_roots": [{"scope": sc, "path": str(rp),
+                                    "exists": rp.is_dir()} for sc, rp in roots],
+                "classified_count": total,
+                "last_batch": last["batch"] if last else "",
+                "platform": platform_info(),
+                "note": "规则一次设定;auto 开后 personal-run/定时任务自动分类,"
+                        "预览只读,整批可撤销。整盘扫描须 CLI 明确授权,不在界面开放。"}
 
 
 def personal_preview_data(root, source=""):
-    con = awm.connect(root)
-    cfg = _config(con)
-    roots, err = _check_roots(cfg, source)
-    if err:
-        return {"ok": False, "error": err,
-                "note": "先 personal-config 设定一次范围/来源。"}
-    _cfg, lang, items, skipped, scan = _plan(root, roots=roots)
-    return {"ok": True, "mode": "preview", "language": lang,
-            "source": str(roots[0][1]) if roots else "",
-            "roots": scan["roots"], "scan": scan,
-            "platform": platform_info(),
-            "items": items, "skipped": skipped,
-            "note": "预览只读未移动。限深限量与跳过目录见 scan;"
-                    "personal-run 按规则自动执行并汇报。"}
+    with awm.connect(root) as con:
+        cfg = _config(con)
+        roots, err = _check_roots(cfg, source)
+        if err:
+            return {"ok": False, "error": err,
+                    "note": "先 personal-config 设定一次范围/来源。"}
+        _cfg, lang, items, skipped, scan = _plan(root, roots=roots)
+        return {"ok": True, "mode": "preview", "language": lang,
+                "source": str(roots[0][1]) if roots else "",
+                "roots": scan["roots"], "scan": scan,
+                "platform": platform_info(),
+                "items": items, "skipped": skipped,
+                "note": "预览只读未移动。限深限量与跳过目录见 scan;"
+                        "personal-run 按规则自动执行并汇报。"}
 
 
 def _export_index(root: Path, con):
@@ -614,113 +614,113 @@ def _unique_dest_ci(dest: Path, cache=None):
 
 
 def personal_run_data(root, source=""):
-    con = awm.connect(root)
-    cfg = _config(con)
-    roots, err = _check_roots(cfg, source)
-    if err:
-        return {"ok": False, "error": err}
-    if not cfg["auto"] and not source:
-        prev = personal_preview_data(root)
-        prev["note"] = ("自动规则未开,本次只预览。personal-config --auto on "
-                        "设一次后自动执行。")
-        return prev
-    _cfg, lang, items, skipped, scan = _plan(root, roots=roots)
-    batch = uuid.uuid4().hex[:8]
-    moved, dupes, failed = [], 0, []
-    _dest_cache = {}
-    for it in items:
-        if it["action"] == "duplicate":
-            dupes += 1
-            continue
-        dest = _unique_dest_ci(Path(it["to"]), _dest_cache)
-        try:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(it["from"], dest)
-            if _sha(dest) != it["hash"]:
-                shutil.move(dest, it["from"])
-                raise IOError("移动后哈希不一致,已移回")
-        except Exception as e:  # 单文件失败不拖垮整批,如实汇报
-            failed.append({"name": it["name"], "error": str(e)})
-            continue
-        rel = awm.rel_posix(dest, root)
-        # ID 含路径:相同内容不同文件不互相覆盖索引
-        fid = hashlib.sha256((it["hash"] + "|" + rel).encode()).hexdigest()[:12]
-        con.execute(
-            "INSERT OR REPLACE INTO personal_files VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            (fid, dest.name, rel, it["type_code"], it["purpose_code"],
-             it["period"], it["project"], json.dumps(it["aliases"],
-             ensure_ascii=False), it["hash"], it["size"], batch, time.time()))
-        con.execute("INSERT INTO personal_moves(batch,file_id,from_path,"
-                    "to_path,ts) VALUES(?,?,?,?,?)",
-                    (batch, fid, it["from"], str(dest), time.time()))
-        moved.append({**it, "to": str(dest), "id": fid})
-    con.commit()
-    _export_index(root, con)
-    awm.audit(root, "personal-run", f"moved={len(moved)}", "local", batch)
-    return {"ok": True, "mode": "run", "language": lang, "batch": batch,
-            "roots": scan["roots"], "scan": scan,
-            "moved": moved, "duplicates": dupes, "skipped": skipped,
-            "failed": failed,
-            "note": "已自动分类并更新 AI 双语索引;personal-undo 整批撤销。"}
+    with awm.connect(root) as con:
+        cfg = _config(con)
+        roots, err = _check_roots(cfg, source)
+        if err:
+            return {"ok": False, "error": err}
+        if not cfg["auto"] and not source:
+            prev = personal_preview_data(root)
+            prev["note"] = ("自动规则未开,本次只预览。personal-config --auto on "
+                            "设一次后自动执行。")
+            return prev
+        _cfg, lang, items, skipped, scan = _plan(root, roots=roots)
+        batch = uuid.uuid4().hex[:8]
+        moved, dupes, failed = [], 0, []
+        _dest_cache = {}
+        for it in items:
+            if it["action"] == "duplicate":
+                dupes += 1
+                continue
+            dest = _unique_dest_ci(Path(it["to"]), _dest_cache)
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(it["from"], dest)
+                if _sha(dest) != it["hash"]:
+                    shutil.move(dest, it["from"])
+                    raise IOError("移动后哈希不一致,已移回")
+            except Exception as e:  # 单文件失败不拖垮整批,如实汇报
+                failed.append({"name": it["name"], "error": str(e)})
+                continue
+            rel = awm.rel_posix(dest, root)
+            # ID 含路径:相同内容不同文件不互相覆盖索引
+            fid = hashlib.sha256((it["hash"] + "|" + rel).encode()).hexdigest()[:12]
+            con.execute(
+                "INSERT OR REPLACE INTO personal_files VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (fid, dest.name, rel, it["type_code"], it["purpose_code"],
+                 it["period"], it["project"], json.dumps(it["aliases"],
+                 ensure_ascii=False), it["hash"], it["size"], batch, time.time()))
+            con.execute("INSERT INTO personal_moves(batch,file_id,from_path,"
+                        "to_path,ts) VALUES(?,?,?,?,?)",
+                        (batch, fid, it["from"], str(dest), time.time()))
+            moved.append({**it, "to": str(dest), "id": fid})
+        con.commit()
+        _export_index(root, con)
+        awm.audit(root, "personal-run", f"moved={len(moved)}", "local", batch)
+        return {"ok": True, "mode": "run", "language": lang, "batch": batch,
+                "roots": scan["roots"], "scan": scan,
+                "moved": moved, "duplicates": dupes, "skipped": skipped,
+                "failed": failed,
+                "note": "已自动分类并更新 AI 双语索引;personal-undo 整批撤销。"}
 
 
 def personal_search_data(root, keyword, limit=20):
-    con = awm.connect(root)
-    ensure_schema(con)
-    kw = keyword.lower()
-    out = []
-    # SQL 先过滤再逐行核对,万级索引不全表进 Python
-    like = "%" + kw.replace("%", "").replace("_", "") + "%"
-    for r in con.execute(
-            "SELECT * FROM personal_files WHERE lower(name) LIKE ?"
-            " OR lower(path) LIKE ? OR lower(type_code) LIKE ?"
-            " OR lower(purpose_code) LIKE ? OR lower(COALESCE(project,''))"
-            " LIKE ? OR lower(COALESCE(aliases,'')) LIKE ?"
-            " ORDER BY updated DESC",
-            (like, like, like, like, like, like)):
-        aliases = json.loads(r["aliases"] or "[]")
-        hay = " ".join([r["name"], r["path"], r["type_code"],
-                        r["purpose_code"], r["project"] or ""] + aliases).lower()
-        if kw in hay:
-            out.append({"id": r["id"], "name": r["name"], "path": r["path"],
-                        "type_code": r["type_code"],
-                        "purpose_code": r["purpose_code"],
-                        "period": r["period"], "project": r["project"],
-                        "aliases": aliases})
-        if len(out) >= limit:
-            break
-    return {"ok": True, "keyword": keyword, "results": out,
-            "note": "中英文关键词都可查(双语别名+分类代码)。"}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        kw = keyword.lower()
+        out = []
+        # SQL 先过滤再逐行核对,万级索引不全表进 Python
+        like = "%" + kw.replace("%", "").replace("_", "") + "%"
+        for r in con.execute(
+                "SELECT * FROM personal_files WHERE lower(name) LIKE ?"
+                " OR lower(path) LIKE ? OR lower(type_code) LIKE ?"
+                " OR lower(purpose_code) LIKE ? OR lower(COALESCE(project,''))"
+                " LIKE ? OR lower(COALESCE(aliases,'')) LIKE ?"
+                " ORDER BY updated DESC",
+                (like, like, like, like, like, like)):
+            aliases = json.loads(r["aliases"] or "[]")
+            hay = " ".join([r["name"], r["path"], r["type_code"],
+                            r["purpose_code"], r["project"] or ""] + aliases).lower()
+            if kw in hay:
+                out.append({"id": r["id"], "name": r["name"], "path": r["path"],
+                            "type_code": r["type_code"],
+                            "purpose_code": r["purpose_code"],
+                            "period": r["period"], "project": r["project"],
+                            "aliases": aliases})
+            if len(out) >= limit:
+                break
+        return {"ok": True, "keyword": keyword, "results": out,
+                "note": "中英文关键词都可查(双语别名+分类代码)。"}
 
 
 def personal_undo_data(root, batch=""):
-    con = awm.connect(root)
-    ensure_schema(con)
-    if not batch:
-        r = con.execute("SELECT batch FROM personal_moves WHERE undone=0 "
-                        "ORDER BY id DESC LIMIT 1").fetchone()
-        batch = r["batch"] if r else ""
-    rows = con.execute("SELECT * FROM personal_moves WHERE batch=? AND "
-                       "undone=0 ORDER BY id DESC", (batch,)).fetchall()
-    restored, failed = 0, []
-    for r in rows:
-        src, dst = Path(r["to_path"]), Path(r["from_path"])
-        try:
-            if src.exists():
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(src, awm.unique_dest(dst))
-            con.execute("DELETE FROM personal_files WHERE id=?",
-                        (r["file_id"],))
-            con.execute("UPDATE personal_moves SET undone=1 WHERE id=?",
-                        (r["id"],))
-            restored += 1
-        except Exception as e:
-            failed.append({"file_id": r["file_id"], "error": str(e)})
-    con.commit()
-    _export_index(root, con)
-    return {"ok": not failed, "batch": batch, "restored": restored,
-            "failed": failed, "note": "已整批撤销回原处。" if restored
-            else "没有可撤销批次。"}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        if not batch:
+            r = con.execute("SELECT batch FROM personal_moves WHERE undone=0 "
+                            "ORDER BY id DESC LIMIT 1").fetchone()
+            batch = r["batch"] if r else ""
+        rows = con.execute("SELECT * FROM personal_moves WHERE batch=? AND "
+                           "undone=0 ORDER BY id DESC", (batch,)).fetchall()
+        restored, failed = 0, []
+        for r in rows:
+            src, dst = Path(r["to_path"]), Path(r["from_path"])
+            try:
+                if src.exists():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(src, awm.unique_dest(dst))
+                con.execute("DELETE FROM personal_files WHERE id=?",
+                            (r["file_id"],))
+                con.execute("UPDATE personal_moves SET undone=1 WHERE id=?",
+                            (r["id"],))
+                restored += 1
+            except Exception as e:
+                failed.append({"file_id": r["file_id"], "error": str(e)})
+        con.commit()
+        _export_index(root, con)
+        return {"ok": not failed, "batch": batch, "restored": restored,
+                "failed": failed, "note": "已整批撤销回原处。" if restored
+                else "没有可撤销批次。"}
 
 
 def register_personal(sub, add):

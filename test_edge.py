@@ -81,6 +81,9 @@ with tempfile.TemporaryDirectory() as td:
     # disk full simulation via ulimit fsize (SIGXFSZ) - ingest big file
     import resource
     if os.name == "nt":
+        for _p in t.rglob("*"):
+            try: _p.chmod(0o700)
+            except OSError: pass
         print("SKIP 磁盘满模拟:Windows 无 RLIMIT_FSIZE/SIGXFSZ")
         print("\nFAILURES:",[n for n,ok,_ in res if not ok] or "none", f"({sum(ok for _,ok,_ in res)}/{len(res)})")
         assert not [n for n,ok,_ in res if not ok], "test_edge 失败"

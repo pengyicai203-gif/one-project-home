@@ -89,12 +89,17 @@ I18N_EN = {
 }
 
 
-_SCHEMA_DONE = []  # 已补过 schema 的连接(保引用防 id 复用);ingest 每文件调用,不能重复 PRAGMA+commit
+def _schema_done_add(con):
+    # 连接自身标记,绝不全局保引用:保引用让连接永不释放占 index.db(WinError 32)
+    try:
+        con._awm_schema_done = True
+    except AttributeError:
+        pass  # 裸 sqlite3.Connection 不可设属性,不缓存每次幂等检查
 
 
 def ensure_schema(con):
     """幂等补 B 功能的列与表(不改 awm.connect,避免与安全部分改动冲突)。"""
-    if any(c is con for c in _SCHEMA_DONE):
+    if getattr(con, "_awm_schema_done", False):
         return
     _t = {r[0] for r in con.execute(
         "SELECT name FROM sqlite_master WHERE type='table'")}
@@ -104,7 +109,7 @@ def ensure_schema(con):
             "storage_moves"} <= _t:
         _fc = [r[1] for r in con.execute("PRAGMA table_info(files)")]
         if "cold_archive" in _fc:
-            _SCHEMA_DONE.append(con)
+            _schema_done_add(con)
             return  # 表列已齐不重复 DDL,避免并发抢写锁
     fcols = [r[1] for r in con.execute("PRAGMA table_info(files)")]
     for col, ddl in (
@@ -186,7 +191,7 @@ def ensure_schema(con):
         if col not in scols:
             con.execute(f"ALTER TABLE source_pending ADD COLUMN {col} TEXT DEFAULT ''")
     con.commit()
-    _SCHEMA_DONE.append(con)
+    _schema_done_add(con)
 
 
 def _root_or_none(args):
@@ -212,35 +217,35 @@ def record_path(con, file_id, old_path, new_path, reason=""):
 
 
 def old_path_data(root: Path, query: str) -> dict:
-    con = awm.connect(root)
-    ensure_schema(con)
-    q = f"%{query}%"
-    hits = []
-    for r in con.execute(
-            "SELECT ph.*, f.name, f.path AS current_path, f.project, f.status, f.sensitive"
-            " FROM path_history ph LEFT JOIN files f ON f.id=ph.file_id"
-            " WHERE ph.old_path LIKE ? ORDER BY ph.ts DESC LIMIT 20", (q,)):
-        if r["sensitive"]:
-            continue  # 敏感文件旧路径也不暴露
-        hits.append({"file_id": r["file_id"], "name": r["name"] or "",
-                     "old_path": r["old_path"], "moved_to": r["new_path"],
-                     "current_path": r["current_path"] or "(已不在索引)",
-                     "project": r["project"] or "", "reason": r["reason"] or "",
-                     "ts": time.strftime("%Y-%m-%d %H:%M", time.localtime(r["ts"] or 0))})
-    if not hits:  # 回退查 moves 批次记录(ingest/import 的原始位置)
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        q = f"%{query}%"
+        hits = []
         for r in con.execute(
-                "SELECT m.*, f.name, f.path AS current_path, f.project, f.sensitive"
-                " FROM moves m LEFT JOIN files f ON f.id=m.file_id"
-                " WHERE m.from_path LIKE ? AND m.undone=0 ORDER BY m.id DESC LIMIT 20", (q,)):
-            if r["sensitive"] or not r["current_path"]:
-                continue
+                "SELECT ph.*, f.name, f.path AS current_path, f.project, f.status, f.sensitive"
+                " FROM path_history ph LEFT JOIN files f ON f.id=ph.file_id"
+                " WHERE ph.old_path LIKE ? ORDER BY ph.ts DESC LIMIT 20", (q,)):
+            if r["sensitive"]:
+                continue  # 敏感文件旧路径也不暴露
             hits.append({"file_id": r["file_id"], "name": r["name"] or "",
-                         "old_path": r["from_path"], "moved_to": r["to_path"],
-                         "current_path": r["current_path"],
-                         "project": r["project"] or "", "reason": "归档批次",
+                         "old_path": r["old_path"], "moved_to": r["new_path"],
+                         "current_path": r["current_path"] or "(已不在索引)",
+                         "project": r["project"] or "", "reason": r["reason"] or "",
                          "ts": time.strftime("%Y-%m-%d %H:%M", time.localtime(r["ts"] or 0))})
-    return {"query": query, "hits": hits, "count": len(hits),
-            "note": "current_path 是索引里的现地址;旧地址已搬走,别再引用旧路径"}
+        if not hits:  # 回退查 moves 批次记录(ingest/import 的原始位置)
+            for r in con.execute(
+                    "SELECT m.*, f.name, f.path AS current_path, f.project, f.sensitive"
+                    " FROM moves m LEFT JOIN files f ON f.id=m.file_id"
+                    " WHERE m.from_path LIKE ? AND m.undone=0 ORDER BY m.id DESC LIMIT 20", (q,)):
+                if r["sensitive"] or not r["current_path"]:
+                    continue
+                hits.append({"file_id": r["file_id"], "name": r["name"] or "",
+                             "old_path": r["from_path"], "moved_to": r["to_path"],
+                             "current_path": r["current_path"],
+                             "project": r["project"] or "", "reason": "归档批次",
+                             "ts": time.strftime("%Y-%m-%d %H:%M", time.localtime(r["ts"] or 0))})
+        return {"query": query, "hits": hits, "count": len(hits),
+                "note": "current_path 是索引里的现地址;旧地址已搬走,别再引用旧路径"}
 
 
 # ---------- 2) 下载来源登记 ----------
@@ -315,48 +320,48 @@ def register_source_data(root: Path, filename="", file_ref="", url="", platform=
     """登记来源:已索引文件直接写 source_*;未归档的按文件名挂待匹配表,
     ingest 时自动带上并给项目提示加分。无显式提示时按页面标题/URL 关键词
     唯一命中推断项目(并列不硬归)。只登记元信息,不下载、不访问该 URL。"""
-    con = awm.connect(root)
-    ensure_schema(con)
-    platform = _platform_of(url, platform)
-    page_title = str(page_title or "")[:300]
-    page_url = str(page_url or "")[:1000]
-    if file_ref:
-        row = awm.find_file(con, file_ref)
-        if row is None:
-            return {"ok": False, "error": f"文件不存在或为敏感文件:{file_ref}",
-                    "hint": "用 search 查文件ID;敏感文件不登记来源。"}
-        con.execute("UPDATE files SET source_url=?, source_platform=?, source_task=?,"
-                    " source_page_title=?, source_page_url=? WHERE id=?",
-                    (url, platform, task, page_title, page_url, row["id"]))
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        platform = _platform_of(url, platform)
+        page_title = str(page_title or "")[:300]
+        page_url = str(page_url or "")[:1000]
+        if file_ref:
+            row = awm.find_file(con, file_ref)
+            if row is None:
+                return {"ok": False, "error": f"文件不存在或为敏感文件:{file_ref}",
+                        "hint": "用 search 查文件ID;敏感文件不登记来源。"}
+            con.execute("UPDATE files SET source_url=?, source_platform=?, source_task=?,"
+                        " source_page_title=?, source_page_url=? WHERE id=?",
+                        (url, platform, task, page_title, page_url, row["id"]))
+            con.commit()
+            awm.audit(root, "register-source", row["name"], "user",
+                      f"platform={platform or '-'}")
+            return {"ok": True, "matched": True, "file_id": row["id"], "name": row["name"],
+                    "source_url": url, "source_platform": platform, "source_task": task,
+                    "page_title": page_title, "page_url": page_url}
+        name = Path(filename).name if filename else ""
+        if not name:
+            return {"ok": False, "error": "要给 --file(已索引文件)或 --filename(待归档文件名)",
+                    "hint": "浏览器插件下载完成时自动带文件名登记;手动登记二选一。"}
+        inferred, hits = "", []
+        if not project_hint:
+            inferred, hits = infer_source_project(con, page_title, page_url, url, task)
+            project_hint = inferred
+        pid = uuid.uuid4().hex[:12]
+        con.execute(
+            "INSERT INTO source_pending(id,filename,source_url,platform,task,project_hint,"
+            "page_title,page_url,created) VALUES(?,?,?,?,?,?,?,?,?)",
+            (pid, name, url, platform, task, project_hint, page_title, page_url, time.time()))
         con.commit()
-        awm.audit(root, "register-source", row["name"], "user",
-                  f"platform={platform or '-'}")
-        return {"ok": True, "matched": True, "file_id": row["id"], "name": row["name"],
-                "source_url": url, "source_platform": platform, "source_task": task,
-                "page_title": page_title, "page_url": page_url}
-    name = Path(filename).name if filename else ""
-    if not name:
-        return {"ok": False, "error": "要给 --file(已索引文件)或 --filename(待归档文件名)",
-                "hint": "浏览器插件下载完成时自动带文件名登记;手动登记二选一。"}
-    inferred, hits = "", []
-    if not project_hint:
-        inferred, hits = infer_source_project(con, page_title, page_url, url, task)
-        project_hint = inferred
-    pid = uuid.uuid4().hex[:12]
-    con.execute(
-        "INSERT INTO source_pending(id,filename,source_url,platform,task,project_hint,"
-        "page_title,page_url,created) VALUES(?,?,?,?,?,?,?,?,?)",
-        (pid, name, url, platform, task, project_hint, page_title, page_url, time.time()))
-    con.commit()
-    return {"ok": True, "matched": False, "pending_id": pid, "filename": name,
-            "source_url": url, "source_platform": platform, "project_hint": project_hint,
-            "inferred_project": inferred, "matched_terms": hits,
-            "page_title": page_title, "page_url": page_url,
-            "note": "已挂待匹配:该文件下次 ingest 归档时自动带上来源"
-                    + (f",按页面标题/URL 命中「{'、'.join(hits)}」推断归到「{inferred}」"
-                       if inferred else
-                       "并优先归到提示项目" if project_hint else
-                       ";标题/URL 未唯一命中项目,不硬归")}
+        return {"ok": True, "matched": False, "pending_id": pid, "filename": name,
+                "source_url": url, "source_platform": platform, "project_hint": project_hint,
+                "inferred_project": inferred, "matched_terms": hits,
+                "page_title": page_title, "page_url": page_url,
+                "note": "已挂待匹配:该文件下次 ingest 归档时自动带上来源"
+                        + (f",按页面标题/URL 命中「{'、'.join(hits)}」推断归到「{inferred}」"
+                           if inferred else
+                           "并优先归到提示项目" if project_hint else
+                           ";标题/URL 未唯一命中项目,不硬归")}
 
 
 def pending_source(con, filename: str):
@@ -372,23 +377,23 @@ def consume_pending(con, pending_id: str, file_id: str):
 
 
 def sources_data(root: Path, limit=20) -> dict:
-    con = awm.connect(root)
-    ensure_schema(con)
-    rows = con.execute(
-        "SELECT id,name,path,project,source_url,source_platform,source_task,"
-        "source_page_title,source_page_url FROM files"
-        " WHERE sensitive=0 AND (source_url!='' OR source_platform!='')"
-        " ORDER BY updated DESC LIMIT ?", (max(1, min(limit, 100)),)).fetchall()
-    pend = con.execute(
-        "SELECT * FROM source_pending WHERE matched_file_id='' ORDER BY created DESC LIMIT ?",
-        (max(1, min(limit, 100)),)).fetchall()
-    return {"registered": [dict(r) for r in rows],
-            "pending": [{"id": r["id"], "filename": r["filename"],
-                         "source_url": r["source_url"], "platform": r["platform"],
-                         "project_hint": r["project_hint"],
-                         "page_title": r["page_title"] or "",
-                         "page_url": r["page_url"] or ""} for r in pend],
-            "count": len(rows), "pending_count": len(pend)}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        rows = con.execute(
+            "SELECT id,name,path,project,source_url,source_platform,source_task,"
+            "source_page_title,source_page_url FROM files"
+            " WHERE sensitive=0 AND (source_url!='' OR source_platform!='')"
+            " ORDER BY updated DESC LIMIT ?", (max(1, min(limit, 100)),)).fetchall()
+        pend = con.execute(
+            "SELECT * FROM source_pending WHERE matched_file_id='' ORDER BY created DESC LIMIT ?",
+            (max(1, min(limit, 100)),)).fetchall()
+        return {"registered": [dict(r) for r in rows],
+                "pending": [{"id": r["id"], "filename": r["filename"],
+                             "source_url": r["source_url"], "platform": r["platform"],
+                             "project_hint": r["project_hint"],
+                             "page_title": r["page_title"] or "",
+                             "page_url": r["page_url"] or ""} for r in pend],
+                "count": len(rows), "pending_count": len(pend)}
 
 
 # ---------- 3) 纠正学习规则 ----------
@@ -450,59 +455,59 @@ def learned_boost(con, p: Path, project: str, source_platform: str = "") -> int:
 
 
 def correction_rules_data(root: Path) -> dict:
-    con = awm.connect(root)
-    ensure_schema(con)
-    rows = con.execute(
-        "SELECT * FROM correction_rules ORDER BY project, pattern_type, pattern").fetchall()
-    return {"rules": [{"id": r["id"], "pattern_type": r["pattern_type"],
-                       "pattern": r["pattern"], "project": r["project"],
-                       "hits": r["hits"]} for r in rows], "count": len(rows),
-            "note": "词块/平台规则下次 ingest 自动加分;扩展名只作弱信号,不会单靠它硬归"}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        rows = con.execute(
+            "SELECT * FROM correction_rules ORDER BY project, pattern_type, pattern").fetchall()
+        return {"rules": [{"id": r["id"], "pattern_type": r["pattern_type"],
+                           "pattern": r["pattern"], "project": r["project"],
+                           "hits": r["hits"]} for r in rows], "count": len(rows),
+                "note": "词块/平台规则下次 ingest 自动加分;扩展名只作弱信号,不会单靠它硬归"}
 
 
 def correct_data(root: Path, file_ref: str, project: str, tool: str = "user") -> dict:
     root = awm.canon_path(root)  # 入口规范化:resolve 形式统一(CI#29)
     """用户纠正归属:移动进目标项目 + 更新索引 + 记旧路径 + 学习规则(可 undo)。"""
-    con = awm.connect(root)
-    ensure_schema(con)
-    if project not in [p["name"] for p in awm.load_projects(con)]:
-        return {"ok": False, "error": f"项目「{project}」不存在",
-                "hint": "先 add-project/project-init 建项目,或 projects 看现有项目。"}
-    row = awm.find_file(con, file_ref)
-    if row is None:
-        return {"ok": False, "error": f"文件不存在或为敏感文件:{file_ref}",
-                "hint": "用 search 查文件ID;敏感文件不参与纠正学习。"}
-    blocker = awm.lock_blocker(con, row["id"], tool)
-    if blocker:
-        return {"ok": False, "error": f"文件被 {blocker['tool']} 锁定,纠正已拒绝",
-                "hint": "等对方 unlock 或锁过期后再纠正。"}
-    src = awm.safe_indexed_path(root, row)
-    if src is None or not src.is_file():
-        return {"ok": False, "error": "文件路径不安全或在磁盘上找不到", "hint": "先 sync/doctor。"}
-    _pd = awm.safe_project_dir(root, project)
-    if _pd is None:
-        return {"ok": False, "error": "项目目录不安全,拒绝移动"}
-    dest_dir = _pd / "下载归档"
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = awm.unique_dest(dest_dir / row["name"])
-    batch = "correct-" + uuid.uuid4().hex[:8]
-    old_rel = row["path"]
-    shutil.move(str(src), str(dest))
-    rel = awm.rel_posix(dest, root)
-    con.execute("UPDATE files SET name=?, path=?, project=?, status='已归档', updated=?"
-                " WHERE id=?", (dest.name, rel, project, time.time(), row["id"]))
-    con.execute("INSERT INTO moves(batch,file_id,from_path,to_path,ts,mode)"
-                " VALUES(?,?,?,?,?,'move')", (batch, row["id"], str(src), str(dest), time.time()))
-    record_path(con, row["id"], old_rel, rel, "用户纠正归属")
-    con.commit()
-    platform = row["source_platform"] if "source_platform" in row.keys() else ""
-    rules = learn_correction(con, dest.name, project, platform or "")
-    awm.auto_link_version(con, row["id"], dest.name, project, tool)
-    con.commit()
-    awm.audit(root, "user-correct", dest.name, tool, f"->{project};batch={batch}")
-    return {"ok": True, "file_id": row["id"], "name": dest.name, "path": rel,
-            "project": project, "batch": batch, "learned_rules": rules,
-            "note": "已纠正并学习:下次同类文件(同词块/同平台)自动优先归到该项目;可用 undo 撤销移动"}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        if project not in [p["name"] for p in awm.load_projects(con)]:
+            return {"ok": False, "error": f"项目「{project}」不存在",
+                    "hint": "先 add-project/project-init 建项目,或 projects 看现有项目。"}
+        row = awm.find_file(con, file_ref)
+        if row is None:
+            return {"ok": False, "error": f"文件不存在或为敏感文件:{file_ref}",
+                    "hint": "用 search 查文件ID;敏感文件不参与纠正学习。"}
+        blocker = awm.lock_blocker(con, row["id"], tool)
+        if blocker:
+            return {"ok": False, "error": f"文件被 {blocker['tool']} 锁定,纠正已拒绝",
+                    "hint": "等对方 unlock 或锁过期后再纠正。"}
+        src = awm.safe_indexed_path(root, row)
+        if src is None or not src.is_file():
+            return {"ok": False, "error": "文件路径不安全或在磁盘上找不到", "hint": "先 sync/doctor。"}
+        _pd = awm.safe_project_dir(root, project)
+        if _pd is None:
+            return {"ok": False, "error": "项目目录不安全,拒绝移动"}
+        dest_dir = _pd / "下载归档"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = awm.unique_dest(dest_dir / row["name"])
+        batch = "correct-" + uuid.uuid4().hex[:8]
+        old_rel = row["path"]
+        shutil.move(str(src), str(dest))
+        rel = awm.rel_posix(dest, root)
+        con.execute("UPDATE files SET name=?, path=?, project=?, status='已归档', updated=?"
+                    " WHERE id=?", (dest.name, rel, project, time.time(), row["id"]))
+        con.execute("INSERT INTO moves(batch,file_id,from_path,to_path,ts,mode)"
+                    " VALUES(?,?,?,?,?,'move')", (batch, row["id"], str(src), str(dest), time.time()))
+        record_path(con, row["id"], old_rel, rel, "用户纠正归属")
+        con.commit()
+        platform = row["source_platform"] if "source_platform" in row.keys() else ""
+        rules = learn_correction(con, dest.name, project, platform or "")
+        awm.auto_link_version(con, row["id"], dest.name, project, tool)
+        con.commit()
+        awm.audit(root, "user-correct", dest.name, tool, f"->{project};batch={batch}")
+        return {"ok": True, "file_id": row["id"], "name": dest.name, "path": rel,
+                "project": project, "batch": batch, "learned_rules": rules,
+                "note": "已纠正并学习:下次同类文件(同词块/同平台)自动优先归到该项目;可用 undo 撤销移动"}
 
 
 # ---------- 12) 项目生命周期 ----------
@@ -515,123 +520,123 @@ def active_projects(con, projects):
 
 
 def project_lifecycle_data(root: Path, project: str, action: str, note: str = "") -> dict:
-    con = awm.connect(root)
-    ensure_schema(con)
-    row = con.execute("SELECT * FROM projects WHERE name=?", (project,)).fetchone()
-    if row is None:
-        return {"ok": False, "error": f"项目「{project}」不存在", "hint": "projects 看现有项目。"}
-    cur = row["lifecycle"] or "活跃"
-    if action == "status":
-        n = con.execute("SELECT COUNT(*) c FROM files WHERE project=? AND status!='丢失'",
-                        (project,)).fetchone()["c"]
-        return {"ok": True, "project": project, "lifecycle": cur, "file_count": n,
-                "note": row["lifecycle_note"] or ""}
-    target = {"pause": "暂停", "archive": "已归档", "revive": "活跃"}.get(action)
-    if not target:
-        return {"ok": False, "error": f"未知动作:{action}", "hint": "pause/archive/revive/status"}
-    if target == cur:
-        return {"ok": True, "project": project, "lifecycle": cur, "note": "已经是该状态,未改动"}
-    if not awm.validate_project_name(project):
-        return {"ok": False, "error": "项目名不合法,拒绝移动目录"}
-    src_dir = root / "projects" / project
-    arch_dir = root / "归档项目" / project
-    if src_dir.is_symlink() or arch_dir.is_symlink():
-        return {"ok": False, "error": "项目目录是符号链接,拒绝移动"}
-    moved = ""
-    if action == "archive" or (action == "revive" and cur == "已归档"):
-        # 项目内任一文件被其他工具锁定 -> 整项目拒绝移动,不半搬
-        for r in con.execute("SELECT id,name FROM files WHERE project=? AND sensitive=0",
-                             (project,)):
-            blocker = awm.lock_blocker(con, r["id"], "user")
-            if blocker:
-                return {"ok": False,
-                        "error": f"项目内文件 {r['name']} 被 {blocker['tool']} 锁定,已拒绝",
-                        "hint": "等 unlock/过期后再归档/复活项目。"}
-        src, dst = (src_dir, arch_dir) if action == "archive" else (arch_dir, src_dir)
-        if src.is_dir():
-            if dst.exists():
-                return {"ok": False, "error": f"目标已存在:{dst}",
-                        "hint": "先手动处理同名目录,避免覆盖。"}
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src), str(dst))
-            moved = f"{awm.rel_posix(src, root)} -> {awm.rel_posix(dst, root)}"
-            old_prefix = awm.rel_posix(src, root) + "/"
-            new_prefix = awm.rel_posix(dst, root) + "/"
-            for r in con.execute("SELECT id,path FROM files WHERE path LIKE ?",
-                                 (old_prefix + "%",)).fetchall():
-                new_rel = new_prefix + r["path"][len(old_prefix):]
-                con.execute("UPDATE files SET path=?, updated=? WHERE id=?",
-                            (new_rel, time.time(), r["id"]))
-                record_path(con, r["id"], r["path"], new_rel,
-                            "项目归档" if action == "archive" else "项目复活")
-    con.execute("UPDATE projects SET lifecycle=?, lifecycle_note=?, lifecycle_ts=?"
-                " WHERE name=?", (target, note, time.time(), project))
-    con.commit()
-    awm.audit(root, "project-lifecycle", project, "user", f"{cur}->{target}")
-    return {"ok": True, "project": project, "from": cur, "lifecycle": target,
-            "moved": moved,
-            "note": {"暂停": "暂停后自动归档不再往该项目塞文件,文件原地不动",
-                     "已归档": "项目目录已移到 归档项目/,索引路径已更新,search 仍可查",
-                     "活跃": "已恢复活跃,自动归档重新参与"}[target]}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        row = con.execute("SELECT * FROM projects WHERE name=?", (project,)).fetchone()
+        if row is None:
+            return {"ok": False, "error": f"项目「{project}」不存在", "hint": "projects 看现有项目。"}
+        cur = row["lifecycle"] or "活跃"
+        if action == "status":
+            n = con.execute("SELECT COUNT(*) c FROM files WHERE project=? AND status!='丢失'",
+                            (project,)).fetchone()["c"]
+            return {"ok": True, "project": project, "lifecycle": cur, "file_count": n,
+                    "note": row["lifecycle_note"] or ""}
+        target = {"pause": "暂停", "archive": "已归档", "revive": "活跃"}.get(action)
+        if not target:
+            return {"ok": False, "error": f"未知动作:{action}", "hint": "pause/archive/revive/status"}
+        if target == cur:
+            return {"ok": True, "project": project, "lifecycle": cur, "note": "已经是该状态,未改动"}
+        if not awm.validate_project_name(project):
+            return {"ok": False, "error": "项目名不合法,拒绝移动目录"}
+        src_dir = root / "projects" / project
+        arch_dir = root / "归档项目" / project
+        if awm.is_link_path(src_dir) or awm.is_link_path(arch_dir):
+            return {"ok": False, "error": "项目目录是符号链接,拒绝移动"}
+        moved = ""
+        if action == "archive" or (action == "revive" and cur == "已归档"):
+            # 项目内任一文件被其他工具锁定 -> 整项目拒绝移动,不半搬
+            for r in con.execute("SELECT id,name FROM files WHERE project=? AND sensitive=0",
+                                 (project,)):
+                blocker = awm.lock_blocker(con, r["id"], "user")
+                if blocker:
+                    return {"ok": False,
+                            "error": f"项目内文件 {r['name']} 被 {blocker['tool']} 锁定,已拒绝",
+                            "hint": "等 unlock/过期后再归档/复活项目。"}
+            src, dst = (src_dir, arch_dir) if action == "archive" else (arch_dir, src_dir)
+            if src.is_dir():
+                if dst.exists():
+                    return {"ok": False, "error": f"目标已存在:{dst}",
+                            "hint": "先手动处理同名目录,避免覆盖。"}
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src), str(dst))
+                moved = f"{awm.rel_posix(src, root)} -> {awm.rel_posix(dst, root)}"
+                old_prefix = awm.rel_posix(src, root) + "/"
+                new_prefix = awm.rel_posix(dst, root) + "/"
+                for r in con.execute("SELECT id,path FROM files WHERE path LIKE ?",
+                                     (old_prefix + "%",)).fetchall():
+                    new_rel = new_prefix + r["path"][len(old_prefix):]
+                    con.execute("UPDATE files SET path=?, updated=? WHERE id=?",
+                                (new_rel, time.time(), r["id"]))
+                    record_path(con, r["id"], r["path"], new_rel,
+                                "项目归档" if action == "archive" else "项目复活")
+        con.execute("UPDATE projects SET lifecycle=?, lifecycle_note=?, lifecycle_ts=?"
+                    " WHERE name=?", (target, note, time.time(), project))
+        con.commit()
+        awm.audit(root, "project-lifecycle", project, "user", f"{cur}->{target}")
+        return {"ok": True, "project": project, "from": cur, "lifecycle": target,
+                "moved": moved,
+                "note": {"暂停": "暂停后自动归档不再往该项目塞文件,文件原地不动",
+                         "已归档": "项目目录已移到 归档项目/,索引路径已更新,search 仍可查",
+                         "活跃": "已恢复活跃,自动归档重新参与"}[target]}
 
 
 # ---------- 6) 项目上下文模板 / 按类型建项目 ----------
 def project_context_text(root: Path, project: str, ptype: str = "generic") -> str:
-    con = awm.connect(root)
-    ensure_schema(con)
-    prow = con.execute("SELECT * FROM projects WHERE name=?", (project,)).fetchone()
-    aliases = json.loads(prow["aliases"] or "[]") if prow else []
-    keywords = json.loads(prow["keywords"] or "[]") if prow else []
-    info = PROJECT_TYPES.get(ptype, PROJECT_TYPES["generic"])
-    return (
-        f"# {project} · 项目上下文\n\n"
-        f"> 给进入本项目的 AI 工具看:先读本文件,再查索引(awm search),不要扫全盘。\n"
-        f"> 类型:{info['label']}({ptype}) · 别名:{'、'.join(aliases) or '无'} · "
-        f"关键词:{'、'.join(keywords) or '无'}\n\n"
-        "## 目标\n\n- (一句话:这个项目要做成什么)\n\n"
-        f"## 当前状态\n\n- ({info['context']})\n- 进度:\n- 卡点:\n\n"
-        "## 目录约定\n\n"
-        + "".join(f"- `{d}/`\n" for d in info["subdirs"])
-        + "\n## 规则\n\n"
-        "- 一个项目只有一个工作区,就是本目录;新文件放这里,不要在工具专属目录另建一份。\n"
-        "- 查文件走索引 CLI/MCP(search 默认只回最终版);改文件前先 lock,改完 unlock。\n"
-        "- 敏感资料不放本目录,放敏感工作区;密码/密钥永不写进本文件。\n"
-        "- 新版本登记 version 并标最终版;废弃版本标 version-state 废弃,不要直接删。\n\n"
-        "## 关键文件\n\n- (最终版/入口文件路径,随进度更新)\n\n"
-        "## 下一步\n\n- [ ] \n")
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        prow = con.execute("SELECT * FROM projects WHERE name=?", (project,)).fetchone()
+        aliases = json.loads(prow["aliases"] or "[]") if prow else []
+        keywords = json.loads(prow["keywords"] or "[]") if prow else []
+        info = PROJECT_TYPES.get(ptype, PROJECT_TYPES["generic"])
+        return (
+            f"# {project} · 项目上下文\n\n"
+            f"> 给进入本项目的 AI 工具看:先读本文件,再查索引(awm search),不要扫全盘。\n"
+            f"> 类型:{info['label']}({ptype}) · 别名:{'、'.join(aliases) or '无'} · "
+            f"关键词:{'、'.join(keywords) or '无'}\n\n"
+            "## 目标\n\n- (一句话:这个项目要做成什么)\n\n"
+            f"## 当前状态\n\n- ({info['context']})\n- 进度:\n- 卡点:\n\n"
+            "## 目录约定\n\n"
+            + "".join(f"- `{d}/`\n" for d in info["subdirs"])
+            + "\n## 规则\n\n"
+            "- 一个项目只有一个工作区,就是本目录;新文件放这里,不要在工具专属目录另建一份。\n"
+            "- 查文件走索引 CLI/MCP(search 默认只回最终版);改文件前先 lock,改完 unlock。\n"
+            "- 敏感资料不放本目录,放敏感工作区;密码/密钥永不写进本文件。\n"
+            "- 新版本登记 version 并标最终版;废弃版本标 version-state 废弃,不要直接删。\n\n"
+            "## 关键文件\n\n- (最终版/入口文件路径,随进度更新)\n\n"
+            "## 下一步\n\n- [ ] \n")
 
 
 def project_context_data(root: Path, project: str, ptype: str = "",
                          force: bool = False) -> dict:
     root = awm.canon_path(root)
-    con = awm.connect(root)
-    ensure_schema(con)
-    prow = con.execute("SELECT * FROM projects WHERE name=?", (project,)).fetchone()
-    if prow is None:
-        return {"ok": False, "error": f"项目「{project}」不存在", "hint": "先建项目再生成上下文。"}
-    ptype = ptype or (prow["project_type"] or "generic")
-    if ptype not in PROJECT_TYPES:
-        return {"ok": False, "error": f"未知项目类型:{ptype}",
-                "hint": "可选:" + "/".join(PROJECT_TYPES)}
-    base = awm.safe_project_dir(root, project)
-    if base is None:
-        return {"ok": False, "error": "项目目录不安全,拒绝写入"}
-    if not base.is_dir() and (root / "归档项目" / project).is_dir():
-        base = root / "归档项目" / project
-    base.mkdir(parents=True, exist_ok=True)
-    for sub in PROJECT_TYPES[ptype]["subdirs"]:
-        (base / sub).mkdir(parents=True, exist_ok=True)
-    ctx = base / "PROJECT-CONTEXT.md"
-    if ctx.exists() and not force:
-        return {"ok": True, "project": project, "path": awm.rel_posix(ctx, root),
-                "created": False, "note": "上下文文件已存在,未覆盖;--force 才重写模板"}
-    ctx.write_text(project_context_text(root, project, ptype), encoding="utf-8")
-    con.execute("UPDATE projects SET project_type=? WHERE name=?", (ptype, project))
-    con.commit()
-    return {"ok": True, "project": project, "type": ptype,
-            "path": awm.rel_posix(ctx, root), "created": True,
-            "subdirs": PROJECT_TYPES[ptype]["subdirs"],
-            "note": "模板已生成,请补目标/当前状态/关键文件;AI 工具进项目先读它"}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        prow = con.execute("SELECT * FROM projects WHERE name=?", (project,)).fetchone()
+        if prow is None:
+            return {"ok": False, "error": f"项目「{project}」不存在", "hint": "先建项目再生成上下文。"}
+        ptype = ptype or (prow["project_type"] or "generic")
+        if ptype not in PROJECT_TYPES:
+            return {"ok": False, "error": f"未知项目类型:{ptype}",
+                    "hint": "可选:" + "/".join(PROJECT_TYPES)}
+        base = awm.safe_project_dir(root, project)
+        if base is None:
+            return {"ok": False, "error": "项目目录不安全,拒绝写入"}
+        if not base.is_dir() and (root / "归档项目" / project).is_dir():
+            base = root / "归档项目" / project
+        base.mkdir(parents=True, exist_ok=True)
+        for sub in PROJECT_TYPES[ptype]["subdirs"]:
+            (base / sub).mkdir(parents=True, exist_ok=True)
+        ctx = base / "PROJECT-CONTEXT.md"
+        if ctx.exists() and not force:
+            return {"ok": True, "project": project, "path": awm.rel_posix(ctx, root),
+                    "created": False, "note": "上下文文件已存在,未覆盖;--force 才重写模板"}
+        ctx.write_text(project_context_text(root, project, ptype), encoding="utf-8")
+        con.execute("UPDATE projects SET project_type=? WHERE name=?", (ptype, project))
+        con.commit()
+        return {"ok": True, "project": project, "type": ptype,
+                "path": awm.rel_posix(ctx, root), "created": True,
+                "subdirs": PROJECT_TYPES[ptype]["subdirs"],
+                "note": "模板已生成,请补目标/当前状态/关键文件;AI 工具进项目先读它"}
 
 
 def project_init_data(root: Path, name: str, ptype: str = "generic",
@@ -639,28 +644,28 @@ def project_init_data(root: Path, name: str, ptype: str = "generic",
     if ptype not in PROJECT_TYPES:
         return {"ok": False, "error": f"未知项目类型:{ptype}",
                 "hint": "可选:" + "/".join(PROJECT_TYPES)}
-    con = awm.connect(root)
-    ensure_schema(con)
-    aliases = [a.strip() for a in alias.split(",") if a.strip()]
-    kws = [k.strip() for k in keywords.split(",") if k.strip()]
-    name = awm.validate_project_name(name)
-    if not name:
-        return {"ok": False, "error": "项目名不合法(不能含 / 或 ..,不能用保留名)"}
-    proj_dir = awm.safe_project_dir(root, name)
-    if proj_dir is None:
-        return {"ok": False, "error": "项目目录不安全,拒绝创建"}
-    for sub in PROJECT_TYPES[ptype]["subdirs"]:
-        (proj_dir / sub).mkdir(parents=True, exist_ok=True)
-    con.execute(
-        "INSERT OR REPLACE INTO projects(id,name,aliases,keywords,created,project_type,lifecycle)"
-        " VALUES(?,?,?,?,?,?, '活跃')",
-        (uuid.uuid4().hex[:12], name, json.dumps(aliases, ensure_ascii=False),
-         json.dumps(kws, ensure_ascii=False), time.time(), ptype))
-    con.commit()
-    ctx = project_context_data(root, name, ptype)
-    return {"ok": True, "project": name, "type": ptype, "aliases": aliases,
-            "keywords": kws, "subdirs": PROJECT_TYPES[ptype]["subdirs"],
-            "context": ctx.get("path", "")}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        aliases = [a.strip() for a in alias.split(",") if a.strip()]
+        kws = [k.strip() for k in keywords.split(",") if k.strip()]
+        name = awm.validate_project_name(name)
+        if not name:
+            return {"ok": False, "error": "项目名不合法(不能含 / 或 ..,不能用保留名)"}
+        proj_dir = awm.safe_project_dir(root, name)
+        if proj_dir is None:
+            return {"ok": False, "error": "项目目录不安全,拒绝创建"}
+        for sub in PROJECT_TYPES[ptype]["subdirs"]:
+            (proj_dir / sub).mkdir(parents=True, exist_ok=True)
+        con.execute(
+            "INSERT OR REPLACE INTO projects(id,name,aliases,keywords,created,project_type,lifecycle)"
+            " VALUES(?,?,?,?,?,?, '活跃')",
+            (uuid.uuid4().hex[:12], name, json.dumps(aliases, ensure_ascii=False),
+             json.dumps(kws, ensure_ascii=False), time.time(), ptype))
+        con.commit()
+        ctx = project_context_data(root, name, ptype)
+        return {"ok": True, "project": name, "type": ptype, "aliases": aliases,
+                "keywords": kws, "subdirs": PROJECT_TYPES[ptype]["subdirs"],
+                "context": ctx.get("path", "")}
 
 
 # ---------- 1) 开机自启生成器(只生成,不安装) ----------
@@ -825,81 +830,81 @@ def _vision_project_gate(projects_full, description, ocr_text, proj, confidence,
 def vision_data(root: Path, file_ref: str, prompt: str = "") -> dict:
     """本地视觉模型看图片(封面帧/截图)给一句话描述+项目候选。敏感文件拒绝;
     模型未启用/不可用时优雅降级,不移动文件。只连配置的本地端点。"""
-    con = awm.connect(root)
-    ensure_schema(con)
-    row = awm.find_file(con, file_ref)
-    if row is None:
-        return {"ok": False, "error": f"文件不存在或为敏感文件:{file_ref}",
-                "hint": "敏感工作区文件永不送模型;用 search 查文件ID。"}
-    p = root / row["path"]
-    if row["type"] != "图片" or not p.is_file():
-        return {"ok": False, "error": "视觉判断只支持已归档图片文件",
-                "hint": "视频先抽封面帧成图片再判断;音频用 transcribe。"}
-    if p.stat().st_size > 20 * 1024 * 1024:
-        return {"ok": False, "error": "图片超过 20MB,不送本地视觉模型",
-                "hint": "先压缩/缩放图片再判断。"}
-    cfg = _raw_model_config(root)
-    if not cfg.get("enabled"):
-        return {"ok": False, "degraded": True,
-                "error": "本地小模型增强未启用(默认关),视觉判断跳过,文件保持原样",
-                "hint": "awm model-autoconnect 自动接入本机模型,或 model-config --enable。"}
-    projects_full = awm.load_projects(con)
-    projects = [x["name"] for x in projects_full]
-    prompt = prompt or (
-        "看这张图片,用中文一句话描述画面内容,抄出图中文字(OCR),"
-        "并判断最可能属于哪个项目。没有把握就 project 给空,不要因为"
-        "只有一个候选就硬选;只有描述或图中文字明确含项目相关词才选。"
-        f"候选项目:{projects}。只输出 JSON:"
-        '{"description":"一句话描述","ocr_text":"图中文字或空",'
-        '"project":"项目名或空","confidence":0到1,'
-        '"evidence":["描述或图中文字里逐字出现的依据词"]}')
-    b64 = base64.b64encode(p.read_bytes()).decode()
-    provider, endpoint = awm._role_endpoint(cfg, "vision")
-    base = str(endpoint).rstrip("/")
-    try:
-        if provider == "openai-compatible":
-            url = base + "/v1/chat/completions"
-            mime = "image/png" if p.suffix.lower() == ".png" else "image/jpeg"
-            body = {"model": cfg["vision_model"], "temperature": 0,
-                    "messages": [{"role": "user", "content": [
-                        {"type": "text", "text": prompt},
-                        {"type": "image_url",
-                         "image_url": {"url": f"data:{mime};base64,{b64}"}}]}]}
-        else:
-            url = base + "/api/generate"
-            body = {"model": cfg["vision_model"], "prompt": prompt, "stream": False,
-                    "format": "json", "images": [b64],
-                    "keep_alive": cfg.get("keep_alive", 0)}
-        req = urllib.request.Request(
-            url, data=json.dumps(body).encode(),
-            headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=float(cfg.get("timeout") or 120)) as resp:
-            data = json.loads(resp.read().decode())
-        raw = data["choices"][0]["message"]["content"] \
-            if provider == "openai-compatible" else data.get("response", "")
-        out = raw if isinstance(raw, dict) else json.loads(raw)
-    except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError, TypeError) as e:
-        return {"ok": False, "degraded": True,
-                "error": f"本地视觉模型不可用({cfg['vision_model']} @ {base}):{e}",
-                "hint": "确认 Ollama/LM Studio 已启动且视觉模型已下载;本次跳过,文件保持原样。"}
-    desc = str(out.get("description") or "")[:500]
-    ocr = str(out.get("ocr_text") or out.get("ocr") or "")[:500]
-    raw_proj = str(out.get("project") or "")
-    proj, ev_terms, reject = _vision_project_gate(
-        projects_full, desc, ocr, raw_proj, out.get("confidence"),
-        out.get("evidence"))
-    stored = desc + (f" 图中文字:{ocr}" if ocr else "")
-    con.execute("UPDATE files SET vision_summary=?, embedding='', "
-                "embedding_src='' WHERE id=?", (stored, row["id"]))
-    con.commit()
-    return {"ok": True, "file_id": row["id"], "name": row["name"],
-            "description": desc, "ocr_text": ocr,
-            "suggested_project": proj,
-            "rejected_project": raw_proj if proj is None and raw_proj else None,
-            "evidence_terms": ev_terms, "gate_reason": reject,
-            "confidence": out.get("confidence"),
-            "note": "只给建议不自动移动;建议须过证据门(描述/OCR 含项目"
-                    "关键词,单候选更严),无证据回 null;确认后用 correct 归属"}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        row = awm.find_file(con, file_ref)
+        if row is None:
+            return {"ok": False, "error": f"文件不存在或为敏感文件:{file_ref}",
+                    "hint": "敏感工作区文件永不送模型;用 search 查文件ID。"}
+        p = root / row["path"]
+        if row["type"] != "图片" or not p.is_file():
+            return {"ok": False, "error": "视觉判断只支持已归档图片文件",
+                    "hint": "视频先抽封面帧成图片再判断;音频用 transcribe。"}
+        if p.stat().st_size > 20 * 1024 * 1024:
+            return {"ok": False, "error": "图片超过 20MB,不送本地视觉模型",
+                    "hint": "先压缩/缩放图片再判断。"}
+        cfg = _raw_model_config(root)
+        if not cfg.get("enabled"):
+            return {"ok": False, "degraded": True,
+                    "error": "本地小模型增强未启用(默认关),视觉判断跳过,文件保持原样",
+                    "hint": "awm model-autoconnect 自动接入本机模型,或 model-config --enable。"}
+        projects_full = awm.load_projects(con)
+        projects = [x["name"] for x in projects_full]
+        prompt = prompt or (
+            "看这张图片,用中文一句话描述画面内容,抄出图中文字(OCR),"
+            "并判断最可能属于哪个项目。没有把握就 project 给空,不要因为"
+            "只有一个候选就硬选;只有描述或图中文字明确含项目相关词才选。"
+            f"候选项目:{projects}。只输出 JSON:"
+            '{"description":"一句话描述","ocr_text":"图中文字或空",'
+            '"project":"项目名或空","confidence":0到1,'
+            '"evidence":["描述或图中文字里逐字出现的依据词"]}')
+        b64 = base64.b64encode(p.read_bytes()).decode()
+        provider, endpoint = awm._role_endpoint(cfg, "vision")
+        base = str(endpoint).rstrip("/")
+        try:
+            if provider == "openai-compatible":
+                url = base + "/v1/chat/completions"
+                mime = "image/png" if p.suffix.lower() == ".png" else "image/jpeg"
+                body = {"model": cfg["vision_model"], "temperature": 0,
+                        "messages": [{"role": "user", "content": [
+                            {"type": "text", "text": prompt},
+                            {"type": "image_url",
+                             "image_url": {"url": f"data:{mime};base64,{b64}"}}]}]}
+            else:
+                url = base + "/api/generate"
+                body = {"model": cfg["vision_model"], "prompt": prompt, "stream": False,
+                        "format": "json", "images": [b64],
+                        "keep_alive": cfg.get("keep_alive", 0)}
+            req = urllib.request.Request(
+                url, data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=float(cfg.get("timeout") or 120)) as resp:
+                data = json.loads(resp.read().decode())
+            raw = data["choices"][0]["message"]["content"] \
+                if provider == "openai-compatible" else data.get("response", "")
+            out = raw if isinstance(raw, dict) else json.loads(raw)
+        except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError, TypeError) as e:
+            return {"ok": False, "degraded": True,
+                    "error": f"本地视觉模型不可用({cfg['vision_model']} @ {base}):{e}",
+                    "hint": "确认 Ollama/LM Studio 已启动且视觉模型已下载;本次跳过,文件保持原样。"}
+        desc = str(out.get("description") or "")[:500]
+        ocr = str(out.get("ocr_text") or out.get("ocr") or "")[:500]
+        raw_proj = str(out.get("project") or "")
+        proj, ev_terms, reject = _vision_project_gate(
+            projects_full, desc, ocr, raw_proj, out.get("confidence"),
+            out.get("evidence"))
+        stored = desc + (f" 图中文字:{ocr}" if ocr else "")
+        con.execute("UPDATE files SET vision_summary=?, embedding='', "
+                    "embedding_src='' WHERE id=?", (stored, row["id"]))
+        con.commit()
+        return {"ok": True, "file_id": row["id"], "name": row["name"],
+                "description": desc, "ocr_text": ocr,
+                "suggested_project": proj,
+                "rejected_project": raw_proj if proj is None and raw_proj else None,
+                "evidence_terms": ev_terms, "gate_reason": reject,
+                "confidence": out.get("confidence"),
+                "note": "只给建议不自动移动;建议须过证据门(描述/OCR 含项目"
+                        "关键词,单候选更严),无证据回 null;确认后用 correct 归属"}
 
 
 def _find_whisper(cfg: dict, explicit: str = "") -> str:
@@ -1033,65 +1038,65 @@ def transcribe_data(root: Path, file_ref: str, whisper_bin: str = "",
     或 faster-whisper 可选 Python 包(检测到已装才用,只用本地缓存
     模型不联网下载);auto 时优先已有 whisper.cpp,失败/缺失再试
     faster-whisper。都没装时优雅降级给安装提示,不上传任何音频。"""
-    con = awm.connect(root)
-    ensure_schema(con)
-    row = awm.find_file(con, file_ref)
-    if row is None:
-        return {"ok": False, "error": f"文件不存在或为敏感文件:{file_ref}",
-                "hint": "敏感工作区文件不转写;用 search 查文件ID。"}
-    p = root / row["path"]
-    if row["type"] not in ("音频", "视频") or not p.is_file():
-        return {"ok": False, "error": "转写只支持已归档音频/视频文件",
-                "hint": "图片用 vision;文档用 summarize。"}
-    backend = (backend or "auto").strip().lower()
-    if backend not in ("auto", "whisper-cpp", "faster-whisper"):
-        return {"ok": False, "error": f"未知转写后端:{backend}",
-                "hint": "--backend 只能是 auto / whisper-cpp / faster-whisper。"}
-    cfg = _raw_model_config(root)
-    binary = _find_whisper(cfg, whisper_bin)
-    fw_ok = _faster_whisper_available()
-    if whisper_bin and backend == "auto":
-        backend = "whisper-cpp"  # 显式指定命令就只用它,不偷换后端
-    order = []
-    if backend in ("auto", "whisper-cpp") and binary:
-        order.append("whisper-cpp")
-    if backend in ("auto", "faster-whisper") and fw_ok:
-        order.append("faster-whisper")
-    if not order:
-        return {"ok": False, "degraded": True,
-                "error": "没找到本地 whisper 后端(whisper-cli/whisper-cpp/whisper "
-                         "命令,或 faster-whisper Python 包)",
-                "hint": "装 whisper.cpp 后把路径写进 model-config 的 whisper_bin,"
-                        "或 pip install faster-whisper 并预下载模型;"
-                        "本次跳过,文件保持原样,不上传音频。"}
-    errors, text, used, model_name = [], "", "", ""
-    for name in order:
-        try:
-            if name == "whisper-cpp":
-                text = _transcribe_whisper_cpp(
-                    root, row, p, cfg, binary, model_path, language, timeout)
-                model_name = model_path or cfg.get("whisper_model_path", "") \
-                    or cfg.get("whisper_model", "")
-            else:
-                text, model_name = _transcribe_faster_whisper(
-                    p, cfg, model_path, language)
-            used = name
-            break
-        except _TranscribeError as e:
-            errors.append(str(e))
-            if backend != "auto":
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        row = awm.find_file(con, file_ref)
+        if row is None:
+            return {"ok": False, "error": f"文件不存在或为敏感文件:{file_ref}",
+                    "hint": "敏感工作区文件不转写;用 search 查文件ID。"}
+        p = root / row["path"]
+        if row["type"] not in ("音频", "视频") or not p.is_file():
+            return {"ok": False, "error": "转写只支持已归档音频/视频文件",
+                    "hint": "图片用 vision;文档用 summarize。"}
+        backend = (backend or "auto").strip().lower()
+        if backend not in ("auto", "whisper-cpp", "faster-whisper"):
+            return {"ok": False, "error": f"未知转写后端:{backend}",
+                    "hint": "--backend 只能是 auto / whisper-cpp / faster-whisper。"}
+        cfg = _raw_model_config(root)
+        binary = _find_whisper(cfg, whisper_bin)
+        fw_ok = _faster_whisper_available()
+        if whisper_bin and backend == "auto":
+            backend = "whisper-cpp"  # 显式指定命令就只用它,不偷换后端
+        order = []
+        if backend in ("auto", "whisper-cpp") and binary:
+            order.append("whisper-cpp")
+        if backend in ("auto", "faster-whisper") and fw_ok:
+            order.append("faster-whisper")
+        if not order:
+            return {"ok": False, "degraded": True,
+                    "error": "没找到本地 whisper 后端(whisper-cli/whisper-cpp/whisper "
+                             "命令,或 faster-whisper Python 包)",
+                    "hint": "装 whisper.cpp 后把路径写进 model-config 的 whisper_bin,"
+                            "或 pip install faster-whisper 并预下载模型;"
+                            "本次跳过,文件保持原样,不上传音频。"}
+        errors, text, used, model_name = [], "", "", ""
+        for name in order:
+            try:
+                if name == "whisper-cpp":
+                    text = _transcribe_whisper_cpp(
+                        root, row, p, cfg, binary, model_path, language, timeout)
+                    model_name = model_path or cfg.get("whisper_model_path", "") \
+                        or cfg.get("whisper_model", "")
+                else:
+                    text, model_name = _transcribe_faster_whisper(
+                        p, cfg, model_path, language)
+                used = name
                 break
-    if not text:
-        return {"ok": False, "degraded": True,
-                "error": "; ".join(errors) or "转写没有产出文字",
-                "hint": "检查模型文件/本地缓存与音频格式(wav 16kHz 最稳);文件保持原样。"}
-    con.execute("UPDATE files SET transcript=?, embedding='', "
-                "embedding_src='' WHERE id=?", (text[:200000], row["id"]))
-    con.commit()
-    return {"ok": True, "file_id": row["id"], "name": row["name"],
-            "backend": used, "model": model_name,
-            "chars": len(text), "transcript_preview": text[:300],
-            "note": "全文已存索引 transcript 字段,search 关键词/语义均可查;不上传、不送云端"}
+            except _TranscribeError as e:
+                errors.append(str(e))
+                if backend != "auto":
+                    break
+        if not text:
+            return {"ok": False, "degraded": True,
+                    "error": "; ".join(errors) or "转写没有产出文字",
+                    "hint": "检查模型文件/本地缓存与音频格式(wav 16kHz 最稳);文件保持原样。"}
+        con.execute("UPDATE files SET transcript=?, embedding='', "
+                    "embedding_src='' WHERE id=?", (text[:200000], row["id"]))
+        con.commit()
+        return {"ok": True, "file_id": row["id"], "name": row["name"],
+                "backend": used, "model": model_name,
+                "chars": len(text), "transcript_preview": text[:300],
+                "note": "全文已存索引 transcript 字段,search 关键词/语义均可查;不上传、不送云端"}
 
 
 # ---------- 5) adapt 合并备份确认 + 后台检测新工具 ----------
@@ -1109,7 +1114,7 @@ def adapt_apply_data(root: Path, target: str, fragment: str,
     """把 adapt 生成的片段合并进工具真实配置:先备份、默认只出方案(dry-run),
     --confirm 才写;JSON 深合并,文本用标记块幂等追加/替换;可 adapt-restore 恢复。"""
     tgt, frag = Path(target).expanduser(), Path(fragment).expanduser()
-    if tgt.is_symlink() or awm.dest_is_protected(root, tgt.parent):
+    if awm.is_link_path(tgt) or awm.dest_is_protected(root, tgt.parent):
         return {"ok": False, "error": "目标配置是符号链接或在受保护目录内,拒绝写入"}
     if not frag.is_file():
         return {"ok": False, "error": f"片段文件不存在:{frag}",
@@ -1217,25 +1222,25 @@ def version_state_data(root: Path, file_ref: str, state: str, tool: str = "user"
     if state not in VERSION_STATES:
         return {"ok": False, "error": f"状态只能是 {'/'.join(VERSION_STATES)}",
                 "hint": "废弃版 search 默认不回(--include-deprecated 才含),history 仍可查。"}
-    con = awm.connect(root)
-    ensure_schema(con)
-    row = awm.find_file(con, file_ref)
-    if row is None:
-        return {"ok": False, "error": f"文件不存在或为敏感文件:{file_ref}",
-                "hint": "用 search/history 查文件ID。"}
-    blocker = awm.lock_blocker(con, row["id"], tool)
-    if blocker:
-        return {"ok": False, "error": f"文件被 {blocker['tool']} 锁定,改状态已拒绝",
-                "hint": "等 unlock/过期后再改。"}
-    con.execute("UPDATE files SET version_state=?, updated=? WHERE id=?",
-                (state, time.time(), row["id"]))
-    if state == "废弃" and row["is_final"]:
-        con.execute("UPDATE files SET is_final=0 WHERE id=?", (row["id"],))
-    con.commit()
-    awm.audit(root, "version-state", row["name"], tool, f"state={state}")
-    return {"ok": True, "file_id": row["id"], "name": row["name"],
-            "version_no": row["version_no"] or 1, "version_state": state,
-            "note": "废弃版已取消最终标记,search 默认不回" if state == "废弃" else "状态已更新"}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        row = awm.find_file(con, file_ref)
+        if row is None:
+            return {"ok": False, "error": f"文件不存在或为敏感文件:{file_ref}",
+                    "hint": "用 search/history 查文件ID。"}
+        blocker = awm.lock_blocker(con, row["id"], tool)
+        if blocker:
+            return {"ok": False, "error": f"文件被 {blocker['tool']} 锁定,改状态已拒绝",
+                    "hint": "等 unlock/过期后再改。"}
+        con.execute("UPDATE files SET version_state=?, updated=? WHERE id=?",
+                    (state, time.time(), row["id"]))
+        if state == "废弃" and row["is_final"]:
+            con.execute("UPDATE files SET is_final=0 WHERE id=?", (row["id"],))
+        con.commit()
+        awm.audit(root, "version-state", row["name"], tool, f"state={state}")
+        return {"ok": True, "file_id": row["id"], "name": row["name"],
+                "version_no": row["version_no"] or 1, "version_state": state,
+                "note": "废弃版已取消最终标记,search 默认不回" if state == "废弃" else "状态已更新"}
 
 
 def _meta_of(row) -> dict:
@@ -1253,140 +1258,140 @@ def _meta_of(row) -> dict:
 
 def version_compare_data(root: Path, ref_a: str, ref_b: str) -> dict:
     """两版本元数据 diff;文本文件附行数增减统计(不回全文,省 token)。"""
-    con = awm.connect(root)
-    ensure_schema(con)
-    a, b = awm.find_file(con, ref_a), awm.find_file(con, ref_b)
-    if a is None or b is None:
-        return {"ok": False, "error": "两个文件都要存在且非敏感",
-                "hint": "用 history 查版本链里的文件ID再对比。"}
-    ma, mb = _meta_of(a), _meta_of(b)
-    diff = {k: {"a": ma[k], "b": mb[k]} for k in ma if ma[k] != mb[k] and k != "id"}
-    out = {"ok": True, "a": ma, "b": mb, "diff": diff,
-           "same_content": bool(a["hash"]) and a["hash"] == b["hash"],
-           "size_delta": (b["size"] or 0) - (a["size"] or 0)}
-    pa, pb = root / a["path"], root / b["path"]
-    if pa.suffix.lower() in awm.TEXT_EXTS and pb.suffix.lower() in awm.TEXT_EXTS \
-            and pa.is_file() and pb.is_file() \
-            and pa.stat().st_size <= 262144 and pb.stat().st_size <= 262144:
-        la = pa.read_text(encoding="utf-8", errors="ignore").splitlines()
-        lb = pb.read_text(encoding="utf-8", errors="ignore").splitlines()
-        sm = difflib.SequenceMatcher(None, la, lb)
-        added = removed = 0
-        for tag, i1, i2, j1, j2 in sm.get_opcodes():
-            if tag in ("insert", "replace"):
-                added += j2 - j1
-            if tag in ("delete", "replace"):
-                removed += i2 - i1
-        out["text_diff"] = {"lines_a": len(la), "lines_b": len(lb),
-                            "added_lines": added, "removed_lines": removed,
-                            "similarity": round(sm.ratio(), 3)}
-    return out
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        a, b = awm.find_file(con, ref_a), awm.find_file(con, ref_b)
+        if a is None or b is None:
+            return {"ok": False, "error": "两个文件都要存在且非敏感",
+                    "hint": "用 history 查版本链里的文件ID再对比。"}
+        ma, mb = _meta_of(a), _meta_of(b)
+        diff = {k: {"a": ma[k], "b": mb[k]} for k in ma if ma[k] != mb[k] and k != "id"}
+        out = {"ok": True, "a": ma, "b": mb, "diff": diff,
+               "same_content": bool(a["hash"]) and a["hash"] == b["hash"],
+               "size_delta": (b["size"] or 0) - (a["size"] or 0)}
+        pa, pb = root / a["path"], root / b["path"]
+        if pa.suffix.lower() in awm.TEXT_EXTS and pb.suffix.lower() in awm.TEXT_EXTS \
+                and pa.is_file() and pb.is_file() \
+                and pa.stat().st_size <= 262144 and pb.stat().st_size <= 262144:
+            la = pa.read_text(encoding="utf-8", errors="ignore").splitlines()
+            lb = pb.read_text(encoding="utf-8", errors="ignore").splitlines()
+            sm = difflib.SequenceMatcher(None, la, lb)
+            added = removed = 0
+            for tag, i1, i2, j1, j2 in sm.get_opcodes():
+                if tag in ("insert", "replace"):
+                    added += j2 - j1
+                if tag in ("delete", "replace"):
+                    removed += i2 - i1
+            out["text_diff"] = {"lines_a": len(la), "lines_b": len(lb),
+                                "added_lines": added, "removed_lines": removed,
+                                "similarity": round(sm.ratio(), 3)}
+        return out
 
 
 # ---------- 11) 大文件/冷文件策略与归档登记 ----------
 def storage_report_data(root: Path, large_mb: float = 500, cold_days: float = 180,
                         limit: int = 20) -> dict:
-    con = awm.connect(root)
-    ensure_schema(con)
-    now = time.time()
-    rows = con.execute(
-        "SELECT * FROM files WHERE sensitive=0 AND status!='丢失'").fetchall()
-    large = sorted([r for r in rows if (r["size"] or 0) >= large_mb * 1024 * 1024],
-                   key=lambda r: -(r["size"] or 0))[:limit]
-    cold = sorted([r for r in rows
-                   if (now - (r["updated"] or now)) >= cold_days * 86400
-                   and not (r["cold_archive"] if "cold_archive" in r.keys() else "")],
-                  key=lambda r: r["updated"] or 0)[:limit]
-    by_project, by_type = {}, {}
-    for r in rows:
-        by_project[r["project"] or "待归类"] = by_project.get(r["project"] or "待归类", 0) + (r["size"] or 0)
-        by_type[r["type"]] = by_type.get(r["type"], 0) + (r["size"] or 0)
-    usage = shutil.disk_usage(root)
-    def fmt(r):
-        return {"id": r["id"], "name": r["name"], "path": r["path"],
-                "project": r["project"], "size": r["size"],
-                "size_human": awm.human_size(r["size"] or 0),
-                "days_since_update": int((now - (r["updated"] or now)) / 86400),
-                "cold_archive": (r["cold_archive"] if "cold_archive" in r.keys() else "") or ""}
-    return {"workspace": str(root), "file_count": len(rows),
-            "total_bytes": sum(r["size"] or 0 for r in rows),
-            "disk": {"total": usage.total, "free": usage.free,
-                     "free_human": awm.human_size(usage.free),
-                     "warn": usage.free < 10 * 1024 ** 3},
-            "large_files": [fmt(r) for r in large], "large_threshold_mb": large_mb,
-            "cold_files": [fmt(r) for r in cold], "cold_threshold_days": cold_days,
-            "by_project_bytes": by_project, "by_type_bytes": by_type,
-            "advice": "大文件/冷文件可 cold-archive 移到移动硬盘并登记,索引仍可查现地址;"
-                      "重复份先看 dupes,安装包看 installers,都不自动删"}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        now = time.time()
+        rows = con.execute(
+            "SELECT * FROM files WHERE sensitive=0 AND status!='丢失'").fetchall()
+        large = sorted([r for r in rows if (r["size"] or 0) >= large_mb * 1024 * 1024],
+                       key=lambda r: -(r["size"] or 0))[:limit]
+        cold = sorted([r for r in rows
+                       if (now - (r["updated"] or now)) >= cold_days * 86400
+                       and not (r["cold_archive"] if "cold_archive" in r.keys() else "")],
+                      key=lambda r: r["updated"] or 0)[:limit]
+        by_project, by_type = {}, {}
+        for r in rows:
+            by_project[r["project"] or "待归类"] = by_project.get(r["project"] or "待归类", 0) + (r["size"] or 0)
+            by_type[r["type"]] = by_type.get(r["type"], 0) + (r["size"] or 0)
+        usage = shutil.disk_usage(root)
+        def fmt(r):
+            return {"id": r["id"], "name": r["name"], "path": r["path"],
+                    "project": r["project"], "size": r["size"],
+                    "size_human": awm.human_size(r["size"] or 0),
+                    "days_since_update": int((now - (r["updated"] or now)) / 86400),
+                    "cold_archive": (r["cold_archive"] if "cold_archive" in r.keys() else "") or ""}
+        return {"workspace": str(root), "file_count": len(rows),
+                "total_bytes": sum(r["size"] or 0 for r in rows),
+                "disk": {"total": usage.total, "free": usage.free,
+                         "free_human": awm.human_size(usage.free),
+                         "warn": usage.free < 10 * 1024 ** 3},
+                "large_files": [fmt(r) for r in large], "large_threshold_mb": large_mb,
+                "cold_files": [fmt(r) for r in cold], "cold_threshold_days": cold_days,
+                "by_project_bytes": by_project, "by_type_bytes": by_type,
+                "advice": "大文件/冷文件可 cold-archive 移到移动硬盘并登记,索引仍可查现地址;"
+                          "重复份先看 dupes,安装包看 installers,都不自动删"}
 
 
 def cold_archive_data(root: Path, file_ref: str, dest_dir: str,
                       confirm: bool = False, tool: str = "user") -> dict:
     """冷归档:默认只出方案;--confirm 才移动到外部目录并登记 cold_archive,
     索引保留记录(search 可查、标注冷归档地址),旧路径进 path_history。"""
-    con = awm.connect(root)
-    ensure_schema(con)
-    row = awm.find_file(con, file_ref)
-    if row is None:
-        return {"ok": False, "error": f"文件不存在或为敏感文件:{file_ref}",
-                "hint": "敏感文件不冷归档;用 storage-report 看候选。"}
-    blocker = awm.lock_blocker(con, row["id"], tool)
-    if blocker:
-        return {"ok": False, "error": f"文件被 {blocker['tool']} 锁定,冷归档已拒绝",
-                "hint": "等 unlock/过期后再归档。"}
-    src = awm.safe_indexed_path(root, row)
-    if src is None:
-        return {"ok": False, "error": "文件路径不安全,拒绝冷归档"}
-    dest_root = Path(dest_dir).expanduser().resolve()
-    if awm.dest_is_protected(root, dest_root):
-        return {"ok": False, "error": "冷归档目标不能在敏感工作区或索引目录内"}
-    plan = {"ok": True, "file_id": row["id"], "name": row["name"],
-            "from": row["path"], "to_dir": str(dest_root),
-            "size": row["size"], "size_human": awm.human_size(row["size"] or 0)}
-    if not confirm:
-        plan.update({"applied": False,
-                     "note": "只是方案,没移动;确认移动硬盘已接好后加 --confirm"})
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        row = awm.find_file(con, file_ref)
+        if row is None:
+            return {"ok": False, "error": f"文件不存在或为敏感文件:{file_ref}",
+                    "hint": "敏感文件不冷归档;用 storage-report 看候选。"}
+        blocker = awm.lock_blocker(con, row["id"], tool)
+        if blocker:
+            return {"ok": False, "error": f"文件被 {blocker['tool']} 锁定,冷归档已拒绝",
+                    "hint": "等 unlock/过期后再归档。"}
+        src = awm.safe_indexed_path(root, row)
+        if src is None:
+            return {"ok": False, "error": "文件路径不安全,拒绝冷归档"}
+        dest_root = Path(dest_dir).expanduser().resolve()
+        if awm.dest_is_protected(root, dest_root):
+            return {"ok": False, "error": "冷归档目标不能在敏感工作区或索引目录内"}
+        plan = {"ok": True, "file_id": row["id"], "name": row["name"],
+                "from": row["path"], "to_dir": str(dest_root),
+                "size": row["size"], "size_human": awm.human_size(row["size"] or 0)}
+        if not confirm:
+            plan.update({"applied": False,
+                         "note": "只是方案,没移动;确认移动硬盘已接好后加 --confirm"})
+            return plan
+        if not src.is_file():
+            return {"ok": False, "error": "文件在磁盘上找不到", "hint": "先 sync/doctor。"}
+        dest_root.mkdir(parents=True, exist_ok=True)
+        dest = awm.unique_dest(dest_root / row["name"])
+        shutil.move(str(src), str(dest))
+        con.execute("UPDATE files SET cold_archive=?, status='冷归档', updated=? WHERE id=?",
+                    (str(dest), time.time(), row["id"]))
+        record_path(con, row["id"], row["path"], str(dest), "冷归档到外部目录")
+        con.commit()
+        awm.audit(root, "cold-archive", row["name"], tool, f"to={dest_root}")
+        plan.update({"applied": True, "cold_archive": str(dest),
+                     "note": "已移走并登记;search 仍能查到并标注冷归档地址,取回用 cold-restore"})
         return plan
-    if not src.is_file():
-        return {"ok": False, "error": "文件在磁盘上找不到", "hint": "先 sync/doctor。"}
-    dest_root.mkdir(parents=True, exist_ok=True)
-    dest = awm.unique_dest(dest_root / row["name"])
-    shutil.move(str(src), str(dest))
-    con.execute("UPDATE files SET cold_archive=?, status='冷归档', updated=? WHERE id=?",
-                (str(dest), time.time(), row["id"]))
-    record_path(con, row["id"], row["path"], str(dest), "冷归档到外部目录")
-    con.commit()
-    awm.audit(root, "cold-archive", row["name"], tool, f"to={dest_root}")
-    plan.update({"applied": True, "cold_archive": str(dest),
-                 "note": "已移走并登记;search 仍能查到并标注冷归档地址,取回用 cold-restore"})
-    return plan
 
 
 def cold_restore_data(root: Path, file_ref: str, tool: str = "user") -> dict:
-    con = awm.connect(root)
-    ensure_schema(con)
-    row = awm.find_file(con, file_ref)
-    if row is None or not (row["cold_archive"] if "cold_archive" in row.keys() else ""):
-        return {"ok": False, "error": "该文件没有冷归档登记",
-                "hint": "storage-report/cold-archive 先登记,或 search 查文件ID。"}
-    src = Path(row["cold_archive"])
-    if src.is_symlink() or not src.is_file():
-        return {"ok": False, "error": f"冷归档文件不在登记地址:{src}",
-                "hint": "接上移动硬盘,或确认文件没被手动改名。"}
-    _probe = (root / row["path"]).resolve()
-    if not awm.is_within(_probe, root) or awm.dest_is_protected(root, _probe.parent):
-        return {"ok": False, "error": "原路径不安全,拒绝取回"}
-    dest = awm.unique_dest(root / row["path"])
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(src), str(dest))
-    rel = awm.rel_posix(dest, root)
-    con.execute("UPDATE files SET cold_archive='', status='已归档', path=?, name=?,"
-                " updated=? WHERE id=?", (rel, dest.name, time.time(), row["id"]))
-    record_path(con, row["id"], str(src), rel, "冷归档取回")
-    con.commit()
-    awm.audit(root, "cold-restore", dest.name, tool, "ok")
-    return {"ok": True, "file_id": row["id"], "name": dest.name, "path": rel,
-            "note": "已取回工作区原位置(重名自动改名)"}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        row = awm.find_file(con, file_ref)
+        if row is None or not (row["cold_archive"] if "cold_archive" in row.keys() else ""):
+            return {"ok": False, "error": "该文件没有冷归档登记",
+                    "hint": "storage-report/cold-archive 先登记,或 search 查文件ID。"}
+        src = Path(row["cold_archive"])
+        if awm.is_link_path(src) or not src.is_file():
+            return {"ok": False, "error": f"冷归档文件不在登记地址:{src}",
+                    "hint": "接上移动硬盘,或确认文件没被手动改名。"}
+        _probe = (root / row["path"]).resolve()
+        if not awm.is_within(_probe, root) or awm.dest_is_protected(root, _probe.parent):
+            return {"ok": False, "error": "原路径不安全,拒绝取回"}
+        dest = awm.unique_dest(root / row["path"])
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dest))
+        rel = awm.rel_posix(dest, root)
+        con.execute("UPDATE files SET cold_archive='', status='已归档', path=?, name=?,"
+                    " updated=? WHERE id=?", (rel, dest.name, time.time(), row["id"]))
+        record_path(con, row["id"], str(src), rel, "冷归档取回")
+        con.commit()
+        awm.audit(root, "cold-restore", dest.name, tool, "ok")
+        return {"ok": True, "file_id": row["id"], "name": dest.name, "path": rel,
+                "note": "已取回工作区原位置(重名自动改名)"}
 
 
 # ---------- 13) 审计一屏 ----------
@@ -1426,115 +1431,115 @@ def import_apply_decisions(root: Path, source_dir, mode: str = "copy",
         return {"ok": False, "error": f"要导入的目录不存在:{src_dir}", "hint": "先 import-scan。"}
     if awm.source_overlaps_workspace(root, src_dir):
         return {"ok": False, "error": "导入源与统一工作区重叠,拒绝", "hint": "选工作区之外的目录。"}
-    con = awm.connect(root)
-    ensure_schema(con)
-    entries = awm._scan_import_tree(src_dir)
-    existing = {p["name"] for p in awm.load_projects(con)}
-    # 先按决策定每个顶层目录的目标项目
-    target_of = {}
-    for top in sorted({e["top"] for e in entries if e["top"]}):
-        d = decisions.get(top) or {}
-        if d.get("action") == "exclude":
-            target_of[top] = None
-            continue
-        target = awm.validate_project_name(d.get("merge_into") or d.get("rename") or top)
-        if not target:
-            target_of[top] = None
-            continue
-        target_of[top] = target
-        needs_project = any(e["top"] == top and not e.get("bundle")
-                            and not e["installer"] and not e["sensitive"]
-                            for e in entries)
-        if needs_project and target not in existing:
-            _pd = awm.safe_project_dir(root, target)
-            if _pd is None:
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        entries = awm._scan_import_tree(src_dir)
+        existing = {p["name"] for p in awm.load_projects(con)}
+        # 先按决策定每个顶层目录的目标项目
+        target_of = {}
+        for top in sorted({e["top"] for e in entries if e["top"]}):
+            d = decisions.get(top) or {}
+            if d.get("action") == "exclude":
                 target_of[top] = None
                 continue
-            for sub in awm.PROJECT_SUBDIRS:
-                (_pd / sub).mkdir(parents=True, exist_ok=True)
-            con.execute("INSERT OR IGNORE INTO projects(id,name,aliases,keywords,created)"
-                        " VALUES(?,?,?,?,?)",
-                        (uuid.uuid4().hex[:12], target, "[]", "[]", time.time()))
-            existing.add(target)
-    projects = active_projects(con, awm.load_projects(con))
-    batch = "import-gui-" + uuid.uuid4().hex[:8]
-    counts, skipped_locked = {}, []
-    for e in entries:
-        p, rel = e["path"], e["rel"]
-        if e["top"] and target_of.get(e["top"]) is None:
-            counts["排除"] = counts.get("排除", 0) + 1
-            continue
-        h = "" if e["sensitive"] or e.get("bundle") else awm.file_hash(p)
-        canonical = None
-        if h:
-            canonical = con.execute(
-                "SELECT * FROM files WHERE hash=? AND status NOT IN ('丢失','重复')"
-                " ORDER BY updated LIMIT 1", (h,)).fetchone()
-        if canonical is not None and awm.lock_blocker(con, canonical["id"], "user"):
-            skipped_locked.append(p.name)
-            counts["跳过-锁定"] = counts.get("跳过-锁定", 0) + 1
-            continue
-        vault_zone = ""
-        if e["sensitive"]:
-            dest = awm.unique_dest(awm.ensure_vault(root) / awm.VAULT_INNER / p.name)
-            project, status, category, vault_zone = "", "敏感", "敏感", awm.VAULT_INNER
-        elif canonical is not None:
-            dest = awm.unique_dest(root / "重复文件" / p.name)
-            project, status, category = canonical["project"], "重复", "重复"
-        elif e["installer"]:
-            dest = awm.unique_dest(root / "软件安装包" / p.name)
-            project, status, category = ("软件安装包", "已归类",
-                                         "应用包" if e.get("bundle") else "安装包")
-        elif e["top"]:
-            project = target_of[e["top"]]
-            dest = awm.unique_dest((awm.safe_project_dir(root, project) or (root / "待归类")) / "下载归档"
-                                   / Path(*rel.parts[1:]))
-            status, category = "已归档", "归档"
-        else:
-            scores = sorted(((awm.score_project(p, proj)
-                              + learned_boost(con, p, proj["name"]), proj["name"])
-                             for proj in projects), reverse=True)
-            top_score, top_name = scores[0] if scores else (0, "")
-            second = scores[1][0] if len(scores) > 1 else 0
-            if top_score > 0 and top_score > second:
-                project = top_name
-                dest = awm.unique_dest((awm.safe_project_dir(root, project) or (root / "待归类")) / "下载归档" / p.name)
+            target = awm.validate_project_name(d.get("merge_into") or d.get("rename") or top)
+            if not target:
+                target_of[top] = None
+                continue
+            target_of[top] = target
+            needs_project = any(e["top"] == top and not e.get("bundle")
+                                and not e["installer"] and not e["sensitive"]
+                                for e in entries)
+            if needs_project and target not in existing:
+                _pd = awm.safe_project_dir(root, target)
+                if _pd is None:
+                    target_of[top] = None
+                    continue
+                for sub in awm.PROJECT_SUBDIRS:
+                    (_pd / sub).mkdir(parents=True, exist_ok=True)
+                con.execute("INSERT OR IGNORE INTO projects(id,name,aliases,keywords,created)"
+                            " VALUES(?,?,?,?,?)",
+                            (uuid.uuid4().hex[:12], target, "[]", "[]", time.time()))
+                existing.add(target)
+        projects = active_projects(con, awm.load_projects(con))
+        batch = "import-gui-" + uuid.uuid4().hex[:8]
+        counts, skipped_locked = {}, []
+        for e in entries:
+            p, rel = e["path"], e["rel"]
+            if e["top"] and target_of.get(e["top"]) is None:
+                counts["排除"] = counts.get("排除", 0) + 1
+                continue
+            h = "" if e["sensitive"] or e.get("bundle") else awm.file_hash(p)
+            canonical = None
+            if h:
+                canonical = con.execute(
+                    "SELECT * FROM files WHERE hash=? AND status NOT IN ('丢失','重复')"
+                    " ORDER BY updated LIMIT 1", (h,)).fetchone()
+            if canonical is not None and awm.lock_blocker(con, canonical["id"], "user"):
+                skipped_locked.append(p.name)
+                counts["跳过-锁定"] = counts.get("跳过-锁定", 0) + 1
+                continue
+            vault_zone = ""
+            if e["sensitive"]:
+                dest = awm.unique_dest(awm.ensure_vault(root) / awm.VAULT_INNER / p.name)
+                project, status, category, vault_zone = "", "敏感", "敏感", awm.VAULT_INNER
+            elif canonical is not None:
+                dest = awm.unique_dest(root / "重复文件" / p.name)
+                project, status, category = canonical["project"], "重复", "重复"
+            elif e["installer"]:
+                dest = awm.unique_dest(root / "软件安装包" / p.name)
+                project, status, category = ("软件安装包", "已归类",
+                                             "应用包" if e.get("bundle") else "安装包")
+            elif e["top"]:
+                project = target_of[e["top"]]
+                dest = awm.unique_dest((awm.safe_project_dir(root, project) or (root / "待归类")) / "下载归档"
+                                       / Path(*rel.parts[1:]))
                 status, category = "已归档", "归档"
             else:
-                dest = awm.unique_dest(root / "待归类" / p.name)
-                project, status, category = "", "待归类", "待归类"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if mode == "move":
-            shutil.move(str(p), str(dest))
-        elif e.get("bundle"):
-            shutil.copytree(str(p), str(dest), symlinks=True)
-        else:
-            shutil.copy2(str(p), str(dest))
-        if e["sensitive"]:
-            try:
-                awm.restrict_path(dest)
-            except OSError:
-                pass
-        fid = uuid.uuid4().hex[:12]
-        con.execute(
-            "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,"
-            "updated,sensitive,vault_zone) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (fid, dest.name, awm.rel_posix(dest, root), project,
-             f"首次导入(GUI确认):{src_dir}", awm.detect_type(dest),
-             awm.detect_version(dest.name), status, h, e["size"], time.time(),
-             1 if e["sensitive"] else 0, vault_zone))
-        con.execute("INSERT INTO moves(batch,file_id,from_path,to_path,ts,mode)"
-                    " VALUES(?,?,?,?,?,?)", (batch, fid, str(p), str(dest), time.time(), mode))
-        record_path(con, fid, str(p), awm.rel_posix(dest, root), "首次导入")
-        if category == "归档" and project:
-            awm.auto_link_version(con, fid, dest.name, project, "import")
-        counts[category] = counts.get(category, 0) + 1
-    con.commit()
-    awm.audit(root, "import-apply-gui", str(src_dir), "user",
-              f"mode={mode} counts={counts} batch={batch}")
-    return {"ok": True, "batch": batch, "mode": mode, "counts": counts,
-            "skipped_locked": skipped_locked,
-            "note": "可用 awm undo 撤销这一批(复制模式删副本,原文件未动)"}
+                scores = sorted(((awm.score_project(p, proj)
+                                  + learned_boost(con, p, proj["name"]), proj["name"])
+                                 for proj in projects), reverse=True)
+                top_score, top_name = scores[0] if scores else (0, "")
+                second = scores[1][0] if len(scores) > 1 else 0
+                if top_score > 0 and top_score > second:
+                    project = top_name
+                    dest = awm.unique_dest((awm.safe_project_dir(root, project) or (root / "待归类")) / "下载归档" / p.name)
+                    status, category = "已归档", "归档"
+                else:
+                    dest = awm.unique_dest(root / "待归类" / p.name)
+                    project, status, category = "", "待归类", "待归类"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if mode == "move":
+                shutil.move(str(p), str(dest))
+            elif e.get("bundle"):
+                shutil.copytree(str(p), str(dest), symlinks=True)
+            else:
+                shutil.copy2(str(p), str(dest))
+            if e["sensitive"]:
+                try:
+                    awm.restrict_path(dest)
+                except OSError:
+                    pass
+            fid = uuid.uuid4().hex[:12]
+            con.execute(
+                "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,"
+                "updated,sensitive,vault_zone) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (fid, dest.name, awm.rel_posix(dest, root), project,
+                 f"首次导入(GUI确认):{src_dir}", awm.detect_type(dest),
+                 awm.detect_version(dest.name), status, h, e["size"], time.time(),
+                 1 if e["sensitive"] else 0, vault_zone))
+            con.execute("INSERT INTO moves(batch,file_id,from_path,to_path,ts,mode)"
+                        " VALUES(?,?,?,?,?,?)", (batch, fid, str(p), str(dest), time.time(), mode))
+            record_path(con, fid, str(p), awm.rel_posix(dest, root), "首次导入")
+            if category == "归档" and project:
+                awm.auto_link_version(con, fid, dest.name, project, "import")
+            counts[category] = counts.get(category, 0) + 1
+        con.commit()
+        awm.audit(root, "import-apply-gui", str(src_dir), "user",
+                  f"mode={mode} counts={counts} batch={batch}")
+        return {"ok": True, "batch": batch, "mode": mode, "counts": counts,
+                "skipped_locked": skipped_locked,
+                "note": "可用 awm undo 撤销这一批(复制模式删副本,原文件未动)"}
 
 
 
@@ -1544,79 +1549,82 @@ def _est_tokens(chars):
     return max(0, (int(chars)+1)//2)
 
 def quota_record_data(root, kind, tool="", project="", items=0, chars=0, note=""):
-    con=awm.connect(root); ensure_schema(con)
-    est=_est_tokens(chars); eid=uuid.uuid4().hex[:12]
-    con.execute("INSERT INTO quota_events VALUES(?,?,?,?,?,?,?,?,?)",
-        (eid,time.time(),kind,tool,project,int(items),int(chars),est,note[:200]))
-    con.commit()
-    return {"ok":True,"id":eid,"kind":kind,"tool":tool,"project":project,
-            "items":int(items),"chars":int(chars),"tokens_saved_est":est,
-            "note":"估算值(字符数/2),不是模型厂商账单"}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        est=_est_tokens(chars); eid=uuid.uuid4().hex[:12]
+        con.execute("INSERT INTO quota_events VALUES(?,?,?,?,?,?,?,?,?)",
+            (eid,time.time(),kind,tool,project,int(items),int(chars),est,note[:200]))
+        con.commit()
+        return {"ok":True,"id":eid,"kind":kind,"tool":tool,"project":project,
+                "items":int(items),"chars":int(chars),"tokens_saved_est":est,
+                "note":"估算值(字符数/2),不是模型厂商账单"}
 
 def quota_data(root, days=30):
-    con=awm.connect(root); ensure_schema(con)
-    since=time.time()-max(1,days)*86400
-    rows=con.execute("SELECT kind,COUNT(*) n,SUM(items) items,SUM(chars) chars,SUM(tokens_saved_est) est FROM quota_events WHERE ts>=? GROUP BY kind ORDER BY est DESC",(since,)).fetchall()
-    by=[{"kind":r["kind"],"events":r["n"],"items":r["items"] or 0,"chars":r["chars"] or 0,"tokens_saved_est":r["est"] or 0} for r in rows]
-    recent=[dict(r) for r in con.execute("SELECT kind,tool,project,items,chars,tokens_saved_est,note,ts FROM quota_events WHERE ts>=? ORDER BY ts DESC LIMIT 10",(since,))]
-    for r in recent: r["ts"]=time.strftime("%Y-%m-%d %H:%M",time.localtime(r["ts"]))
-    return {"days":days,"events":sum(x["events"] for x in by),
-      "items":sum(x["items"] for x in by),"chars":sum(x["chars"] for x in by),
-      "tokens_saved_est":sum(x["tokens_saved_est"] for x in by),
-      "by_kind":by,"recent":recent,
-      "note":"本地程序代替AI扫目录/读全量索引的估算节省(字符数/2);不是账单,不能当厂商用量"}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        since=time.time()-max(1,days)*86400
+        rows=con.execute("SELECT kind,COUNT(*) n,SUM(items) items,SUM(chars) chars,SUM(tokens_saved_est) est FROM quota_events WHERE ts>=? GROUP BY kind ORDER BY est DESC",(since,)).fetchall()
+        by=[{"kind":r["kind"],"events":r["n"],"items":r["items"] or 0,"chars":r["chars"] or 0,"tokens_saved_est":r["est"] or 0} for r in rows]
+        recent=[dict(r) for r in con.execute("SELECT kind,tool,project,items,chars,tokens_saved_est,note,ts FROM quota_events WHERE ts>=? ORDER BY ts DESC LIMIT 10",(since,))]
+        for r in recent: r["ts"]=time.strftime("%Y-%m-%d %H:%M",time.localtime(r["ts"]))
+        return {"days":days,"events":sum(x["events"] for x in by),
+          "items":sum(x["items"] for x in by),"chars":sum(x["chars"] for x in by),
+          "tokens_saved_est":sum(x["tokens_saved_est"] for x in by),
+          "by_kind":by,"recent":recent,
+          "note":"本地程序代替AI扫目录/读全量索引的估算节省(字符数/2);不是账单,不能当厂商用量"}
 
 def handoff_data(root, project, from_tool="", to_tool="", note="", next_steps="", out=""):
-    con=awm.connect(root); ensure_schema(con)
-    projs={x["name"]:x for x in awm.load_projects(con)}
-    # 支持别名
-    real=project
-    if real not in projs:
-        for n,x in projs.items():
-            if project in x["aliases"]: real=n;break
-    if real not in projs:
-        return {"ok":False,"error":f"项目不存在:{project}","hint":"awm projects 看项目名。"}
-    files=[dict(r) for r in con.execute(
-      "SELECT id,name,path,type,version,status,size,updated,sensitive FROM files WHERE project=? AND sensitive=0 AND status NOT IN ('丢失','重复') ORDER BY updated DESC LIMIT 30",(real,))]
-    files=[f for f in files if not awm.blocked_file_row(root,f)]
-    total=con.execute("SELECT COUNT(*) c,COALESCE(SUM(LENGTH(name)+LENGTH(path)+40),0) chars FROM files WHERE project=? AND sensitive=0 AND status NOT IN ('丢失','重复')",(real,)).fetchone()
-    changes=awm.changes_data(con,since=0,limit=10,project=real) if hasattr(awm,"changes_data") else {"changes":[],"next_since":0}
-    locks=[dict(r) for r in con.execute("SELECT l.file_id,l.tool,l.note,l.expires,f.name FROM locks l LEFT JOIN files f ON f.id=l.file_id WHERE l.expires>? AND COALESCE(f.sensitive,0)=0",(time.time(),))]
-    ts=time.strftime("%Y-%m-%d %H:%M")
-    lines=[f"# AI 交接包 · {real}","",f"生成时间:{ts}"+(f" · 从 {from_tool}" if from_tool else "")+(f" → {to_tool}" if to_tool else ""),"",
-      "## 先读这几句","- 一个项目只有一个工作区,就在下面这个目录,不要另建。","- 先查索引,不要扫全盘找文件:`awm search <工作区> --project "+real+" --keyword <词>`",
-      "- 敏感工作区禁止进入;需要敏感文件必须等用户授权。","- 改文件前先加锁,改完解锁;新版本用 version 登记。",""]
-    if note: lines+=["## 当前状态",note,""]
-    if next_steps: lines+=["## 下一步",next_steps,""]
-    lines+=["## 项目文件(最近30个,最终版优先看 status)"]
-    if files:
-        for f in files: lines.append(f"- `{f['path']}` · {f['type'] or '-'} · {f['status']} · {f['size'] or 0} 字节 · ID {f['id']}")
-    else: lines.append("- (暂无文件)")
-    lines+=["",f"项目文件总数:{total['c']}","## 最近变化"]
-    if changes.get("changes"):
-        for c in changes["changes"]: lines.append(f"- {c.get('name','')} · {c.get('kind','')} · {c.get('path','')}")
-    else: lines.append("- (暂无记录)")
-    lines.append(f"变化游标 next_since={changes.get('next_since',0)}:下次 `awm changes <工作区> --since {changes.get('next_since',0)}` 只看增量。")
-    _relay=_relay_latest_row(con,real)
-    if _relay is not None:
-        lines+=["","## 项目接力(最新记录)",RELAY_UNTRUSTED_NOTE,
-          f"- 记录 {_relay['id']} 修订{_relay['revision']} 状态{_relay['status']} 任务{_relay['task_id'] or '-'}",
-          f"- 目标:{_relay['goal'] or '-'}",f"- 进度:{_relay['progress'] or '-'}",
-          f"- 下一步:{_relay['next_steps'] or '-'}",
-          "- 完整记录:`awm relay-show <工作区> --project "+real+"`"]
-    lines+=["","## 当前锁"]
-    lines += [f"- {x['name'] or x['file_id']} 被 {x['tool']} 锁着 {x['note']}" for x in locks] or ["- 无"]
-    text="\n".join(lines)+"\n"
-    dest=Path(out).expanduser() if out else root/"projects"/real/"AI交接包.md"
-    if not dest.is_absolute(): dest=root/dest
-    dest.parent.mkdir(parents=True,exist_ok=True); dest.write_text(text,encoding="utf-8")
-    # 节省估算:若AI自己扫全部文件清单 chars,交接包只读 text;差值计入账本
-    saved=max(0,int(total["chars"] or 0)-len(text))
-    q=quota_record_data(root,"handoff",tool=to_tool or from_tool,project=real,items=int(total["c"]),chars=saved,note="交接包代替全量扫项目")
-    return {"ok":True,"project":real,"path":str(dest),"files_listed":len(files),
-      "file_total":int(total["c"]),"next_since":changes.get("next_since",0),
-      "locks":len(locks),"tokens_saved_est":q["tokens_saved_est"],
-      "note":"敏感文件未写入交接包;换AI工具时把这个文件给它读即可"}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        projs={x["name"]:x for x in awm.load_projects(con)}
+        # 支持别名
+        real=project
+        if real not in projs:
+            for n,x in projs.items():
+                if project in x["aliases"]: real=n;break
+        if real not in projs:
+            return {"ok":False,"error":f"项目不存在:{project}","hint":"awm projects 看项目名。"}
+        files=[dict(r) for r in con.execute(
+          "SELECT id,name,path,type,version,status,size,updated,sensitive FROM files WHERE project=? AND sensitive=0 AND status NOT IN ('丢失','重复') ORDER BY updated DESC LIMIT 30",(real,))]
+        files=[f for f in files if not awm.blocked_file_row(root,f)]
+        total=con.execute("SELECT COUNT(*) c,COALESCE(SUM(LENGTH(name)+LENGTH(path)+40),0) chars FROM files WHERE project=? AND sensitive=0 AND status NOT IN ('丢失','重复')",(real,)).fetchone()
+        changes=awm.changes_data(con,since=0,limit=10,project=real) if hasattr(awm,"changes_data") else {"changes":[],"next_since":0}
+        locks=[dict(r) for r in con.execute("SELECT l.file_id,l.tool,l.note,l.expires,f.name FROM locks l LEFT JOIN files f ON f.id=l.file_id WHERE l.expires>? AND COALESCE(f.sensitive,0)=0",(time.time(),))]
+        ts=time.strftime("%Y-%m-%d %H:%M")
+        lines=[f"# AI 交接包 · {real}","",f"生成时间:{ts}"+(f" · 从 {from_tool}" if from_tool else "")+(f" → {to_tool}" if to_tool else ""),"",
+          "## 先读这几句","- 一个项目只有一个工作区,就在下面这个目录,不要另建。","- 先查索引,不要扫全盘找文件:`awm search <工作区> --project "+real+" --keyword <词>`",
+          "- 敏感工作区禁止进入;需要敏感文件必须等用户授权。","- 改文件前先加锁,改完解锁;新版本用 version 登记。",""]
+        if note: lines+=["## 当前状态",note,""]
+        if next_steps: lines+=["## 下一步",next_steps,""]
+        lines+=["## 项目文件(最近30个,最终版优先看 status)"]
+        if files:
+            for f in files: lines.append(f"- `{f['path']}` · {f['type'] or '-'} · {f['status']} · {f['size'] or 0} 字节 · ID {f['id']}")
+        else: lines.append("- (暂无文件)")
+        lines+=["",f"项目文件总数:{total['c']}","## 最近变化"]
+        if changes.get("changes"):
+            for c in changes["changes"]: lines.append(f"- {c.get('name','')} · {c.get('kind','')} · {c.get('path','')}")
+        else: lines.append("- (暂无记录)")
+        lines.append(f"变化游标 next_since={changes.get('next_since',0)}:下次 `awm changes <工作区> --since {changes.get('next_since',0)}` 只看增量。")
+        _relay=_relay_latest_row(con,real)
+        if _relay is not None:
+            lines+=["","## 项目接力(最新记录)",RELAY_UNTRUSTED_NOTE,
+              f"- 记录 {_relay['id']} 修订{_relay['revision']} 状态{_relay['status']} 任务{_relay['task_id'] or '-'}",
+              f"- 目标:{_relay['goal'] or '-'}",f"- 进度:{_relay['progress'] or '-'}",
+              f"- 下一步:{_relay['next_steps'] or '-'}",
+              "- 完整记录:`awm relay-show <工作区> --project "+real+"`"]
+        lines+=["","## 当前锁"]
+        lines += [f"- {x['name'] or x['file_id']} 被 {x['tool']} 锁着 {x['note']}" for x in locks] or ["- 无"]
+        text="\n".join(lines)+"\n"
+        dest=Path(out).expanduser() if out else root/"projects"/real/"AI交接包.md"
+        if not dest.is_absolute(): dest=root/dest
+        dest.parent.mkdir(parents=True,exist_ok=True); dest.write_text(text,encoding="utf-8")
+        # 节省估算:若AI自己扫全部文件清单 chars,交接包只读 text;差值计入账本
+        saved=max(0,int(total["chars"] or 0)-len(text))
+        q=quota_record_data(root,"handoff",tool=to_tool or from_tool,project=real,items=int(total["c"]),chars=saved,note="交接包代替全量扫项目")
+        return {"ok":True,"project":real,"path":str(dest),"files_listed":len(files),
+          "file_total":int(total["c"]),"next_since":changes.get("next_since",0),
+          "locks":len(locks),"tokens_saved_est":q["tokens_saved_est"],
+          "note":"敏感文件未写入交接包;换AI工具时把这个文件给它读即可"}
 
 # ---------- F01 项目接力包(免费层最小闭环) ----------
 # 结构化接力记录:换 AI 工具不用重讲。记录内容是外部文本,一律非可信:
@@ -1688,55 +1696,56 @@ def relay_create_data(root, project, task_id="", goal="", progress="",
                       next_steps="", open_issues=None, decisions=None,
                       checks=None, file_ids=None, source_tool="",
                       to_tool="", base_id="", _supersede_status=""):
-    con = awm.connect(root); ensure_schema(con)
-    real, pid = _relay_project(con, project)
-    if real is None:
-        return {"ok": False, "error": f"项目不存在:{project}",
-                "hint": "awm projects 看项目名。"}
-    if not str(source_tool or "").strip():
-        return {"ok": False, "error": "必须指定来源工具(--from-tool)",
-                "hint": "接力记录要记清是谁交出的。"}
-    latest = _relay_latest_row(con, real, task_id)
-    # 冲突处理:已有未作废记录时,必须以它为 base 才能续写,防两工具互相覆盖
-    if latest is not None and base_id != latest["id"]:
-        return {"ok": False, "conflict": True,
-                "error": "接力冲突:已有更新的接力记录,未覆盖",
-                "latest_id": latest["id"], "latest_revision": latest["revision"],
-                "hint": "先 relay-show 看最新记录,确认后带 --base <latest_id> 再写。"}
-    refs, excluded_files = _relay_file_refs(root, con, file_ids)
-    redactions = 0
-    fields = {}
-    for k, v in (("goal", goal), ("progress", progress), ("next_steps", next_steps)):
-        fields[k], c = _relay_scrub(v); redactions += c
-    lists = {}
-    for k, v in (("open_issues", open_issues), ("decisions", decisions),
-                 ("checks", checks)):
-        lists[k], c = _relay_scrub_list(v); redactions += c
-    rid = "relay-" + uuid.uuid4().hex[:12]
-    now = time.time()
-    revision = (latest["revision"] + 1) if latest is not None else 1
-    con.execute(
-        "INSERT INTO relay_records(id,project,project_id,task_id,goal,progress,"
-        "next_steps,open_issues,decisions,file_refs,checks,source_tool,to_tool,"
-        "status,supersedes,revision,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (rid, real, pid, str(task_id or "")[:100], fields["goal"],
-         fields["progress"], fields["next_steps"],
-         json.dumps(lists["open_issues"], ensure_ascii=False),
-         json.dumps(lists["decisions"], ensure_ascii=False),
-         json.dumps(refs, ensure_ascii=False),
-         json.dumps(lists["checks"], ensure_ascii=False),
-         str(source_tool)[:50], str(to_tool or "")[:50], "pending",
-         latest["id"] if latest is not None else "", revision, now, now))
-    if latest is not None and _supersede_status:
-        con.execute("UPDATE relay_records SET status=?, updated=? WHERE id=?",
-                    (_supersede_status, now, latest["id"]))
-    con.commit()
-    awm.audit(root, "relay-create", real, str(source_tool), rid)
-    return {"ok": True, "id": rid, "project": real, "project_id": pid,
-            "task_id": str(task_id or ""), "revision": revision,
-            "status": "pending", "file_refs": len(refs),
-            "excluded_sensitive_files": excluded_files,
-            "redactions": redactions, "note": RELAY_UNTRUSTED_NOTE}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        real, pid = _relay_project(con, project)
+        if real is None:
+            return {"ok": False, "error": f"项目不存在:{project}",
+                    "hint": "awm projects 看项目名。"}
+        if not str(source_tool or "").strip():
+            return {"ok": False, "error": "必须指定来源工具(--from-tool)",
+                    "hint": "接力记录要记清是谁交出的。"}
+        latest = _relay_latest_row(con, real, task_id)
+        # 冲突处理:已有未作废记录时,必须以它为 base 才能续写,防两工具互相覆盖
+        if latest is not None and base_id != latest["id"]:
+            return {"ok": False, "conflict": True,
+                    "error": "接力冲突:已有更新的接力记录,未覆盖",
+                    "latest_id": latest["id"], "latest_revision": latest["revision"],
+                    "hint": "先 relay-show 看最新记录,确认后带 --base <latest_id> 再写。"}
+        refs, excluded_files = _relay_file_refs(root, con, file_ids)
+        redactions = 0
+        fields = {}
+        for k, v in (("goal", goal), ("progress", progress), ("next_steps", next_steps)):
+            fields[k], c = _relay_scrub(v); redactions += c
+        lists = {}
+        for k, v in (("open_issues", open_issues), ("decisions", decisions),
+                     ("checks", checks)):
+            lists[k], c = _relay_scrub_list(v); redactions += c
+        rid = "relay-" + uuid.uuid4().hex[:12]
+        now = time.time()
+        revision = (latest["revision"] + 1) if latest is not None else 1
+        con.execute(
+            "INSERT INTO relay_records(id,project,project_id,task_id,goal,progress,"
+            "next_steps,open_issues,decisions,file_refs,checks,source_tool,to_tool,"
+            "status,supersedes,revision,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (rid, real, pid, str(task_id or "")[:100], fields["goal"],
+             fields["progress"], fields["next_steps"],
+             json.dumps(lists["open_issues"], ensure_ascii=False),
+             json.dumps(lists["decisions"], ensure_ascii=False),
+             json.dumps(refs, ensure_ascii=False),
+             json.dumps(lists["checks"], ensure_ascii=False),
+             str(source_tool)[:50], str(to_tool or "")[:50], "pending",
+             latest["id"] if latest is not None else "", revision, now, now))
+        if latest is not None and _supersede_status:
+            con.execute("UPDATE relay_records SET status=?, updated=? WHERE id=?",
+                        (_supersede_status, now, latest["id"]))
+        con.commit()
+        awm.audit(root, "relay-create", real, str(source_tool), rid)
+        return {"ok": True, "id": rid, "project": real, "project_id": pid,
+                "task_id": str(task_id or ""), "revision": revision,
+                "status": "pending", "file_refs": len(refs),
+                "excluded_sensitive_files": excluded_files,
+                "redactions": redactions, "note": RELAY_UNTRUSTED_NOTE}
 
 def _relay_resolve_refs(root, con, refs):
     out = []
@@ -1786,97 +1795,102 @@ def _relay_row_data(root, con, row):
     return data
 
 def relay_show_data(root, project="", task_id="", relay_id=""):
-    con = awm.connect(root); ensure_schema(con)
-    if relay_id:
-        row = con.execute("SELECT * FROM relay_records WHERE id=?",
-                          (relay_id,)).fetchone()
-    else:
-        real, _pid = _relay_project(con, project)
-        if real is None:
-            return {"ok": False, "error": f"项目不存在:{project}"}
-        row = _relay_latest_row(con, real, task_id)
-    if row is None:
-        return {"ok": False, "error": "没有接力记录",
-                "hint": "先用 relay-create 写一条。"}
-    return _relay_row_data(root, con, row)
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        if relay_id:
+            row = con.execute("SELECT * FROM relay_records WHERE id=?",
+                              (relay_id,)).fetchone()
+        else:
+            real, _pid = _relay_project(con, project)
+            if real is None:
+                return {"ok": False, "error": f"项目不存在:{project}"}
+            row = _relay_latest_row(con, real, task_id)
+        if row is None:
+            return {"ok": False, "error": "没有接力记录",
+                    "hint": "先用 relay-create 写一条。"}
+        return _relay_row_data(root, con, row)
 
 def relay_list_data(root, project="", limit=10):
-    con = awm.connect(root); ensure_schema(con)
-    limit = max(1, min(int(limit or 10), _RELAY_LIST_CAP))
-    if project:
-        real, _pid = _relay_project(con, project)
-        if real is None:
-            return {"ok": False, "error": f"项目不存在:{project}"}
-        rows = con.execute(
-            "SELECT id,project,task_id,goal,source_tool,status,revision,created "
-            "FROM relay_records WHERE project=? ORDER BY created DESC LIMIT ?",
-            (real, limit)).fetchall()
-    else:
-        rows = con.execute(
-            "SELECT id,project,task_id,goal,source_tool,status,revision,created "
-            "FROM relay_records ORDER BY created DESC LIMIT ?", (limit,)).fetchall()
-    return {"ok": True, "count": len(rows), "records": [
-        {"id": r["id"], "project": r["project"], "task_id": r["task_id"],
-         "goal": (r["goal"] or "")[:120], "source_tool": r["source_tool"],
-         "status": r["status"], "revision": r["revision"],
-         "created": time.strftime("%Y-%m-%d %H:%M", time.localtime(r["created"]))}
-        for r in rows], "note": RELAY_UNTRUSTED_NOTE}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        limit = max(1, min(int(limit or 10), _RELAY_LIST_CAP))
+        if project:
+            real, _pid = _relay_project(con, project)
+            if real is None:
+                return {"ok": False, "error": f"项目不存在:{project}"}
+            rows = con.execute(
+                "SELECT id,project,task_id,goal,source_tool,status,revision,created "
+                "FROM relay_records WHERE project=? ORDER BY created DESC LIMIT ?",
+                (real, limit)).fetchall()
+        else:
+            rows = con.execute(
+                "SELECT id,project,task_id,goal,source_tool,status,revision,created "
+                "FROM relay_records ORDER BY created DESC LIMIT ?", (limit,)).fetchall()
+        return {"ok": True, "count": len(rows), "records": [
+            {"id": r["id"], "project": r["project"], "task_id": r["task_id"],
+             "goal": (r["goal"] or "")[:120], "source_tool": r["source_tool"],
+             "status": r["status"], "revision": r["revision"],
+             "created": time.strftime("%Y-%m-%d %H:%M", time.localtime(r["created"]))}
+            for r in rows], "note": RELAY_UNTRUSTED_NOTE}
 
 def relay_accept_data(root, relay_id, actor):
-    con = awm.connect(root); ensure_schema(con)
-    row = con.execute("SELECT * FROM relay_records WHERE id=?", (relay_id,)).fetchone()
-    if row is None:
-        return {"ok": False, "error": f"接力记录不存在:{relay_id}"}
-    if row["status"] == "void":
-        return {"ok": False, "error": "该记录已作废,不能接受"}
-    actor = str(actor or "").strip()
-    if not actor:
-        return {"ok": False, "error": "必须指定接受方(--by 工具名或 user)"}
-    if actor == row["source_tool"]:
-        return {"ok": False, "error": "交出方不能自己接受自己的接力记录",
-                "hint": "由接手工具或用户本人 --by user 接受。"}
-    con.execute("UPDATE relay_records SET status='accepted', accepted_by=?, "
-                "updated=? WHERE id=?", (actor, time.time(), relay_id))
-    con.commit()
-    awm.audit(root, "relay-accept", row["project"], actor, relay_id)
-    return {"ok": True, "id": relay_id, "status": "accepted", "accepted_by": actor}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        row = con.execute("SELECT * FROM relay_records WHERE id=?", (relay_id,)).fetchone()
+        if row is None:
+            return {"ok": False, "error": f"接力记录不存在:{relay_id}"}
+        if row["status"] == "void":
+            return {"ok": False, "error": "该记录已作废,不能接受"}
+        actor = str(actor or "").strip()
+        if not actor:
+            return {"ok": False, "error": "必须指定接受方(--by 工具名或 user)"}
+        if actor == row["source_tool"]:
+            return {"ok": False, "error": "交出方不能自己接受自己的接力记录",
+                    "hint": "由接手工具或用户本人 --by user 接受。"}
+        con.execute("UPDATE relay_records SET status='accepted', accepted_by=?, "
+                    "updated=? WHERE id=?", (actor, time.time(), relay_id))
+        con.commit()
+        awm.audit(root, "relay-accept", row["project"], actor, relay_id)
+        return {"ok": True, "id": relay_id, "status": "accepted", "accepted_by": actor}
 
 def relay_void_data(root, relay_id, actor):
-    con = awm.connect(root); ensure_schema(con)
-    row = con.execute("SELECT * FROM relay_records WHERE id=?", (relay_id,)).fetchone()
-    if row is None:
-        return {"ok": False, "error": f"接力记录不存在:{relay_id}"}
-    actor = str(actor or "").strip()
-    if actor not in ("user", row["source_tool"]):
-        return {"ok": False, "error": "只有用户本人或交出方能作废接力记录"}
-    con.execute("UPDATE relay_records SET status='void', updated=? WHERE id=?",
-                (time.time(), relay_id))
-    con.commit()
-    awm.audit(root, "relay-void", row["project"], actor, relay_id)
-    return {"ok": True, "id": relay_id, "status": "void"}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        row = con.execute("SELECT * FROM relay_records WHERE id=?", (relay_id,)).fetchone()
+        if row is None:
+            return {"ok": False, "error": f"接力记录不存在:{relay_id}"}
+        actor = str(actor or "").strip()
+        if actor not in ("user", row["source_tool"]):
+            return {"ok": False, "error": "只有用户本人或交出方能作废接力记录"}
+        con.execute("UPDATE relay_records SET status='void', updated=? WHERE id=?",
+                    (time.time(), relay_id))
+        con.commit()
+        awm.audit(root, "relay-void", row["project"], actor, relay_id)
+        return {"ok": True, "id": relay_id, "status": "void"}
 
 def relay_correct_data(root, relay_id, source_tool, goal=None, progress=None,
                        next_steps=None, open_issues=None, decisions=None,
                        checks=None, file_ids=None):
     """修正=以旧记录为 base 写新修订,旧记录标 corrected,不原地改历史。"""
-    con = awm.connect(root); ensure_schema(con)
-    row = con.execute("SELECT * FROM relay_records WHERE id=?", (relay_id,)).fetchone()
-    if row is None:
-        return {"ok": False, "error": f"接力记录不存在:{relay_id}"}
-    if row["status"] == "void":
-        return {"ok": False, "error": "已作废记录不能修正,重新 relay-create"}
-    old_refs = [r.get("file_id") for r in json.loads(row["file_refs"] or "[]")]
-    return relay_create_data(
-        root, row["project"], task_id=row["task_id"],
-        goal=row["goal"] if goal is None else goal,
-        progress=row["progress"] if progress is None else progress,
-        next_steps=row["next_steps"] if next_steps is None else next_steps,
-        open_issues=json.loads(row["open_issues"] or "[]") if open_issues is None else open_issues,
-        decisions=json.loads(row["decisions"] or "[]") if decisions is None else decisions,
-        checks=json.loads(row["checks"] or "[]") if checks is None else checks,
-        file_ids=old_refs if file_ids is None else file_ids,
-        source_tool=source_tool, to_tool=row["to_tool"], base_id=relay_id,
-        _supersede_status="corrected")
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        row = con.execute("SELECT * FROM relay_records WHERE id=?", (relay_id,)).fetchone()
+        if row is None:
+            return {"ok": False, "error": f"接力记录不存在:{relay_id}"}
+        if row["status"] == "void":
+            return {"ok": False, "error": "已作废记录不能修正,重新 relay-create"}
+        old_refs = [r.get("file_id") for r in json.loads(row["file_refs"] or "[]")]
+        return relay_create_data(
+            root, row["project"], task_id=row["task_id"],
+            goal=row["goal"] if goal is None else goal,
+            progress=row["progress"] if progress is None else progress,
+            next_steps=row["next_steps"] if next_steps is None else next_steps,
+            open_issues=json.loads(row["open_issues"] or "[]") if open_issues is None else open_issues,
+            decisions=json.loads(row["decisions"] or "[]") if decisions is None else decisions,
+            checks=json.loads(row["checks"] or "[]") if checks is None else checks,
+            file_ids=old_refs if file_ids is None else file_ids,
+            source_tool=source_tool, to_tool=row["to_tool"], base_id=relay_id,
+            _supersede_status="corrected")
 
 def relay_export_data(root, relay_id="", project="", task_id="", out=""):
     data = relay_show_data(root, project=project, task_id=task_id, relay_id=relay_id)
@@ -1976,110 +1990,111 @@ def _passport_rel_asset_path(row, project_name):
 
 def passport_build_data(root, project, tools=None):
     """从索引构建护照 dict(不写文件)。敏感/拦截/项目外文件只计数排除。"""
-    con = awm.connect(root); ensure_schema(con)
-    real, pid = _relay_project(con, project)
-    if real is None:
-        return {"ok": False, "error": f"项目不存在:{project}",
-                "hint": "awm projects 看项目名。"}
-    prow = con.execute("SELECT * FROM projects WHERE name=?", (real,)).fetchone()
-    proj_dir = awm.safe_project_dir(root, real)
-    subdirs = []
-    if proj_dir is not None and proj_dir.is_dir():
-        subdirs = sorted(d.name for d in proj_dir.iterdir()
-                         if d.is_dir() and not d.name.startswith("."))
-    assets, excluded = [], {"sensitive_or_blocked": 0, "outside_project": 0,
-                            "lost_or_duplicate": 0}
-    locations = {r["file_id"]: r for r in con.execute(
-        "SELECT * FROM asset_locations")}
-    tool_names = {str(t).strip()[:50] for t in (tools or []) if str(t).strip()}
-    for row in con.execute(
-            "SELECT * FROM files WHERE project=? ORDER BY path", (real,)):
-        if row["sensitive"] or awm.blocked_file_row(root, row):
-            excluded["sensitive_or_blocked"] += 1; continue
-        if row["status"] in ("丢失", "重复"):
-            excluded["lost_or_duplicate"] += 1; continue
-        rel = _passport_rel_asset_path(row, real)
-        if not rel:
-            excluded["outside_project"] += 1; continue
-        h = row["hash"] or ""
-        if not h:
-            p = root / row["path"]
-            if p.is_file() and not p.is_symlink():
-                h = awm.file_hash(p)
-        assets.append({
-            "file_id": row["id"], "name": row["name"], "path": rel,
-            "type": row["type"] or "", "size": row["size"] or 0,
-            "sha256": h, "version_no": row["version_no"] or 1,
-            "is_final": bool(row["is_final"]),
-            "parent_id": row["parent_id"] or "",
-            "source_tool": row["source_tool"] or "",
-            "status": row["status"] or "",
-            "storage": ({"kind": "external",
-                         "device_id": locations[row["id"]]["device_id"],
-                         "device_label": locations[row["id"]]["device_label"] or "",
-                         "external_rel": locations[row["id"]]["external_rel"]}
-                        if row["id"] in locations else {"kind": "local"})})
-        if row["source_tool"]:
-            tool_names.add(str(row["source_tool"])[:50])
-    # 任务/决策引用:最近接力记录(已脱敏),只作引用不作指令
-    relay_refs = []
-    for row in con.execute(
-            "SELECT * FROM relay_records WHERE project=? "
-            "AND status IN ('pending','accepted') ORDER BY created DESC LIMIT 20",
-            (real,)):
-        relay_refs.append({
-            "relay_id": row["id"], "task_id": row["task_id"] or "",
-            "revision": row["revision"], "status": row["status"],
-            "goal": row["goal"], "progress": row["progress"],
-            "next_steps": row["next_steps"],
-            "open_issues": json.loads(row["open_issues"] or "[]"),
-            "decisions": json.loads(row["decisions"] or "[]"),
-            "checks": json.loads(row["checks"] or "[]"),
-            "source_tool": row["source_tool"], "to_tool": row["to_tool"],
-            "file_ids": [r.get("file_id", "") for r in
-                         json.loads(row["file_refs"] or "[]")]})
-        for t in (row["source_tool"], row["to_tool"]):
-            if t:
-                tool_names.add(str(t)[:50])
-    passport = {
-        "schema": PASSPORT_SCHEMA,
-        "schema_version": PASSPORT_VERSION,
-        "project": {
-            "project_id": pid, "name": real,
-            "aliases": json.loads(prow["aliases"] or "[]"),
-            "keywords": json.loads(prow["keywords"] or "[]"),
-            "type": prow["project_type"] or "generic",
-            "lifecycle": prow["lifecycle"] or "活跃"},
-        "layout": {"workspace_path": f"projects/{real}",
-                   "passport_path": f"projects/{real}/{PASSPORT_DIR}/{PASSPORT_FILE}",
-                   "subdirs": subdirs,
-                   "storage_devices": sorted(
-                       {a["storage"]["device_id"]: {
-                           "device_id": a["storage"]["device_id"],
-                           "label": a["storage"].get("device_label", "")}
-                        for a in assets
-                        if a.get("storage", {}).get("kind") == "external"}.values(),
-                       key=lambda x: x["device_id"])},
-        "assets": assets,
-        "relay_refs": relay_refs,
-        "tools": [{"tool": t, "adapter": "rules+mcp", "declared_only": True}
-                  for t in sorted(tool_names)],
-        "permissions": {
-            "sensitive_files_included": False,
-            "grants_included": False,
-            "auto_grant": False,
-            "note": "声明不是授权:敏感文件与授权码不随护照迁移,"
-                    "新环境须由用户重新授权。"},
-        "excluded": excluded,
-        "exported_at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime()),
-        "generator": "one-project-home",
-        "integrity": {"assets_count": len(assets),
-                      "assets_sha256": _passport_digest(pid, assets)},
-    }
-    return {"ok": True, "passport": passport, "project": real,
-            "project_id": pid, "assets": len(assets),
-            "relay_refs": len(relay_refs), "excluded": excluded,
-            "note": _PASSPORT_NOTE}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        real, pid = _relay_project(con, project)
+        if real is None:
+            return {"ok": False, "error": f"项目不存在:{project}",
+                    "hint": "awm projects 看项目名。"}
+        prow = con.execute("SELECT * FROM projects WHERE name=?", (real,)).fetchone()
+        proj_dir = awm.safe_project_dir(root, real)
+        subdirs = []
+        if proj_dir is not None and proj_dir.is_dir():
+            subdirs = sorted(d.name for d in proj_dir.iterdir()
+                             if d.is_dir() and not d.name.startswith("."))
+        assets, excluded = [], {"sensitive_or_blocked": 0, "outside_project": 0,
+                                "lost_or_duplicate": 0}
+        locations = {r["file_id"]: r for r in con.execute(
+            "SELECT * FROM asset_locations")}
+        tool_names = {str(t).strip()[:50] for t in (tools or []) if str(t).strip()}
+        for row in con.execute(
+                "SELECT * FROM files WHERE project=? ORDER BY path", (real,)):
+            if row["sensitive"] or awm.blocked_file_row(root, row):
+                excluded["sensitive_or_blocked"] += 1; continue
+            if row["status"] in ("丢失", "重复"):
+                excluded["lost_or_duplicate"] += 1; continue
+            rel = _passport_rel_asset_path(row, real)
+            if not rel:
+                excluded["outside_project"] += 1; continue
+            h = row["hash"] or ""
+            if not h:
+                p = root / row["path"]
+                if p.is_file() and not awm.is_link_path(p):
+                    h = awm.file_hash(p)
+            assets.append({
+                "file_id": row["id"], "name": row["name"], "path": rel,
+                "type": row["type"] or "", "size": row["size"] or 0,
+                "sha256": h, "version_no": row["version_no"] or 1,
+                "is_final": bool(row["is_final"]),
+                "parent_id": row["parent_id"] or "",
+                "source_tool": row["source_tool"] or "",
+                "status": row["status"] or "",
+                "storage": ({"kind": "external",
+                             "device_id": locations[row["id"]]["device_id"],
+                             "device_label": locations[row["id"]]["device_label"] or "",
+                             "external_rel": locations[row["id"]]["external_rel"]}
+                            if row["id"] in locations else {"kind": "local"})})
+            if row["source_tool"]:
+                tool_names.add(str(row["source_tool"])[:50])
+        # 任务/决策引用:最近接力记录(已脱敏),只作引用不作指令
+        relay_refs = []
+        for row in con.execute(
+                "SELECT * FROM relay_records WHERE project=? "
+                "AND status IN ('pending','accepted') ORDER BY created DESC LIMIT 20",
+                (real,)):
+            relay_refs.append({
+                "relay_id": row["id"], "task_id": row["task_id"] or "",
+                "revision": row["revision"], "status": row["status"],
+                "goal": row["goal"], "progress": row["progress"],
+                "next_steps": row["next_steps"],
+                "open_issues": json.loads(row["open_issues"] or "[]"),
+                "decisions": json.loads(row["decisions"] or "[]"),
+                "checks": json.loads(row["checks"] or "[]"),
+                "source_tool": row["source_tool"], "to_tool": row["to_tool"],
+                "file_ids": [r.get("file_id", "") for r in
+                             json.loads(row["file_refs"] or "[]")]})
+            for t in (row["source_tool"], row["to_tool"]):
+                if t:
+                    tool_names.add(str(t)[:50])
+        passport = {
+            "schema": PASSPORT_SCHEMA,
+            "schema_version": PASSPORT_VERSION,
+            "project": {
+                "project_id": pid, "name": real,
+                "aliases": json.loads(prow["aliases"] or "[]"),
+                "keywords": json.loads(prow["keywords"] or "[]"),
+                "type": prow["project_type"] or "generic",
+                "lifecycle": prow["lifecycle"] or "活跃"},
+            "layout": {"workspace_path": f"projects/{real}",
+                       "passport_path": f"projects/{real}/{PASSPORT_DIR}/{PASSPORT_FILE}",
+                       "subdirs": subdirs,
+                       "storage_devices": sorted(
+                           {a["storage"]["device_id"]: {
+                               "device_id": a["storage"]["device_id"],
+                               "label": a["storage"].get("device_label", "")}
+                            for a in assets
+                            if a.get("storage", {}).get("kind") == "external"}.values(),
+                           key=lambda x: x["device_id"])},
+            "assets": assets,
+            "relay_refs": relay_refs,
+            "tools": [{"tool": t, "adapter": "rules+mcp", "declared_only": True}
+                      for t in sorted(tool_names)],
+            "permissions": {
+                "sensitive_files_included": False,
+                "grants_included": False,
+                "auto_grant": False,
+                "note": "声明不是授权:敏感文件与授权码不随护照迁移,"
+                        "新环境须由用户重新授权。"},
+            "excluded": excluded,
+            "exported_at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime()),
+            "generator": "one-project-home",
+            "integrity": {"assets_count": len(assets),
+                          "assets_sha256": _passport_digest(pid, assets)},
+        }
+        return {"ok": True, "passport": passport, "project": real,
+                "project_id": pid, "assets": len(assets),
+                "relay_refs": len(relay_refs), "excluded": excluded,
+                "note": _PASSPORT_NOTE}
 
 
 def passport_export_data(root, project, out="", tools=None):
@@ -2297,65 +2312,66 @@ def passport_preview_data(root, passport_path):
     passport, check = _passport_load(passport_path)
     if passport is None:
         return check
-    con = awm.connect(root); ensure_schema(con)
-    proj = passport["project"]; name, pid = proj["name"], proj["project_id"]
-    by_name = con.execute("SELECT * FROM projects WHERE name=?", (name,)).fetchone()
-    by_id = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
-    conflicts, missing, mismatched, present = [], [], [], 0
-    external_present, external_offline = [], []
-    if by_name is not None and by_name["id"] != pid:
-        conflicts.append(f"项目名「{name}」已存在但 project_id 不同"
-                         f"({by_name['id']} != {pid}),拒绝覆盖")
-    if by_id is not None and by_id["name"] != name:
-        conflicts.append(f"project_id 已属于项目「{by_id['name']}」,与护照名不一致")
-    for a in passport["assets"]:
-        rel = f"projects/{name}/{a['path']}"
-        disk = root / rel
-        row_id = con.execute("SELECT * FROM files WHERE id=?",
-                             (a["file_id"],)).fetchone() if a["file_id"] else None
-        row_path = con.execute("SELECT * FROM files WHERE path=?",
-                               (rel,)).fetchone()
-        if row_id is not None and (row_id["path"] != rel
-                                   or (a["sha256"] and row_id["hash"]
-                                       and not row_id["hash"].startswith(a["sha256"][:16]))):
-            conflicts.append(f"file_id {a['file_id']} 已登记在 {row_id['path']},与护照不一致")
-            continue
-        if row_path is not None and a["file_id"] and row_path["id"] != a["file_id"]:
-            conflicts.append(f"路径 {rel} 已登记为其他文件 {row_path['id']}")
-            continue
-        storage = a.get("storage") or {"kind": "local"}
-        if storage.get("kind") == "external" and not disk.is_file():
-            dev = _storage_device(con, storage.get("device_id"))
-            if dev is not None and _storage_online(dev)[0]:
-                ext_disk = Path(dev["mount_path"]) / storage["external_rel"]
-                if ext_disk.is_file() and not ext_disk.is_symlink():
-                    if a["sha256"] and not awm.file_hash(ext_disk).startswith(a["sha256"][:16]):
-                        mismatched.append(a["path"])
-                    else:
-                        external_present.append(a["path"]); present += 1
-                    continue
-            external_offline.append(a["path"]); continue
-        if not disk.is_file() or disk.is_symlink():
-            missing.append(a["path"]); continue
-        if a["sha256"] and not awm.file_hash(disk).startswith(a["sha256"][:16]):
-            mismatched.append(a["path"]); continue
-        present += 1
-    return {"ok": True, "mode": "preview", "project": name, "project_id": pid,
-            "project_exists": by_name is not None,
-            "action": "update" if by_name is not None else "create",
-            "assets_total": len(passport["assets"]), "assets_present": present,
-            "assets_missing": missing[:50], "assets_missing_count": len(missing),
-            "assets_external_present": external_present[:50],
-            "assets_external_offline": external_offline[:50],
-            "assets_external_offline_count": len(external_offline),
-            "assets_hash_mismatch": mismatched[:50],
-            "conflicts": conflicts, "warnings": check["warnings"],
-            "relay_refs": len(passport.get("relay_refs") or []),
-            "tools_declared": [t.get("tool", "") for t in passport.get("tools") or []],
-            "blocked": bool(conflicts or mismatched),
-            "note": "预览未写任何文件。确认后 passport-import --confirm 应用;"
-                    "缺失资产先把项目文件夹拷到目标位置,或导入后 sync 找回。"
-                    + _PASSPORT_NOTE}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        proj = passport["project"]; name, pid = proj["name"], proj["project_id"]
+        by_name = con.execute("SELECT * FROM projects WHERE name=?", (name,)).fetchone()
+        by_id = con.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+        conflicts, missing, mismatched, present = [], [], [], 0
+        external_present, external_offline = [], []
+        if by_name is not None and by_name["id"] != pid:
+            conflicts.append(f"项目名「{name}」已存在但 project_id 不同"
+                             f"({by_name['id']} != {pid}),拒绝覆盖")
+        if by_id is not None and by_id["name"] != name:
+            conflicts.append(f"project_id 已属于项目「{by_id['name']}」,与护照名不一致")
+        for a in passport["assets"]:
+            rel = f"projects/{name}/{a['path']}"
+            disk = root / rel
+            row_id = con.execute("SELECT * FROM files WHERE id=?",
+                                 (a["file_id"],)).fetchone() if a["file_id"] else None
+            row_path = con.execute("SELECT * FROM files WHERE path=?",
+                                   (rel,)).fetchone()
+            if row_id is not None and (row_id["path"] != rel
+                                       or (a["sha256"] and row_id["hash"]
+                                           and not row_id["hash"].startswith(a["sha256"][:16]))):
+                conflicts.append(f"file_id {a['file_id']} 已登记在 {row_id['path']},与护照不一致")
+                continue
+            if row_path is not None and a["file_id"] and row_path["id"] != a["file_id"]:
+                conflicts.append(f"路径 {rel} 已登记为其他文件 {row_path['id']}")
+                continue
+            storage = a.get("storage") or {"kind": "local"}
+            if storage.get("kind") == "external" and not disk.is_file():
+                dev = _storage_device(con, storage.get("device_id"))
+                if dev is not None and _storage_online(dev)[0]:
+                    ext_disk = Path(dev["mount_path"]) / storage["external_rel"]
+                    if ext_disk.is_file() and not awm.is_link_path(ext_disk):
+                        if a["sha256"] and not awm.file_hash(ext_disk).startswith(a["sha256"][:16]):
+                            mismatched.append(a["path"])
+                        else:
+                            external_present.append(a["path"]); present += 1
+                        continue
+                external_offline.append(a["path"]); continue
+            if not disk.is_file() or awm.is_link_path(disk):
+                missing.append(a["path"]); continue
+            if a["sha256"] and not awm.file_hash(disk).startswith(a["sha256"][:16]):
+                mismatched.append(a["path"]); continue
+            present += 1
+        return {"ok": True, "mode": "preview", "project": name, "project_id": pid,
+                "project_exists": by_name is not None,
+                "action": "update" if by_name is not None else "create",
+                "assets_total": len(passport["assets"]), "assets_present": present,
+                "assets_missing": missing[:50], "assets_missing_count": len(missing),
+                "assets_external_present": external_present[:50],
+                "assets_external_offline": external_offline[:50],
+                "assets_external_offline_count": len(external_offline),
+                "assets_hash_mismatch": mismatched[:50],
+                "conflicts": conflicts, "warnings": check["warnings"],
+                "relay_refs": len(passport.get("relay_refs") or []),
+                "tools_declared": [t.get("tool", "") for t in passport.get("tools") or []],
+                "blocked": bool(conflicts or mismatched),
+                "note": "预览未写任何文件。确认后 passport-import --confirm 应用;"
+                        "缺失资产先把项目文件夹拷到目标位置,或导入后 sync 找回。"
+                        + _PASSPORT_NOTE}
 
 
 def passport_import_data(root, passport_path, confirm=False):
@@ -2387,126 +2403,127 @@ def passport_import_data(root, passport_path, confirm=False):
         bak = existing_passport.with_name(f"{PASSPORT_FILE}.bak-{stamp}")
         shutil.copy2(existing_passport, bak)
         passport_backup = str(bak)
-    con = awm.connect(root); ensure_schema(con)
-    try:
-        for sub in (passport.get("layout") or {}).get("subdirs") or []:
-            if awm.validate_project_name(sub):
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        try:
+            for sub in (passport.get("layout") or {}).get("subdirs") or []:
+                if awm.validate_project_name(sub):
+                    (proj_dir / sub).mkdir(parents=True, exist_ok=True)
+            for sub in awm.PROJECT_SUBDIRS:
                 (proj_dir / sub).mkdir(parents=True, exist_ok=True)
-        for sub in awm.PROJECT_SUBDIRS:
-            (proj_dir / sub).mkdir(parents=True, exist_ok=True)
-        con.execute(
-            "INSERT INTO projects(id,name,aliases,keywords,created) VALUES(?,?,?,?,?)"
-            " ON CONFLICT(name) DO UPDATE SET aliases=excluded.aliases,"
-            " keywords=excluded.keywords",
-            (pid, name, json.dumps(proj.get("aliases") or [], ensure_ascii=False),
-             json.dumps(proj.get("keywords") or [], ensure_ascii=False),
-             time.time()))
-        con.execute("UPDATE projects SET project_type=?, lifecycle=? WHERE name=?",
-                    (proj.get("type") or "generic",
-                     proj.get("lifecycle") or "活跃", name))
-        registered = missing_registered = 0
-        for a in passport["assets"]:
-            rel = f"projects/{name}/{a['path']}"
-            disk = root / rel
-            present = disk.is_file() and not disk.is_symlink()
-            if present:
-                (proj_dir / Path(a["path"]).parent).mkdir(
-                    parents=True, exist_ok=True)
-            fid = a["file_id"] or uuid.uuid4().hex[:12]
-            status = a.get("status") or "已归档"
-            storage = a.get("storage") or {"kind": "local"}
-            if storage.get("kind") == "external" and not present:
-                status = "外接盘"
-            elif not present:
-                status = "丢失"; missing_registered += 1
             con.execute(
-                "INSERT INTO files(id,name,path,project,source,type,version,"
-                "status,hash,size,updated,sensitive,parent_id,version_no,"
-                "is_final,source_tool) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
-                " ON CONFLICT(id) DO UPDATE SET name=excluded.name,"
-                " path=excluded.path, project=excluded.project,"
-                " type=excluded.type, status=excluded.status,"
-                " hash=excluded.hash, size=excluded.size,"
-                " updated=excluded.updated, parent_id=excluded.parent_id,"
-                " version_no=excluded.version_no, is_final=excluded.is_final,"
-                " source_tool=excluded.source_tool",
-                (fid, a["name"], rel, name, "项目护照导入", a.get("type") or "",
-                 awm.detect_version(a["name"]), status, a.get("sha256") or "",
-                 a.get("size") or 0, time.time(), 0, a.get("parent_id") or "",
-                 a.get("version_no") or 1, 1 if a.get("is_final", True) else 0,
-                 a.get("source_tool") or ""))
-            if storage.get("kind") == "external" and not present:
+                "INSERT INTO projects(id,name,aliases,keywords,created) VALUES(?,?,?,?,?)"
+                " ON CONFLICT(name) DO UPDATE SET aliases=excluded.aliases,"
+                " keywords=excluded.keywords",
+                (pid, name, json.dumps(proj.get("aliases") or [], ensure_ascii=False),
+                 json.dumps(proj.get("keywords") or [], ensure_ascii=False),
+                 time.time()))
+            con.execute("UPDATE projects SET project_type=?, lifecycle=? WHERE name=?",
+                        (proj.get("type") or "generic",
+                         proj.get("lifecycle") or "活跃", name))
+            registered = missing_registered = 0
+            for a in passport["assets"]:
+                rel = f"projects/{name}/{a['path']}"
+                disk = root / rel
+                present = disk.is_file() and not awm.is_link_path(disk)
+                if present:
+                    (proj_dir / Path(a["path"]).parent).mkdir(
+                        parents=True, exist_ok=True)
+                fid = a["file_id"] or uuid.uuid4().hex[:12]
+                status = a.get("status") or "已归档"
+                storage = a.get("storage") or {"kind": "local"}
+                if storage.get("kind") == "external" and not present:
+                    status = "外接盘"
+                elif not present:
+                    status = "丢失"; missing_registered += 1
                 con.execute(
-                    "INSERT INTO asset_locations(file_id,device_id,device_label,"
-                    "external_rel,local_rel,state,updated) VALUES(?,?,?,?,?,'external',?) "
-                    "ON CONFLICT(file_id) DO UPDATE SET device_id=excluded.device_id,"
-                    "device_label=excluded.device_label,external_rel=excluded.external_rel,"
-                    "local_rel=excluded.local_rel,state='external',updated=excluded.updated",
-                    (fid, storage["device_id"], storage.get("device_label", ""),
-                     storage["external_rel"], rel, time.time()))
-            elif present:
-                con.execute("DELETE FROM asset_locations WHERE file_id=?", (fid,))
-            registered += 1
-        relay_imported = 0
-        for ref in passport.get("relay_refs") or []:
-            rid = str(ref.get("relay_id") or "")
-            if not rid or con.execute(
-                    "SELECT id FROM relay_records WHERE id=?", (rid,)).fetchone():
-                continue
-            file_refs = []
-            by_id = {a["file_id"]: a for a in passport["assets"]}
-            for fid in ref.get("file_ids") or []:
-                a = by_id.get(fid)
-                if a:
-                    file_refs.append({
-                        "file_id": fid, "name": a["name"],
-                        "path": f"projects/{name}/{a['path']}",
-                        "version_no": a.get("version_no") or 1,
-                        "hash": (a.get("sha256") or "")[:16],
-                        "size": a.get("size") or 0, "status": a.get("status") or ""})
-            now = time.time()
-            con.execute(
-                "INSERT INTO relay_records(id,project,project_id,task_id,goal,"
-                "progress,next_steps,open_issues,decisions,file_refs,checks,"
-                "source_tool,to_tool,status,supersedes,revision,created,updated)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (rid, name, pid, str(ref.get("task_id") or "")[:100],
-                 _relay_scrub(ref.get("goal"))[0],
-                 _relay_scrub(ref.get("progress"))[0],
-                 _relay_scrub(ref.get("next_steps"))[0],
-                 json.dumps(_relay_scrub_list(ref.get("open_issues"))[0],
-                            ensure_ascii=False),
-                 json.dumps(_relay_scrub_list(ref.get("decisions"))[0],
-                            ensure_ascii=False),
-                 json.dumps(file_refs, ensure_ascii=False),
-                 json.dumps(_relay_scrub_list(ref.get("checks"))[0],
-                            ensure_ascii=False),
-                 str(ref.get("source_tool") or "")[:50],
-                 str(ref.get("to_tool") or "")[:50],
-                 ref.get("status") if ref.get("status") in ("pending", "accepted")
-                 else "pending", "", int(ref.get("revision") or 1), now, now))
-            relay_imported += 1
-        con.commit()
-    except Exception as e:
-        con.rollback(); con.close()
-        shutil.copy2(db_backup, awm.db_path(root))
-        return {"ok": False, "error": f"导入失败已回滚索引:{e}",
-                "backup": str(db_backup)}
-    existing_passport.parent.mkdir(parents=True, exist_ok=True)
-    existing_passport.write_text(
-        json.dumps(passport, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8")
-    awm.audit(root, "passport-import", name, "user", pid)
-    return {"ok": True, "mode": "applied", "project": name, "project_id": pid,
-            "assets_registered": registered,
-            "assets_missing_registered": missing_registered,
-            "assets_missing": preview["assets_missing"],
-            "relay_refs_imported": relay_imported,
-            "passport_path": str(existing_passport),
-            "backup": str(db_backup), "passport_backup": passport_backup,
-            "note": "缺失资产已按护照登记为丢失,把文件拷到项目目录后 awm sync "
-                    "按哈希找回。权限未随护照迁移,敏感文件须重新授权。"
-                    + _PASSPORT_NOTE}
+                    "INSERT INTO files(id,name,path,project,source,type,version,"
+                    "status,hash,size,updated,sensitive,parent_id,version_no,"
+                    "is_final,source_tool) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                    " ON CONFLICT(id) DO UPDATE SET name=excluded.name,"
+                    " path=excluded.path, project=excluded.project,"
+                    " type=excluded.type, status=excluded.status,"
+                    " hash=excluded.hash, size=excluded.size,"
+                    " updated=excluded.updated, parent_id=excluded.parent_id,"
+                    " version_no=excluded.version_no, is_final=excluded.is_final,"
+                    " source_tool=excluded.source_tool",
+                    (fid, a["name"], rel, name, "项目护照导入", a.get("type") or "",
+                     awm.detect_version(a["name"]), status, a.get("sha256") or "",
+                     a.get("size") or 0, time.time(), 0, a.get("parent_id") or "",
+                     a.get("version_no") or 1, 1 if a.get("is_final", True) else 0,
+                     a.get("source_tool") or ""))
+                if storage.get("kind") == "external" and not present:
+                    con.execute(
+                        "INSERT INTO asset_locations(file_id,device_id,device_label,"
+                        "external_rel,local_rel,state,updated) VALUES(?,?,?,?,?,'external',?) "
+                        "ON CONFLICT(file_id) DO UPDATE SET device_id=excluded.device_id,"
+                        "device_label=excluded.device_label,external_rel=excluded.external_rel,"
+                        "local_rel=excluded.local_rel,state='external',updated=excluded.updated",
+                        (fid, storage["device_id"], storage.get("device_label", ""),
+                         storage["external_rel"], rel, time.time()))
+                elif present:
+                    con.execute("DELETE FROM asset_locations WHERE file_id=?", (fid,))
+                registered += 1
+            relay_imported = 0
+            for ref in passport.get("relay_refs") or []:
+                rid = str(ref.get("relay_id") or "")
+                if not rid or con.execute(
+                        "SELECT id FROM relay_records WHERE id=?", (rid,)).fetchone():
+                    continue
+                file_refs = []
+                by_id = {a["file_id"]: a for a in passport["assets"]}
+                for fid in ref.get("file_ids") or []:
+                    a = by_id.get(fid)
+                    if a:
+                        file_refs.append({
+                            "file_id": fid, "name": a["name"],
+                            "path": f"projects/{name}/{a['path']}",
+                            "version_no": a.get("version_no") or 1,
+                            "hash": (a.get("sha256") or "")[:16],
+                            "size": a.get("size") or 0, "status": a.get("status") or ""})
+                now = time.time()
+                con.execute(
+                    "INSERT INTO relay_records(id,project,project_id,task_id,goal,"
+                    "progress,next_steps,open_issues,decisions,file_refs,checks,"
+                    "source_tool,to_tool,status,supersedes,revision,created,updated)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (rid, name, pid, str(ref.get("task_id") or "")[:100],
+                     _relay_scrub(ref.get("goal"))[0],
+                     _relay_scrub(ref.get("progress"))[0],
+                     _relay_scrub(ref.get("next_steps"))[0],
+                     json.dumps(_relay_scrub_list(ref.get("open_issues"))[0],
+                                ensure_ascii=False),
+                     json.dumps(_relay_scrub_list(ref.get("decisions"))[0],
+                                ensure_ascii=False),
+                     json.dumps(file_refs, ensure_ascii=False),
+                     json.dumps(_relay_scrub_list(ref.get("checks"))[0],
+                                ensure_ascii=False),
+                     str(ref.get("source_tool") or "")[:50],
+                     str(ref.get("to_tool") or "")[:50],
+                     ref.get("status") if ref.get("status") in ("pending", "accepted")
+                     else "pending", "", int(ref.get("revision") or 1), now, now))
+                relay_imported += 1
+            con.commit()
+        except Exception as e:
+            con.rollback(); con.close()
+            shutil.copy2(db_backup, awm.db_path(root))
+            return {"ok": False, "error": f"导入失败已回滚索引:{e}",
+                    "backup": str(db_backup)}
+        existing_passport.parent.mkdir(parents=True, exist_ok=True)
+        existing_passport.write_text(
+            json.dumps(passport, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8")
+        awm.audit(root, "passport-import", name, "user", pid)
+        return {"ok": True, "mode": "applied", "project": name, "project_id": pid,
+                "assets_registered": registered,
+                "assets_missing_registered": missing_registered,
+                "assets_missing": preview["assets_missing"],
+                "relay_refs_imported": relay_imported,
+                "passport_path": str(existing_passport),
+                "backup": str(db_backup), "passport_backup": passport_backup,
+                "note": "缺失资产已按护照登记为丢失,把文件拷到项目目录后 awm sync "
+                        "按哈希找回。权限未随护照迁移,敏感文件须重新授权。"
+                        + _PASSPORT_NOTE}
 
 
 def _passport_preview_text(d):
@@ -2538,7 +2555,7 @@ def _storage_marker_path(mount):
 
 def _storage_read_marker(mount):
     p = _storage_marker_path(mount)
-    if p.is_symlink() or not p.is_file():
+    if awm.is_link_path(p) or not p.is_file():
         return None
     try:
         obj = json.loads(p.read_text(encoding="utf-8"))
@@ -2599,87 +2616,89 @@ def storage_register_data(root, label, path, device_id=""):
     if awm.source_overlaps_workspace(root, mount) or awm.dest_is_protected(root, mount):
         return {"ok": False, "error": "外接盘路径不能与统一工作区/敏感区重叠"}
     marker = _storage_read_marker(mount)
-    con = awm.connect(root); ensure_schema(con)
-    by_label = con.execute("SELECT * FROM storage_devices WHERE label=?",
-                           (label,)).fetchone()
-    wanted = str(device_id or "").strip()
-    if marker and wanted and marker["device_id"] != wanted:
-        return {"ok": False, "error": "这块盘已有不同设备 ID,拒绝覆盖标记"}
-    did = wanted or (marker or {}).get("device_id") or ("storage-" + uuid.uuid4().hex[:12])
-    by_id = con.execute("SELECT * FROM storage_devices WHERE id=?", (did,)).fetchone()
-    if by_label is not None and by_label["id"] != did:
-        return {"ok": False, "error": f"卷标「{label}」已登记为另一块盘",
-                "hint": "换一个卷标,或用原盘重新登记。"}
-    if marker is None:
-        try:
-            _storage_marker_path(mount).write_text(json.dumps(
-                {"schema": "one-project-home/storage-device", "device_id": did,
-                 "label": label}, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8")
-        except OSError as e:
-            return {"ok": False, "error": f"无法在外接盘写设备标记:{e}"}
-    now = time.time()
-    con.execute(
-        "INSERT INTO storage_devices(id,label,mount_path,created,updated,last_seen) "
-        "VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET label=excluded.label,"
-        "mount_path=excluded.mount_path,updated=excluded.updated,last_seen=excluded.last_seen",
-        (did, label, str(mount), now, now, now))
-    con.commit()
-    row = con.execute("SELECT * FROM storage_devices WHERE id=?", (did,)).fetchone()
-    awm.audit(root, "storage-register", label, "user", did)
-    return {"ok": True, "device": _storage_device_dict(con, row),
-            "note": "已登记并写入设备标记;换挂载路径后用同卷标重新登记即可认回同一块盘。"}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        by_label = con.execute("SELECT * FROM storage_devices WHERE label=?",
+                               (label,)).fetchone()
+        wanted = str(device_id or "").strip()
+        if marker and wanted and marker["device_id"] != wanted:
+            return {"ok": False, "error": "这块盘已有不同设备 ID,拒绝覆盖标记"}
+        did = wanted or (marker or {}).get("device_id") or ("storage-" + uuid.uuid4().hex[:12])
+        by_id = con.execute("SELECT * FROM storage_devices WHERE id=?", (did,)).fetchone()
+        if by_label is not None and by_label["id"] != did:
+            return {"ok": False, "error": f"卷标「{label}」已登记为另一块盘",
+                    "hint": "换一个卷标,或用原盘重新登记。"}
+        if marker is None:
+            try:
+                _storage_marker_path(mount).write_text(json.dumps(
+                    {"schema": "one-project-home/storage-device", "device_id": did,
+                     "label": label}, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8")
+            except OSError as e:
+                return {"ok": False, "error": f"无法在外接盘写设备标记:{e}"}
+        now = time.time()
+        con.execute(
+            "INSERT INTO storage_devices(id,label,mount_path,created,updated,last_seen) "
+            "VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET label=excluded.label,"
+            "mount_path=excluded.mount_path,updated=excluded.updated,last_seen=excluded.last_seen",
+            (did, label, str(mount), now, now, now))
+        con.commit()
+        row = con.execute("SELECT * FROM storage_devices WHERE id=?", (did,)).fetchone()
+        awm.audit(root, "storage-register", label, "user", did)
+        return {"ok": True, "device": _storage_device_dict(con, row),
+                "note": "已登记并写入设备标记;换挂载路径后用同卷标重新登记即可认回同一块盘。"}
 
 
 def storage_list_data(root, project=""):
-    con = awm.connect(root); ensure_schema(con)
-    devices = [_storage_device_dict(con, r) for r in con.execute(
-        "SELECT * FROM storage_devices ORDER BY created")]
-    for d in devices:
-        if d["online"]:
-            con.execute("UPDATE storage_devices SET last_seen=? WHERE id=?",
-                        (time.time(), d["device_id"]))
-    con.commit()
-    real = ""
-    if project:
-        real, _pid = _relay_project(con, project)
-        if real is None:
-            return {"ok": False, "error": f"项目不存在:{project}"}
-    sql = ("SELECT f.*, a.device_id, a.device_label, a.external_rel, a.local_rel "
-           "FROM files f LEFT JOIN asset_locations a ON a.file_id=f.id "
-           "WHERE f.sensitive=0 AND f.status NOT IN ('丢失','重复')")
-    params = []
-    if real:
-        sql += " AND f.project=?"; params.append(real)
-    locations, local_count, external_count = [], 0, 0
-    dev_by_id = {d["device_id"]: d for d in devices}
-    for r in con.execute(sql + " ORDER BY f.project,f.path", params):
-        if awm.blocked_file_row(root, r):
-            continue
-        if r["device_id"]:
-            external_count += 1
-            dev = dev_by_id.get(r["device_id"])
-            online = bool(dev and dev["online"])
-            locations.append({
-                "file_id": r["id"], "name": r["name"], "project": r["project"],
-                "kind": "external", "device_id": r["device_id"],
-                "device_label": r["device_label"] or (dev or {}).get("label", ""),
-                "external_rel": r["external_rel"], "local_rel": r["local_rel"] or r["path"],
-                "online": online,
-                "current_path": (str(Path(dev["mount_path"]) / r["external_rel"])
-                                 if online else ""),
-                "warning": "" if online else "外接盘离线:路径暂时失效,不要删索引/护照,插回后可拉回"})
-        else:
-            local_count += 1
-            if real:
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        devices = [_storage_device_dict(con, r) for r in con.execute(
+            "SELECT * FROM storage_devices ORDER BY created")]
+        for d in devices:
+            if d["online"]:
+                con.execute("UPDATE storage_devices SET last_seen=? WHERE id=?",
+                            (time.time(), d["device_id"]))
+        con.commit()
+        real = ""
+        if project:
+            real, _pid = _relay_project(con, project)
+            if real is None:
+                return {"ok": False, "error": f"项目不存在:{project}"}
+        sql = ("SELECT f.*, a.device_id, a.device_label, a.external_rel, a.local_rel "
+               "FROM files f LEFT JOIN asset_locations a ON a.file_id=f.id "
+               "WHERE f.sensitive=0 AND f.status NOT IN ('丢失','重复')")
+        params = []
+        if real:
+            sql += " AND f.project=?"; params.append(real)
+        locations, local_count, external_count = [], 0, 0
+        dev_by_id = {d["device_id"]: d for d in devices}
+        for r in con.execute(sql + " ORDER BY f.project,f.path", params):
+            if awm.blocked_file_row(root, r):
+                continue
+            if r["device_id"]:
+                external_count += 1
+                dev = dev_by_id.get(r["device_id"])
+                online = bool(dev and dev["online"])
                 locations.append({
                     "file_id": r["id"], "name": r["name"], "project": r["project"],
-                    "kind": "local", "local_rel": r["path"], "online": True,
-                    "current_path": str(root / r["path"]), "warning": ""})
-    return {"ok": True, "devices": devices, "project": real,
-            "local_assets": local_count, "external_assets": external_count,
-            "locations": locations[:200], "locations_truncated": len(locations) > 200,
-            "note": _STORAGE_NOTE}
+                    "kind": "external", "device_id": r["device_id"],
+                    "device_label": r["device_label"] or (dev or {}).get("label", ""),
+                    "external_rel": r["external_rel"], "local_rel": r["local_rel"] or r["path"],
+                    "online": online,
+                    "current_path": (str(Path(dev["mount_path"]) / r["external_rel"])
+                                     if online else ""),
+                    "warning": "" if online else "外接盘离线:路径暂时失效,不要删索引/护照,插回后可拉回"})
+            else:
+                local_count += 1
+                if real:
+                    locations.append({
+                        "file_id": r["id"], "name": r["name"], "project": r["project"],
+                        "kind": "local", "local_rel": r["path"], "online": True,
+                        "current_path": str(root / r["path"]), "warning": ""})
+        return {"ok": True, "devices": devices, "project": real,
+                "local_assets": local_count, "external_assets": external_count,
+                "locations": locations[:200], "locations_truncated": len(locations) > 200,
+                "note": _STORAGE_NOTE}
 
 
 def _storage_select(root, con, project, file_refs, direction, device_id=""):
@@ -2720,65 +2739,66 @@ def _storage_select(root, con, project, file_refs, direction, device_id=""):
 
 
 def _storage_plan(root, project, device_ref="", file_refs=None, direction="move"):
-    con = awm.connect(root); ensure_schema(con)
-    dev = _storage_device(con, device_ref)
-    if dev is None:
-        return {"ok": False, "error": "外接盘未登记或登记了多块需指定 --device",
-                "hint": "先 storage-register 登记,或 storage-list 看设备。"}
-    picked, real, err = _storage_select(
-        root, con, project, file_refs, direction, dev["id"])
-    if err:
-        return err
-    rows, excluded, pid = picked
-    online, reason = _storage_online(dev)
-    items, conflicts, missing, locked = [], [], [], []
-    total = 0
-    for r in rows:
-        rel = _passport_rel_asset_path(r, real)
-        if not rel:
-            conflicts.append(f"{r['name']}:不在项目目录内,拒绝移动"); continue
-        if direction == "move":
-            src = root / r["path"]
-            external_rel = f"{STORAGE_ROOT}/{pid}/{rel}"
-            dest = Path(dev["mount_path"]) / external_rel
-            local_rel = r["path"]
-        else:
-            external_rel = r["external_rel"]
-            src = Path(dev["mount_path"]) / external_rel
-            local_rel = r["local_rel"] or r["path"]
-            dest = root / local_rel
-        item = {"file_id": r["id"], "name": r["name"], "project": real,
-                "size": r["size"] or 0, "sha256": r["hash"] or "",
-                "from": str(src), "to": str(dest), "local_rel": local_rel,
-                "external_rel": external_rel}
-        items.append(item); total += item["size"]
-        blocker = awm.lock_blocker(con, r["id"], "user")
-        if blocker:
-            locked.append(f"{r['name']}:被 {blocker['tool']} 锁定")
-        if online and (not src.is_file() or src.is_symlink()):
-            missing.append(item["from"])
-        if online and dest.exists():
-            conflicts.append(f"{r['name']}:目标已存在 {dest},拒绝覆盖")
-        if direction == "pull" and awm.dest_is_protected(root, dest.parent):
-            conflicts.append(f"{r['name']}:拉回目标不安全")
-    free = None
-    if online:
-        try:
-            free = shutil.disk_usage(dev["mount_path"] if direction == "move" else root).free
-        except OSError:
-            online, reason = False, "无法读取目标空间"
-    space_ok = free is None or free >= total
-    blocked = bool(not online or conflicts or missing or locked or not space_ok)
-    return {"ok": True, "mode": "preview", "direction": direction,
-            "project": real, "project_id": pid,
-            "device": _storage_device_dict(con, dev), "online": online,
-            "online_reason": reason, "items": items, "count": len(items),
-            "total_bytes": total, "total_human": awm.human_size(total),
-            "free_bytes": free, "space_ok": space_ok, "excluded": excluded,
-            "conflicts": conflicts, "missing": missing, "locked": locked,
-            "blocked": blocked,
-            "note": ("预览未移动。确认后加 --confirm;复制并校验哈希后才删源文件,"
-                     "冲突/离线/空间不足整批停下。敏感文件不移动。")}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        dev = _storage_device(con, device_ref)
+        if dev is None:
+            return {"ok": False, "error": "外接盘未登记或登记了多块需指定 --device",
+                    "hint": "先 storage-register 登记,或 storage-list 看设备。"}
+        picked, real, err = _storage_select(
+            root, con, project, file_refs, direction, dev["id"])
+        if err:
+            return err
+        rows, excluded, pid = picked
+        online, reason = _storage_online(dev)
+        items, conflicts, missing, locked = [], [], [], []
+        total = 0
+        for r in rows:
+            rel = _passport_rel_asset_path(r, real)
+            if not rel:
+                conflicts.append(f"{r['name']}:不在项目目录内,拒绝移动"); continue
+            if direction == "move":
+                src = root / r["path"]
+                external_rel = f"{STORAGE_ROOT}/{pid}/{rel}"
+                dest = Path(dev["mount_path"]) / external_rel
+                local_rel = r["path"]
+            else:
+                external_rel = r["external_rel"]
+                src = Path(dev["mount_path"]) / external_rel
+                local_rel = r["local_rel"] or r["path"]
+                dest = root / local_rel
+            item = {"file_id": r["id"], "name": r["name"], "project": real,
+                    "size": r["size"] or 0, "sha256": r["hash"] or "",
+                    "from": str(src), "to": str(dest), "local_rel": local_rel,
+                    "external_rel": external_rel}
+            items.append(item); total += item["size"]
+            blocker = awm.lock_blocker(con, r["id"], "user")
+            if blocker:
+                locked.append(f"{r['name']}:被 {blocker['tool']} 锁定")
+            if online and (not src.is_file() or awm.is_link_path(src)):
+                missing.append(item["from"])
+            if online and dest.exists():
+                conflicts.append(f"{r['name']}:目标已存在 {dest},拒绝覆盖")
+            if direction == "pull" and awm.dest_is_protected(root, dest.parent):
+                conflicts.append(f"{r['name']}:拉回目标不安全")
+        free = None
+        if online:
+            try:
+                free = shutil.disk_usage(dev["mount_path"] if direction == "move" else root).free
+            except OSError:
+                online, reason = False, "无法读取目标空间"
+        space_ok = free is None or free >= total
+        blocked = bool(not online or conflicts or missing or locked or not space_ok)
+        return {"ok": True, "mode": "preview", "direction": direction,
+                "project": real, "project_id": pid,
+                "device": _storage_device_dict(con, dev), "online": online,
+                "online_reason": reason, "items": items, "count": len(items),
+                "total_bytes": total, "total_human": awm.human_size(total),
+                "free_bytes": free, "space_ok": space_ok, "excluded": excluded,
+                "conflicts": conflicts, "missing": missing, "locked": locked,
+                "blocked": blocked,
+                "note": ("预览未移动。确认后加 --confirm;复制并校验哈希后才删源文件,"
+                         "冲突/离线/空间不足整批停下。敏感文件不移动。")}
 
 
 def storage_move_preview_data(root, project, device="", files=None):
@@ -2827,7 +2847,7 @@ def _storage_apply(root, plan, automatic=False):
             shutil.copy2(passport_path, bak); passport_backup = str(bak)
         for item in plan["items"]:
             src, dest = Path(item["from"]), Path(item["to"])
-            if src.is_symlink() or not src.is_file():
+            if awm.is_link_path(src) or not src.is_file():
                 raise OSError(f"源文件不存在或为链接:{src}")
             expected = item["sha256"] or awm.file_hash(src)
             if awm.file_hash(src) != expected:
@@ -2845,37 +2865,38 @@ def _storage_apply(root, plan, automatic=False):
             copied.append(item)
         for item in copied:
             Path(item["from"]).unlink(); deleted.append(item)
-        con = awm.connect(root); ensure_schema(con)
-        now = time.time()
-        for item in copied:
-            if plan["direction"] == "move":
+        with awm.connect(root) as con:
+            ensure_schema(con)
+            now = time.time()
+            for item in copied:
+                if plan["direction"] == "move":
+                    con.execute(
+                        "INSERT INTO asset_locations(file_id,device_id,device_label,"
+                        "external_rel,local_rel,state,updated) VALUES(?,?,?,?,?,'external',?) "
+                        "ON CONFLICT(file_id) DO UPDATE SET device_id=excluded.device_id,"
+                        "device_label=excluded.device_label,external_rel=excluded.external_rel,"
+                        "local_rel=excluded.local_rel,state='external',updated=excluded.updated",
+                        (item["file_id"], plan["device"]["device_id"],
+                         plan["device"]["label"], item["external_rel"],
+                         item["local_rel"], now))
+                    con.execute("UPDATE files SET status='外接盘',hash=?,updated=? WHERE id=?",
+                                (item["sha256"], now, item["file_id"]))
+                else:
+                    con.execute("DELETE FROM asset_locations WHERE file_id=?",
+                                (item["file_id"],))
+                    con.execute("UPDATE files SET status='已归档',hash=?,updated=? WHERE id=?",
+                                (item["sha256"], now, item["file_id"]))
                 con.execute(
-                    "INSERT INTO asset_locations(file_id,device_id,device_label,"
-                    "external_rel,local_rel,state,updated) VALUES(?,?,?,?,?,'external',?) "
-                    "ON CONFLICT(file_id) DO UPDATE SET device_id=excluded.device_id,"
-                    "device_label=excluded.device_label,external_rel=excluded.external_rel,"
-                    "local_rel=excluded.local_rel,state='external',updated=excluded.updated",
-                    (item["file_id"], plan["device"]["device_id"],
-                     plan["device"]["label"], item["external_rel"],
-                     item["local_rel"], now))
-                con.execute("UPDATE files SET status='外接盘',hash=?,updated=? WHERE id=?",
-                            (item["sha256"], now, item["file_id"]))
-            else:
-                con.execute("DELETE FROM asset_locations WHERE file_id=?",
-                            (item["file_id"],))
-                con.execute("UPDATE files SET status='已归档',hash=?,updated=? WHERE id=?",
-                            (item["sha256"], now, item["file_id"]))
-            con.execute(
-                "INSERT INTO storage_moves(batch,file_id,project,direction,device_id,"
-                "from_path,to_path,hash,automatic,undone,ts) VALUES(?,?,?,?,?,?,?,?,?,0,?)",
-                (batch, item["file_id"], plan["project"], plan["direction"],
-                 plan["device"]["device_id"], item["from"], item["to"],
-                 item["sha256"], 1 if automatic else 0, now))
-            record_path(con, item["file_id"], item["from"], item["to"],
-                        "自动移到外接盘" if automatic and plan["direction"] == "move"
-                        else "移到外接盘" if plan["direction"] == "move"
-                        else "自动拉回本机" if automatic else "拉回本机")
-        con.commit(); con.close()
+                    "INSERT INTO storage_moves(batch,file_id,project,direction,device_id,"
+                    "from_path,to_path,hash,automatic,undone,ts) VALUES(?,?,?,?,?,?,?,?,?,0,?)",
+                    (batch, item["file_id"], plan["project"], plan["direction"],
+                     plan["device"]["device_id"], item["from"], item["to"],
+                     item["sha256"], 1 if automatic else 0, now))
+                record_path(con, item["file_id"], item["from"], item["to"],
+                            "自动移到外接盘" if automatic and plan["direction"] == "move"
+                            else "移到外接盘" if plan["direction"] == "move"
+                            else "自动拉回本机" if automatic else "拉回本机")
+            con.commit()
         exported = passport_export_data(root, plan["project"])
         if not exported.get("ok"):
             raise OSError("护照更新失败:" + str(exported.get("error", "")))
@@ -2962,195 +2983,201 @@ def storage_auto_config_data(root, device="", idle_days=None, min_size_mb=None,
                              pull_projects=None, pull_idle_days=None,
                              pull_max_size_mb=None, max_batch_files=None,
                              max_batch_gb=None, enable=True):
-    con = awm.connect(root); ensure_schema(con)
-    row = _storage_rule_row(con); cur = _storage_rule_dict(row)
-    dev = _storage_device(con, device or cur["device_id"])
-    if dev is None:
-        return {"ok": False, "error": "先登记一块外接盘再设自动规则",
-                "hint": "storage-register --label <卷标> --path <挂载路径>"}
-    def clean_projects(values):
-        out = []
-        for v in values or []:
-            real, _pid = _relay_project(con, str(v).strip())
-            if real is None:
-                return None
-            if real not in out:
-                out.append(real)
-        return out
-    updates = {"device_id": dev["id"], "enabled": 1 if enable else 0}
-    for key, value in (("idle_days", idle_days), ("min_size_mb", min_size_mb),
-                       ("pull_idle_days", pull_idle_days),
-                       ("pull_max_size_mb", pull_max_size_mb),
-                       ("max_batch_files", max_batch_files),
-                       ("max_batch_gb", max_batch_gb)):
-        if value is not None:
-            if float(value) < 0:
-                return {"ok": False, "error": f"{key} 不能为负数"}
-            updates[key] = value
-    for key, values in (("projects", projects),
-                        ("exclude_projects", exclude_projects),
-                        ("pull_projects", pull_projects)):
-        if values is not None:
-            cleaned = clean_projects(values)
-            if cleaned is None:
-                return {"ok": False, "error": f"{key} 含不存在的项目"}
-            updates[key] = json.dumps(cleaned, ensure_ascii=False)
-    sets = ", ".join(f"{k}=?" for k in updates)
-    con.execute(f"UPDATE storage_auto_rules SET {sets},updated=? WHERE id=1",
-                list(updates.values()) + [time.time()]); con.commit()
-    rule = _storage_rule_dict(_storage_rule_row(con))
-    awm.audit(root, "storage-auto-config", dev["label"], "user",
-              f"enabled={rule['enabled']}")
-    return {"ok": True, "rule": rule, "device": _storage_device_dict(con, dev),
-            "note": "规则已保存。之后 storage-auto-run(可放定时任务/watch)自动执行并汇报;"
-                    "离线/冲突/敏感/空间不足才停下问用户。storage-auto-pause 可暂停。"}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        row = _storage_rule_row(con); cur = _storage_rule_dict(row)
+        dev = _storage_device(con, device or cur["device_id"])
+        if dev is None:
+            return {"ok": False, "error": "先登记一块外接盘再设自动规则",
+                    "hint": "storage-register --label <卷标> --path <挂载路径>"}
+        def clean_projects(values):
+            out = []
+            for v in values or []:
+                real, _pid = _relay_project(con, str(v).strip())
+                if real is None:
+                    return None
+                if real not in out:
+                    out.append(real)
+            return out
+        updates = {"device_id": dev["id"], "enabled": 1 if enable else 0}
+        for key, value in (("idle_days", idle_days), ("min_size_mb", min_size_mb),
+                           ("pull_idle_days", pull_idle_days),
+                           ("pull_max_size_mb", pull_max_size_mb),
+                           ("max_batch_files", max_batch_files),
+                           ("max_batch_gb", max_batch_gb)):
+            if value is not None:
+                if float(value) < 0:
+                    return {"ok": False, "error": f"{key} 不能为负数"}
+                updates[key] = value
+        for key, values in (("projects", projects),
+                            ("exclude_projects", exclude_projects),
+                            ("pull_projects", pull_projects)):
+            if values is not None:
+                cleaned = clean_projects(values)
+                if cleaned is None:
+                    return {"ok": False, "error": f"{key} 含不存在的项目"}
+                updates[key] = json.dumps(cleaned, ensure_ascii=False)
+        sets = ", ".join(f"{k}=?" for k in updates)
+        con.execute(f"UPDATE storage_auto_rules SET {sets},updated=? WHERE id=1",
+                    list(updates.values()) + [time.time()]); con.commit()
+        rule = _storage_rule_dict(_storage_rule_row(con))
+        awm.audit(root, "storage-auto-config", dev["label"], "user",
+                  f"enabled={rule['enabled']}")
+        return {"ok": True, "rule": rule, "device": _storage_device_dict(con, dev),
+                "note": "规则已保存。之后 storage-auto-run(可放定时任务/watch)自动执行并汇报;"
+                        "离线/冲突/敏感/空间不足才停下问用户。storage-auto-pause 可暂停。"}
 
 
 def storage_auto_status_data(root):
-    con = awm.connect(root); ensure_schema(con)
-    rule = _storage_rule_dict(_storage_rule_row(con))
-    dev = _storage_device(con, rule["device_id"]) if rule["device_id"] else None
-    last = con.execute(
-        "SELECT batch,direction,COUNT(*) c,MAX(ts) ts FROM storage_moves "
-        "WHERE automatic=1 AND undone=0 GROUP BY batch,direction ORDER BY ts DESC LIMIT 5"
-    ).fetchall()
-    return {"ok": True, "rule": rule,
-            "device": _storage_device_dict(con, dev) if dev else None,
-            "recent_auto_batches": [dict(r) for r in last], "note": _STORAGE_NOTE}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        rule = _storage_rule_dict(_storage_rule_row(con))
+        dev = _storage_device(con, rule["device_id"]) if rule["device_id"] else None
+        last = con.execute(
+            "SELECT batch,direction,COUNT(*) c,MAX(ts) ts FROM storage_moves "
+            "WHERE automatic=1 AND undone=0 GROUP BY batch,direction ORDER BY ts DESC LIMIT 5"
+        ).fetchall()
+        return {"ok": True, "rule": rule,
+                "device": _storage_device_dict(con, dev) if dev else None,
+                "recent_auto_batches": [dict(r) for r in last], "note": _STORAGE_NOTE}
 
 
 def storage_auto_pause_data(root, paused=True):
-    con = awm.connect(root); ensure_schema(con); _storage_rule_row(con)
-    con.execute("UPDATE storage_auto_rules SET paused=?,updated=? WHERE id=1",
-                (1 if paused else 0, time.time())); con.commit()
-    return {"ok": True, "paused": paused,
-            "note": "自动外接盘任务已暂停,手动命令仍可兜底。" if paused
-                    else "自动外接盘任务已恢复。"}
+    with awm.connect(root) as con:
+        ensure_schema(con); _storage_rule_row(con)
+        con.execute("UPDATE storage_auto_rules SET paused=?,updated=? WHERE id=1",
+                    (1 if paused else 0, time.time())); con.commit()
+        return {"ok": True, "paused": paused,
+                "note": "自动外接盘任务已暂停,手动命令仍可兜底。" if paused
+                        else "自动外接盘任务已恢复。"}
 
 
 def storage_auto_run_data(root, dry_run=False):
-    con = awm.connect(root); ensure_schema(con)
-    rule = _storage_rule_dict(_storage_rule_row(con))
-    if not rule["enabled"]:
-        return {"ok": True, "mode": "disabled", "moved": 0, "pulled": 0,
-                "note": "自动规则未启用;storage-auto-config 设一次即可。"}
-    if rule["paused"]:
-        return {"ok": True, "mode": "paused", "moved": 0, "pulled": 0,
-                "note": "自动规则已暂停,未移动任何文件。"}
-    dev = _storage_device(con, rule["device_id"])
-    if dev is None:
-        return {"ok": False, "error": "自动规则的外接盘登记不存在,请用户重新登记"}
-    online, reason = _storage_online(dev)
-    if not online:
-        return {"ok": True, "mode": "offline", "moved": 0, "pulled": 0,
-                "device": _storage_device_dict(con, dev),
-                "note": f"外接盘离线({reason});未移动未删除,插回后下次自动执行。"}
-    now = time.time(); max_files = int(rule["max_batch_files"] or 100)
-    max_bytes = float(rule["max_batch_gb"] or 20) * 1024 ** 3
-    # 拉回优先:指定项目,或最近 pull_idle_days 内有更新的项目资产;
-    # pull_max_size_mb>0 时只自动拉回不大于该大小的文件。
-    real_projects = {r[0] for r in con.execute("SELECT name FROM projects")}
-    pull_by_project = {}
-    for r in con.execute(
-            "SELECT f.* FROM files f JOIN asset_locations a ON a.file_id=f.id "
-            "WHERE a.device_id=? AND f.sensitive=0 ORDER BY f.updated DESC",
-            (dev["id"],)):
-        if awm.blocked_file_row(root, r) or r["project"] not in real_projects:
-            continue
-        recent = (now - (r["updated"] or 0)) <= float(rule["pull_idle_days"]) * 86400
-        if r["project"] in rule["pull_projects"] or recent:
-            if rule["pull_max_size_mb"] and (r["size"] or 0) > rule["pull_max_size_mb"] * 1024 ** 2:
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        rule = _storage_rule_dict(_storage_rule_row(con))
+        if not rule["enabled"]:
+            return {"ok": True, "mode": "disabled", "moved": 0, "pulled": 0,
+                    "note": "自动规则未启用;storage-auto-config 设一次即可。"}
+        if rule["paused"]:
+            return {"ok": True, "mode": "paused", "moved": 0, "pulled": 0,
+                    "note": "自动规则已暂停,未移动任何文件。"}
+        dev = _storage_device(con, rule["device_id"])
+        if dev is None:
+            return {"ok": False, "error": "自动规则的外接盘登记不存在,请用户重新登记"}
+        online, reason = _storage_online(dev)
+        if not online:
+            return {"ok": True, "mode": "offline", "moved": 0, "pulled": 0,
+                    "device": _storage_device_dict(con, dev),
+                    "note": f"外接盘离线({reason});未移动未删除,插回后下次自动执行。"}
+        now = time.time(); max_files = int(rule["max_batch_files"] or 100)
+        max_bytes = float(rule["max_batch_gb"] or 20) * 1024 ** 3
+        # 拉回优先:指定项目,或最近 pull_idle_days 内有更新的项目资产;
+        # pull_max_size_mb>0 时只自动拉回不大于该大小的文件。
+        real_projects = {r[0] for r in con.execute("SELECT name FROM projects")}
+        pull_by_project = {}
+        for r in con.execute(
+                "SELECT f.* FROM files f JOIN asset_locations a ON a.file_id=f.id "
+                "WHERE a.device_id=? AND f.sensitive=0 ORDER BY f.updated DESC",
+                (dev["id"],)):
+            if awm.blocked_file_row(root, r) or r["project"] not in real_projects:
                 continue
-            pull_by_project.setdefault(r["project"], []).append(r["id"])
-    move_by_project = {}
-    for r in con.execute(
-            "SELECT f.* FROM files f LEFT JOIN asset_locations a ON a.file_id=f.id "
-            "WHERE a.file_id IS NULL AND f.sensitive=0 "
-            "AND f.status NOT IN ('丢失','重复') ORDER BY f.size DESC"):
-        if awm.blocked_file_row(root, r) or r["project"] not in real_projects:
-            continue  # 软件安装包/待归类等伪项目不自动移动,也不拖垮整批
-        if rule["projects"] and r["project"] not in rule["projects"]:
-            continue
-        if r["project"] in rule["exclude_projects"] or r["project"] in rule["pull_projects"]:
-            continue
-        idle = (now - (r["updated"] or now)) / 86400
-        if idle < float(rule["idle_days"]):
-            continue
-        if (r["size"] or 0) < float(rule["min_size_mb"]) * 1024 ** 2:
-            continue
-        move_by_project.setdefault(r["project"], []).append(r["id"])
-    plans, budget_files, budget_bytes = [], max_files, max_bytes
-    for direction, grouped in (("pull", pull_by_project), ("move", move_by_project)):
-        for project, ids in grouped.items():
-            chosen = ids[:max(0, budget_files)]
-            if not chosen:
+            recent = (now - (r["updated"] or 0)) <= float(rule["pull_idle_days"]) * 86400
+            if r["project"] in rule["pull_projects"] or recent:
+                if rule["pull_max_size_mb"] and (r["size"] or 0) > rule["pull_max_size_mb"] * 1024 ** 2:
+                    continue
+                pull_by_project.setdefault(r["project"], []).append(r["id"])
+        move_by_project = {}
+        for r in con.execute(
+                "SELECT f.* FROM files f LEFT JOIN asset_locations a ON a.file_id=f.id "
+                "WHERE a.file_id IS NULL AND f.sensitive=0 "
+                "AND f.status NOT IN ('丢失','重复') ORDER BY f.size DESC"):
+            if awm.blocked_file_row(root, r) or r["project"] not in real_projects:
+                continue  # 软件安装包/待归类等伪项目不自动移动,也不拖垮整批
+            if rule["projects"] and r["project"] not in rule["projects"]:
                 continue
-            plan = _storage_plan(root, project, dev["id"], chosen, direction)
-            if not plan.get("ok"):
-                return {"ok": False, "error": plan.get("error", "自动计划失败"),
-                        "note": "已停下,未自动移动。"}
-            while plan["items"] and plan["total_bytes"] > budget_bytes:
-                chosen = chosen[:-1]
+            if r["project"] in rule["exclude_projects"] or r["project"] in rule["pull_projects"]:
+                continue
+            idle = (now - (r["updated"] or now)) / 86400
+            if idle < float(rule["idle_days"]):
+                continue
+            if (r["size"] or 0) < float(rule["min_size_mb"]) * 1024 ** 2:
+                continue
+            move_by_project.setdefault(r["project"], []).append(r["id"])
+        plans, budget_files, budget_bytes = [], max_files, max_bytes
+        for direction, grouped in (("pull", pull_by_project), ("move", move_by_project)):
+            for project, ids in grouped.items():
+                chosen = ids[:max(0, budget_files)]
                 if not chosen:
-                    break
+                    continue
                 plan = _storage_plan(root, project, dev["id"], chosen, direction)
-            if plan["items"]:
-                plans.append(plan); budget_files -= plan["count"]
-                budget_bytes -= plan["total_bytes"]
-    if dry_run:
-        return {"ok": True, "mode": "dry-run", "rule": rule,
-                "plans": [{k: p[k] for k in ("direction", "project", "count",
-                                             "total_bytes", "blocked", "conflicts",
-                                             "missing", "locked", "excluded")}
-                          for p in plans],
-                "note": "只预览未移动。"}
-    results, moved, pulled, stopped = [], 0, 0, []
-    for plan in plans:
-        result = _storage_apply(root, plan, automatic=True)
-        results.append(result)
-        if not result.get("ok"):
-            stopped.append(result.get("error", "自动执行停下")); break
-        if plan["direction"] == "move":
-            moved += result["moved"]
-        else:
-            pulled += result["moved"]
-    return {"ok": not stopped, "mode": "applied", "moved": moved,
-            "pulled": pulled, "results": results, "stopped": stopped,
-            "note": ("自动执行完成并已更新护照;storage-undo 可撤销最近一批。"
-                     if not stopped else "遇到冲突/离线/空间等问题已停下,请用户处理。")}
+                if not plan.get("ok"):
+                    return {"ok": False, "error": plan.get("error", "自动计划失败"),
+                            "note": "已停下,未自动移动。"}
+                while plan["items"] and plan["total_bytes"] > budget_bytes:
+                    chosen = chosen[:-1]
+                    if not chosen:
+                        break
+                    plan = _storage_plan(root, project, dev["id"], chosen, direction)
+                if plan["items"]:
+                    plans.append(plan); budget_files -= plan["count"]
+                    budget_bytes -= plan["total_bytes"]
+        if dry_run:
+            return {"ok": True, "mode": "dry-run", "rule": rule,
+                    "plans": [{k: p[k] for k in ("direction", "project", "count",
+                                                 "total_bytes", "blocked", "conflicts",
+                                                 "missing", "locked", "excluded")}
+                              for p in plans],
+                    "note": "只预览未移动。"}
+        results, moved, pulled, stopped = [], 0, 0, []
+        for plan in plans:
+            result = _storage_apply(root, plan, automatic=True)
+            results.append(result)
+            if not result.get("ok"):
+                stopped.append(result.get("error", "自动执行停下")); break
+            if plan["direction"] == "move":
+                moved += result["moved"]
+            else:
+                pulled += result["moved"]
+        return {"ok": not stopped, "mode": "applied", "moved": moved,
+                "pulled": pulled, "results": results, "stopped": stopped,
+                "note": ("自动执行完成并已更新护照;storage-undo 可撤销最近一批。"
+                         if not stopped else "遇到冲突/离线/空间等问题已停下,请用户处理。")}
 
 
 def storage_undo_data(root, batch=""):
-    con = awm.connect(root); ensure_schema(con)
-    if batch:
-        rows = con.execute(
-            "SELECT * FROM storage_moves WHERE batch=? AND undone=0 ORDER BY id DESC",
-            (batch,)).fetchall()
-    else:
-        latest = con.execute(
-            "SELECT batch FROM storage_moves WHERE undone=0 ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        rows = con.execute(
-            "SELECT * FROM storage_moves WHERE batch=? AND undone=0 ORDER BY id DESC",
-            (latest["batch"],)).fetchall() if latest else []
-    if not rows:
-        return {"ok": False, "error": "没有可撤销的外接盘移动批次"}
-    project, direction = rows[0]["project"], rows[0]["direction"]
-    reverse = "pull" if direction == "move" else "move"
-    plan = _storage_plan(root, project, rows[0]["device_id"],
-                         [r["file_id"] for r in rows], reverse)
-    if not plan.get("ok"):
-        return plan
-    result = _storage_apply(root, plan)
-    if result.get("ok"):
-        con = awm.connect(root); ensure_schema(con)
-        con.execute("UPDATE storage_moves SET undone=1 WHERE batch=?",
-                    (rows[0]["batch"],))
-        con.execute("UPDATE storage_moves SET undone=1 WHERE batch=?",
-                    (result["batch"],)); con.commit()
-        result["undone_batch"] = rows[0]["batch"]
-        result["note"] = "已撤销该批移动并更新护照。"
-    return result
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        if batch:
+            rows = con.execute(
+                "SELECT * FROM storage_moves WHERE batch=? AND undone=0 ORDER BY id DESC",
+                (batch,)).fetchall()
+        else:
+            latest = con.execute(
+                "SELECT batch FROM storage_moves WHERE undone=0 ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            rows = con.execute(
+                "SELECT * FROM storage_moves WHERE batch=? AND undone=0 ORDER BY id DESC",
+                (latest["batch"],)).fetchall() if latest else []
+        if not rows:
+            return {"ok": False, "error": "没有可撤销的外接盘移动批次"}
+        project, direction = rows[0]["project"], rows[0]["direction"]
+        reverse = "pull" if direction == "move" else "move"
+        plan = _storage_plan(root, project, rows[0]["device_id"],
+                             [r["file_id"] for r in rows], reverse)
+        if not plan.get("ok"):
+            return plan
+        result = _storage_apply(root, plan)
+        if result.get("ok"):
+            with awm.connect(root) as con2:
+                ensure_schema(con2)
+                con2.execute("UPDATE storage_moves SET undone=1 WHERE batch=?",
+                            (rows[0]["batch"],))
+                con2.execute("UPDATE storage_moves SET undone=1 WHERE batch=?",
+                            (result["batch"],)); con2.commit()
+            result["undone_batch"] = rows[0]["batch"]
+            result["note"] = "已撤销该批移动并更新护照。"
+        return result
 
 
 def _storage_plan_text(d):
@@ -3655,40 +3682,41 @@ def register(sub):
 
 def _correction_rules_cmd(root, args):
     if args.delete:
-        con = awm.connect(root)
-        ensure_schema(con)
-        cur = con.execute("DELETE FROM correction_rules WHERE id=?", (args.delete,))
-        con.commit()
-        if cur.rowcount != 1:
+        with awm.connect(root) as con:
+            ensure_schema(con)
+            cur = con.execute("DELETE FROM correction_rules WHERE id=?", (args.delete,))
+            con.commit()
+            rowcount = cur.rowcount
+        if rowcount != 1:
             return {"ok": False, "error": f"规则不存在:{args.delete}",
                     "hint": "correction-rules 看规则ID。"}
     return correction_rules_data(root)
 
 
 def _path_history_cmd(root, args):
-    con = awm.connect(root)
-    ensure_schema(con)
-    backfilled = 0
-    if args.backfill:
-        for r in con.execute(
-                "SELECT m.file_id,m.from_path,m.to_path,m.ts FROM moves m"
-                " WHERE m.undone=0 AND NOT EXISTS (SELECT 1 FROM path_history ph"
-                " WHERE ph.file_id=m.file_id AND ph.old_path=m.from_path)").fetchall():
-            con.execute("INSERT INTO path_history(file_id,old_path,new_path,reason,ts)"
-                        " VALUES(?,?,?,?,?)",
-                        (r["file_id"], r["from_path"], r["to_path"], "批次回填", r["ts"]))
-            backfilled += 1
-        con.commit()
-    rows = con.execute(
-        "SELECT ph.* FROM path_history ph LEFT JOIN files f ON f.id=ph.file_id"
-        " WHERE COALESCE(f.sensitive,0)=0 ORDER BY ph.ts DESC LIMIT ?",
-        (max(1, min(args.limit, 200)),)).fetchall()
-    return {"history": [{"file_id": r["file_id"], "old_path": r["old_path"],
-                         "new_path": r["new_path"], "reason": r["reason"] or "",
-                         "ts": time.strftime("%Y-%m-%d %H:%M",
-                                             time.localtime(r["ts"] or 0))}
-                        for r in rows],
-            "count": len(rows), "backfilled": backfilled}
+    with awm.connect(root) as con:
+        ensure_schema(con)
+        backfilled = 0
+        if args.backfill:
+            for r in con.execute(
+                    "SELECT m.file_id,m.from_path,m.to_path,m.ts FROM moves m"
+                    " WHERE m.undone=0 AND NOT EXISTS (SELECT 1 FROM path_history ph"
+                    " WHERE ph.file_id=m.file_id AND ph.old_path=m.from_path)").fetchall():
+                con.execute("INSERT INTO path_history(file_id,old_path,new_path,reason,ts)"
+                            " VALUES(?,?,?,?,?)",
+                            (r["file_id"], r["from_path"], r["to_path"], "批次回填", r["ts"]))
+                backfilled += 1
+            con.commit()
+        rows = con.execute(
+            "SELECT ph.* FROM path_history ph LEFT JOIN files f ON f.id=ph.file_id"
+            " WHERE COALESCE(f.sensitive,0)=0 ORDER BY ph.ts DESC LIMIT ?",
+            (max(1, min(args.limit, 200)),)).fetchall()
+        return {"history": [{"file_id": r["file_id"], "old_path": r["old_path"],
+                             "new_path": r["new_path"], "reason": r["reason"] or "",
+                             "ts": time.strftime("%Y-%m-%d %H:%M",
+                                                 time.localtime(r["ts"] or 0))}
+                            for r in rows],
+                "count": len(rows), "backfilled": backfilled}
 
 
 def _detect_new_tools_cmd(root, args):

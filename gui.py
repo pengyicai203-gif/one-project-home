@@ -844,14 +844,14 @@ load().catch(e=>{document.getElementById('cards').textContent='加载失败:'+e.
 
 
 def pending_data(root: Path, limit=100) -> dict:
-    con = awm.connect(root)
-    rows = con.execute(
-        "SELECT * FROM files WHERE status='待归类' AND sensitive=0 "
-        "ORDER BY updated DESC LIMIT ?", (max(1, min(int(limit), 500)),)).fetchall()
-    rows = [r for r in rows if not awm.blocked_file_row(root, r)]
-    return {"files": [{"id": r["id"], "name": r["name"], "path": r["path"],
-                       "type": r["type"], "size": r["size"]} for r in rows],
-            "count": len(rows)}
+    with awm.connect(root) as con:
+        rows = con.execute(
+            "SELECT * FROM files WHERE status='待归类' AND sensitive=0 "
+            "ORDER BY updated DESC LIMIT ?", (max(1, min(int(limit), 500)),)).fetchall()
+        rows = [r for r in rows if not awm.blocked_file_row(root, r)]
+        return {"files": [{"id": r["id"], "name": r["name"], "path": r["path"],
+                           "type": r["type"], "size": r["size"]} for r in rows],
+                "count": len(rows)}
 
 
 def assign_pending(root: Path, file_id: str, project: str):
@@ -862,49 +862,49 @@ def assign_pending(root: Path, file_id: str, project: str):
     文件被其他工具锁定时拒绝。纠正记审计,供后续学习/微调样本。
     """
     project = str(project or "").strip()
-    con = awm.connect(root)
-    if project not in [p["name"] for p in awm.load_projects(con)]:
-        return None, f"项目「{project}」不存在,先建项目再归属"
-    row = con.execute(
-        "SELECT * FROM files WHERE id=? AND sensitive=0 AND status='待归类'",
-        (str(file_id or ""),)).fetchone()
-    if row is None:
-        return None, "文件不在待归类列表(可能已处理),刷新页面再看"
-    blocker = awm.lock_blocker(con, row["id"], "user")
-    if blocker:
-        return None, f"文件被 {blocker['tool']} 锁定,等它解锁或过期后再归属"
-    src = awm.safe_indexed_path(root, row)
-    if src is None or not src.is_file():
-        return None, "文件路径不安全或在磁盘上找不到,先运行健康检查/sync"
-    _pd = awm.safe_project_dir(root, project)
-    if _pd is None:
-        return None, "项目目录不安全,拒绝归属"
-    dest_dir = _pd / "下载归档"
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = awm.unique_dest(dest_dir / row["name"])
-    batch = "gui-" + secrets.token_hex(4)
-    src.replace(dest)
-    rel = awm.rel_posix(dest, root)
-    con.execute(
-        "UPDATE files SET name=?, path=?, project=?, status='已归档', updated=? WHERE id=?",
-        (dest.name, rel, project, awm.time.time(), row["id"]))
-    con.execute(
-        "INSERT INTO moves(batch,file_id,from_path,to_path,ts,mode) VALUES(?,?,?,?,?,'move')",
-        (batch, row["id"], str(src), str(dest), awm.time.time()))
-    awm.auto_link_version(con, row["id"], dest.name, project, "user")
-    con.commit()
-    # 扩展功能:界面点选即纠正学习 + 旧路径记录,下次同类自动归
-    try:
-        awm_ext.record_path(con, row["id"], str(src), rel, "界面点选归属")
-        _plat = row["source_platform"] if "source_platform" in row.keys() else ""
-        awm_ext.learn_correction(con, dest.name, project, _plat or "")
-    except Exception:
-        pass
-    awm.audit(root, "user-assign", dest.name, "user",
-              f"pending->{project};batch={batch}")
-    return {"file_id": row["id"], "name": dest.name, "path": rel,
-            "project": project, "batch": batch,
-            "note": "已归属;可用 awm undo 撤销这一批"}, ""
+    with awm.connect(root) as con:
+        if project not in [p["name"] for p in awm.load_projects(con)]:
+            return None, f"项目「{project}」不存在,先建项目再归属"
+        row = con.execute(
+            "SELECT * FROM files WHERE id=? AND sensitive=0 AND status='待归类'",
+            (str(file_id or ""),)).fetchone()
+        if row is None:
+            return None, "文件不在待归类列表(可能已处理),刷新页面再看"
+        blocker = awm.lock_blocker(con, row["id"], "user")
+        if blocker:
+            return None, f"文件被 {blocker['tool']} 锁定,等它解锁或过期后再归属"
+        src = awm.safe_indexed_path(root, row)
+        if src is None or not src.is_file():
+            return None, "文件路径不安全或在磁盘上找不到,先运行健康检查/sync"
+        _pd = awm.safe_project_dir(root, project)
+        if _pd is None:
+            return None, "项目目录不安全,拒绝归属"
+        dest_dir = _pd / "下载归档"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = awm.unique_dest(dest_dir / row["name"])
+        batch = "gui-" + secrets.token_hex(4)
+        src.replace(dest)
+        rel = awm.rel_posix(dest, root)
+        con.execute(
+            "UPDATE files SET name=?, path=?, project=?, status='已归档', updated=? WHERE id=?",
+            (dest.name, rel, project, awm.time.time(), row["id"]))
+        con.execute(
+            "INSERT INTO moves(batch,file_id,from_path,to_path,ts,mode) VALUES(?,?,?,?,?,'move')",
+            (batch, row["id"], str(src), str(dest), awm.time.time()))
+        awm.auto_link_version(con, row["id"], dest.name, project, "user")
+        con.commit()
+        # 扩展功能:界面点选即纠正学习 + 旧路径记录,下次同类自动归
+        try:
+            awm_ext.record_path(con, row["id"], str(src), rel, "界面点选归属")
+            _plat = row["source_platform"] if "source_platform" in row.keys() else ""
+            awm_ext.learn_correction(con, dest.name, project, _plat or "")
+        except Exception:
+            pass
+        awm.audit(root, "user-assign", dest.name, "user",
+                  f"pending->{project};batch={batch}")
+        return {"file_id": row["id"], "name": dest.name, "path": rel,
+                "project": project, "batch": batch,
+                "note": "已归属;可用 awm undo 撤销这一批"}, ""
 
 
 # 单用户本地界面:请求串行处理。磁盘每 5 秒自动刷新与写操作并发抢

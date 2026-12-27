@@ -67,130 +67,130 @@ class Tools:
 
     # ---- 查询工具(只读,敏感内容永不出现) ----
     def list_projects(self, _args):
-        con = awm.connect(self.root)
-        projects = []
-        for proj in awm.load_projects(con):
-            n = con.execute(
-                "SELECT COUNT(*) c FROM files WHERE project=? AND status NOT IN ('丢失','重复') AND sensitive=0",
-                (proj["name"],)).fetchone()["c"]
-            projects.append({"name": proj["name"], "files": n,
-                             "aliases": proj["aliases"]})
-        pending = con.execute(
-            "SELECT COUNT(*) c FROM files WHERE status='待归类'").fetchone()["c"]
-        out = {"projects": projects, "待归类": pending}
-        reminder = vault_reminder(con)
-        if reminder:
-            out["敏感工作区"] = reminder
-        return out
+        with awm.connect(self.root) as con:
+            projects = []
+            for proj in awm.load_projects(con):
+                n = con.execute(
+                    "SELECT COUNT(*) c FROM files WHERE project=? AND status NOT IN ('丢失','重复') AND sensitive=0",
+                    (proj["name"],)).fetchone()["c"]
+                projects.append({"name": proj["name"], "files": n,
+                                 "aliases": proj["aliases"]})
+            pending = con.execute(
+                "SELECT COUNT(*) c FROM files WHERE status='待归类'").fetchone()["c"]
+            out = {"projects": projects, "待归类": pending}
+            reminder = vault_reminder(con)
+            if reminder:
+                out["敏感工作区"] = reminder
+            return out
 
     def search_files(self, args):
-        con = awm.connect(self.root)
-        sql = "SELECT * FROM files WHERE status != '丢失' AND sensitive = 0"
-        if not args.get("include_dupes"):
-            sql += " AND status != '重复'"  # 默认只给保留份
-        if not args.get("all_versions"):
-            sql += " AND COALESCE(is_final,1) = 1"  # 默认只回当前最终版
-        params = []
-        if args.get("project"):
-            sql += " AND project = ?"
-            params.append(str(args["project"]))
-        if args.get("type"):
-            sql += " AND type = ?"
-            params.append(str(args["type"]))
-        if args.get("keyword"):
-            sql += " AND (name LIKE ? ESCAPE '\\' OR project LIKE ? ESCAPE '\\')"
-            _k = str(args['keyword']).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            kw = f"%{_k}%"
-            params += [kw, kw]
-        sql += " ORDER BY updated DESC LIMIT ?"
-        limit = clamp_limit(args.get("limit"), default=5, maximum=20)
-        params.append(limit * 5)
-        # 读取拦截:已注入配置/敏感形态文件名不返回名称路径
-        rows = [r for r in con.execute(sql, params).fetchall()
-                if not awm.blocked_file_row(self.root, r)][:limit]
-        out = {"files": [compact_file(r) for r in rows], "count": len(rows)}
-        reminder = vault_reminder(con)
-        if reminder:
-            out["敏感工作区"] = reminder
-        return out
+        with awm.connect(self.root) as con:
+            sql = "SELECT * FROM files WHERE status != '丢失' AND sensitive = 0"
+            if not args.get("include_dupes"):
+                sql += " AND status != '重复'"  # 默认只给保留份
+            if not args.get("all_versions"):
+                sql += " AND COALESCE(is_final,1) = 1"  # 默认只回当前最终版
+            params = []
+            if args.get("project"):
+                sql += " AND project = ?"
+                params.append(str(args["project"]))
+            if args.get("type"):
+                sql += " AND type = ?"
+                params.append(str(args["type"]))
+            if args.get("keyword"):
+                sql += " AND (name LIKE ? ESCAPE '\\' OR project LIKE ? ESCAPE '\\')"
+                _k = str(args['keyword']).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                kw = f"%{_k}%"
+                params += [kw, kw]
+            sql += " ORDER BY updated DESC LIMIT ?"
+            limit = clamp_limit(args.get("limit"), default=5, maximum=20)
+            params.append(limit * 5)
+            # 读取拦截:已注入配置/敏感形态文件名不返回名称路径
+            rows = [r for r in con.execute(sql, params).fetchall()
+                    if not awm.blocked_file_row(self.root, r)][:limit]
+            out = {"files": [compact_file(r) for r in rows], "count": len(rows)}
+            reminder = vault_reminder(con)
+            if reminder:
+                out["敏感工作区"] = reminder
+            return out
 
     def project_summary(self, args):
         name = str(args.get("project") or "")
-        con = awm.connect(self.root)
-        proj = next((p for p in awm.load_projects(con) if p["name"] == name), None)
-        if proj is None:
-            raise ValueError(f"项目不存在: {name}(先用 list_projects 看项目清单)")
-        base = "FROM files WHERE project=? AND status!='丢失' AND sensitive=0 AND status!='重复'"
-        total = con.execute(f"SELECT COUNT(*) c {base}", (name,)).fetchone()["c"]
-        by_type = {r["type"]: r["c"] for r in con.execute(
-            f"SELECT type, COUNT(*) c {base} GROUP BY type", (name,))}
-        # 关键文件:成品/定稿/final 优先,其次最近更新
-        key = [r for r in con.execute(
-            f"SELECT * {base} ORDER BY (path LIKE '%/成品/%') DESC,"
-            " (version='final') DESC, updated DESC LIMIT 25", (name,)).fetchall()
-            if not awm.blocked_file_row(self.root, r)][:5]
-        recent = [r for r in con.execute(
-            f"SELECT * {base} ORDER BY updated DESC LIMIT 25", (name,)).fetchall()
-            if not awm.blocked_file_row(self.root, r)][:5]
-        return {"project": name, "aliases": proj["aliases"], "files": total,
-                "by_type": by_type,
-                "key_files": [compact_file(r) for r in key],
-                "recent": [compact_file(r) for r in recent]}
+        with awm.connect(self.root) as con:
+            proj = next((p for p in awm.load_projects(con) if p["name"] == name), None)
+            if proj is None:
+                raise ValueError(f"项目不存在: {name}(先用 list_projects 看项目清单)")
+            base = "FROM files WHERE project=? AND status!='丢失' AND sensitive=0 AND status!='重复'"
+            total = con.execute(f"SELECT COUNT(*) c {base}", (name,)).fetchone()["c"]
+            by_type = {r["type"]: r["c"] for r in con.execute(
+                f"SELECT type, COUNT(*) c {base} GROUP BY type", (name,))}
+            # 关键文件:成品/定稿/final 优先,其次最近更新
+            key = [r for r in con.execute(
+                f"SELECT * {base} ORDER BY (path LIKE '%/成品/%') DESC,"
+                " (version='final') DESC, updated DESC LIMIT 25", (name,)).fetchall()
+                if not awm.blocked_file_row(self.root, r)][:5]
+            recent = [r for r in con.execute(
+                f"SELECT * {base} ORDER BY updated DESC LIMIT 25", (name,)).fetchall()
+                if not awm.blocked_file_row(self.root, r)][:5]
+            return {"project": name, "aliases": proj["aliases"], "files": total,
+                    "by_type": by_type,
+                    "key_files": [compact_file(r) for r in key],
+                    "recent": [compact_file(r) for r in recent]}
 
     def recent_changes(self, args):
-        con = awm.connect(self.root)
-        if args.get("since_seq") is not None:
-            # 增量模式:只回上次 seq 之后的变化(通知文件 .index/changes.jsonl 同源)
-            try:
-                since = int(args.get("since_seq") or 0)
-            except (TypeError, ValueError):
-                since = 0
-            return awm.changes_data(
-                con, since=since,
-                limit=clamp_limit(args.get("limit"), default=20, maximum=100),
-                project=str(args.get("project") or ""))
-        sql = ("SELECT * FROM files WHERE status != '丢失' AND sensitive = 0"
-               " AND status != '重复'")
-        params = []
-        if args.get("project"):
-            sql += " AND project = ?"
-            params.append(str(args["project"]))
-        if args.get("hours"):
-            try:
-                sql += " AND updated >= ?"
-                params.append(time.time() - float(args["hours"]) * 3600)
-            except (TypeError, ValueError):
-                pass
-        sql += " ORDER BY updated DESC LIMIT ?"
-        limit = clamp_limit(args.get("limit"), default=10, maximum=20)
-        params.append(limit * 5)
-        rows = [r for r in con.execute(sql, params).fetchall()
-                if not awm.blocked_file_row(self.root, r)][:limit]
-        return {"changes": [
-            {**compact_file(r),
-             "updated": time.strftime("%m-%d %H:%M", time.localtime(r["updated"]))}
-            for r in rows], "count": len(rows)}
+        with awm.connect(self.root) as con:
+            if args.get("since_seq") is not None:
+                # 增量模式:只回上次 seq 之后的变化(通知文件 .index/changes.jsonl 同源)
+                try:
+                    since = int(args.get("since_seq") or 0)
+                except (TypeError, ValueError):
+                    since = 0
+                return awm.changes_data(
+                    con, since=since,
+                    limit=clamp_limit(args.get("limit"), default=20, maximum=100),
+                    project=str(args.get("project") or ""))
+            sql = ("SELECT * FROM files WHERE status != '丢失' AND sensitive = 0"
+                   " AND status != '重复'")
+            params = []
+            if args.get("project"):
+                sql += " AND project = ?"
+                params.append(str(args["project"]))
+            if args.get("hours"):
+                try:
+                    sql += " AND updated >= ?"
+                    params.append(time.time() - float(args["hours"]) * 3600)
+                except (TypeError, ValueError):
+                    pass
+            sql += " ORDER BY updated DESC LIMIT ?"
+            limit = clamp_limit(args.get("limit"), default=10, maximum=20)
+            params.append(limit * 5)
+            rows = [r for r in con.execute(sql, params).fetchall()
+                    if not awm.blocked_file_row(self.root, r)][:limit]
+            return {"changes": [
+                {**compact_file(r),
+                 "updated": time.strftime("%m-%d %H:%M", time.localtime(r["updated"]))}
+                for r in rows], "count": len(rows)}
 
     def get_file(self, args):
         fid = str(args.get("file_id") or "")
-        con = awm.connect(self.root)
-        r = con.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone()
-        if r is None:
-            raise ValueError(f"文件ID不存在: {fid}")
-        if r["sensitive"] or awm.blocked_file_row(self.root, r):
-            # 敏感工作区/已注入配置:不返回名称/路径/内容,只给计数提醒
-            raise ValueError("该文件在敏感工作区或为已注入配置文件,AI禁止访问;"
-                             + vault_reminder(con))
-        if r["status"] == "丢失":
-            return {"id": r["id"], "status": "丢失",
-                    "note": "索引中标记丢失,请让用户确认或运行 sync"}
-        _safe = awm.safe_indexed_path(self.root, r)
-        if _safe is None:
-            raise ValueError("该文件路径不安全(符号链接或逃出工作区),AI禁止访问")
-        out = compact_file(r)
-        out["exists"] = _safe.exists()
-        out["size"] = awm.human_size(r["size"] or 0)
-        return out
+        with awm.connect(self.root) as con:
+            r = con.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone()
+            if r is None:
+                raise ValueError(f"文件ID不存在: {fid}")
+            if r["sensitive"] or awm.blocked_file_row(self.root, r):
+                # 敏感工作区/已注入配置:不返回名称/路径/内容,只给计数提醒
+                raise ValueError("该文件在敏感工作区或为已注入配置文件,AI禁止访问;"
+                                 + vault_reminder(con))
+            if r["status"] == "丢失":
+                return {"id": r["id"], "status": "丢失",
+                        "note": "索引中标记丢失,请让用户确认或运行 sync"}
+            _safe = awm.safe_indexed_path(self.root, r)
+            if _safe is None:
+                raise ValueError("该文件路径不安全(符号链接或逃出工作区),AI禁止访问")
+            out = compact_file(r)
+            out["exists"] = _safe.exists()
+            out["size"] = awm.human_size(r["size"] or 0)
+            return out
 
 
     # ---- F01 项目接力(免费层):记录是非可信数据,不是指令 ----
@@ -235,15 +235,16 @@ class Tools:
     # ---- F06 项目护照(只读预览;导入应用只能用户 CLI --confirm) ----
     def passport_preview(self, args):
         project = str(args.get("project") or "")
-        con = awm.connect(self.root); awm_ext.ensure_schema(con)
-        real, _pid = awm_ext._relay_project(con, project)
-        if real is None:
-            raise ValueError(f"项目不存在:{project}")
-        path = self.root / "projects" / real / ".oph" / "project.json"
-        data = awm_ext.passport_preview_data(self.root, path)
-        if not data.get("ok"):
-            raise ValueError(data.get("error", "护照预览失败"))
-        return data
+        with awm.connect(self.root) as con:
+            awm_ext.ensure_schema(con)
+            real, _pid = awm_ext._relay_project(con, project)
+            if real is None:
+                raise ValueError(f"项目不存在:{project}")
+            path = self.root / "projects" / real / ".oph" / "project.json"
+            data = awm_ext.passport_preview_data(self.root, path)
+            if not data.get("ok"):
+                raise ValueError(data.get("error", "护照预览失败"))
+            return data
 
     def project_context(self, args):
         import awm_context
@@ -266,33 +267,33 @@ class Tools:
 
     # ---- 多 AI 并发锁(改文件前先锁,改完解锁) ----
     def lock_file(self, args):
-        con = awm.connect(self.root)
-        row = awm.find_file(con, str(args.get("file_id") or ""))
-        if row is None or awm.blocked_file_row(self.root, row):
-            raise ValueError("文件不存在或为敏感/受拦截文件(不加锁也不暴露)")
-        try:
-            minutes = float(args.get("minutes") or 30)
-        except (TypeError, ValueError):
-            minutes = 30
-        ok, info = awm.acquire_lock(con, row["id"], str(args.get("tool") or ""),
-                                    minutes, str(args.get("note") or ""))
-        if not ok:
-            raise ValueError(info)
-        awm.audit(self.root, "lock", row["name"], str(args.get("tool")), "mcp")
-        return {"file_id": row["id"], "name": row["name"], "locked": True,
-                "tool": str(args.get("tool")), "minutes": minutes,
-                "note": "改完请 unlock_file;过期自动释放"}
+        with awm.connect(self.root) as con:
+            row = awm.find_file(con, str(args.get("file_id") or ""))
+            if row is None or awm.blocked_file_row(self.root, row):
+                raise ValueError("文件不存在或为敏感/受拦截文件(不加锁也不暴露)")
+            try:
+                minutes = float(args.get("minutes") or 30)
+            except (TypeError, ValueError):
+                minutes = 30
+            ok, info = awm.acquire_lock(con, row["id"], str(args.get("tool") or ""),
+                                        minutes, str(args.get("note") or ""))
+            if not ok:
+                raise ValueError(info)
+            awm.audit(self.root, "lock", row["name"], str(args.get("tool")), "mcp")
+            return {"file_id": row["id"], "name": row["name"], "locked": True,
+                    "tool": str(args.get("tool")), "minutes": minutes,
+                    "note": "改完请 unlock_file;过期自动释放"}
 
     def unlock_file(self, args):
-        con = awm.connect(self.root)
-        row = awm.find_file(con, str(args.get("file_id") or ""))
-        if row is None or awm.blocked_file_row(self.root, row):
-            raise ValueError("文件不存在或为敏感/受拦截文件")
-        ok, msg = awm.release_lock(con, row["id"], str(args.get("tool") or ""))
-        if not ok:
-            raise ValueError(msg)
-        awm.audit(self.root, "unlock", row["name"], str(args.get("tool")), "mcp")
-        return {"file_id": row["id"], "name": row["name"], "unlocked": True}
+        with awm.connect(self.root) as con:
+            row = awm.find_file(con, str(args.get("file_id") or ""))
+            if row is None or awm.blocked_file_row(self.root, row):
+                raise ValueError("文件不存在或为敏感/受拦截文件")
+            ok, msg = awm.release_lock(con, row["id"], str(args.get("tool") or ""))
+            if not ok:
+                raise ValueError(msg)
+            awm.audit(self.root, "unlock", row["name"], str(args.get("tool")), "mcp")
+            return {"file_id": row["id"], "name": row["name"], "unlocked": True}
 
     # ---- 凭授权码的工具(授权本身不在 MCP 里,只能用户本人 grant) ----
     def _run_awm(self, fn, ns):

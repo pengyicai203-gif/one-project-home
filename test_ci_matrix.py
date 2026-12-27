@@ -91,7 +91,7 @@ def main():
             assert resp.status == 200 and body
             print("GUI 首页接口(带令牌): OK")
         finally:
-            server.shutdown()
+            server.shutdown(); server.server_close()
 
         # 6. MCP:stdio 子进程中文查询
         req = "\n".join(json.dumps(x, ensure_ascii=False) for x in [

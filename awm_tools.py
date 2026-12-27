@@ -239,8 +239,33 @@ def _expand(template, home: Path, os_key: str) -> Path:
     return Path(s)
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """with 退出即关闭(默认 Connection 只提交不关闭,Windows 占文件)。"""
+    _closed = False
+
+    def close(self):
+        if not self._closed:
+            super().close()
+            self._closed = True
+
+    def __exit__(self, *exc):
+        if self._closed:
+            return False
+        try:
+            return super().__exit__(*exc)
+        finally:
+            self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
 def _connect(root: Path):
-    con = sqlite3.connect(root / ".index" / "index.db")
+    con = sqlite3.connect(root / ".index" / "index.db",
+                          factory=_ClosingConnection)
     con.row_factory = sqlite3.Row
     con.executescript(
         """
@@ -455,74 +480,74 @@ def link_project(root: Path, tool: str, project: str, tool_dir,
     空目录须 --replace-empty 才替换;链接指向别处拒绝。
     undo:摘除链接并恢复为空目录(文件留在统一工作区,不丢)。
     """
-    con = _connect(root)
-    target = _ensure_project(root, con, project)
-    link = Path(tool_dir).expanduser()
-    if not link.is_absolute():
-        link = (Path.cwd() / link)
-    link = Path(os.path.normpath(str(link)))
-    _root_c = Path(root).expanduser().resolve()
-    if not _is_link(link) and (link.resolve() == target or _root_c in link.resolve().parents):
-        return {"ok": False, "error": f"工具目录在统一工作区之内,不需要桥接:{link}"}
-    if undo:
-        if not _is_link(link):
-            return {"ok": False, "error": f"不是链接,拒绝撤销(避免误删真实目录):{link}"}
-        dest = _link_target(link)
-        if dest is not None and Path(str(dest).removeprefix("\\\\?\\")).expanduser().resolve() != target:
-            return {"ok": False, "error": f"链接指向 {dest},不是统一项目 {target},拒绝撤销"}
-        _remove_link(link)
-        link.mkdir(parents=True, exist_ok=True)  # 恢复为空目录,文件仍在统一工作区
-        con.execute("UPDATE tool_links SET status='removed', removed=? "
-                    "WHERE link_path=? AND status='active'", (time.time(), str(link)))
-        con.commit()
-        return {"ok": True, "action": "undo", "tool": tool, "project": project,
-                "link_path": str(link), "target_path": str(target),
-                "note": "链接已摘除并恢复为空目录;项目文件仍在统一工作区,未删除。"}
-    migrated = []
-    if _is_link(link):
-        dest = _link_target(link)
-        if dest is not None and Path(str(dest).removeprefix("\\\\?\\")).expanduser().resolve() == target:
-            return {"ok": True, "action": "already-linked", "tool": tool,
-                    "project": project, "link_path": str(link),
-                    "target_path": str(target)}
-        return {"ok": False, "error": f"该路径已是链接并指向 {dest},拒绝覆盖:{link}"}
-    if link.exists():
-        if not link.is_dir():
-            return {"ok": False, "error": f"工具路径已存在且不是目录:{link}"}
-        entries = list(link.iterdir())
-        if entries and not migrate:
-            return {"ok": False,
-                    "error": f"工具目录非空({len(entries)} 项),默认拒绝桥接以免丢文件:{link}",
-                    "hint": "确认要迁移时加 --migrate:内容先移入统一项目再桥接;同名冲突会拒绝。"}
-        if entries and migrate:
-            for entry in entries:
-                dest = target / entry.name
-                if dest.exists():
-                    return {"ok": False,
-                            "error": f"迁移冲突:统一项目已有同名 {entry.name},拒绝覆盖"}
-            for entry in entries:
-                shutil.move(str(entry), str(target / entry.name))
-                migrated.append(entry.name)
-            link.rmdir()
-        elif not entries:
-            if not replace_empty:
+    with _connect(root) as con:
+        target = _ensure_project(root, con, project)
+        link = Path(tool_dir).expanduser()
+        if not link.is_absolute():
+            link = (Path.cwd() / link)
+        link = Path(os.path.normpath(str(link)))
+        _root_c = Path(root).expanduser().resolve()
+        if not _is_link(link) and (link.resolve() == target or _root_c in link.resolve().parents):
+            return {"ok": False, "error": f"工具目录在统一工作区之内,不需要桥接:{link}"}
+        if undo:
+            if not _is_link(link):
+                return {"ok": False, "error": f"不是链接,拒绝撤销(避免误删真实目录):{link}"}
+            dest = _link_target(link)
+            if dest is not None and Path(str(dest).removeprefix("\\\\?\\")).expanduser().resolve() != target:
+                return {"ok": False, "error": f"链接指向 {dest},不是统一项目 {target},拒绝撤销"}
+            _remove_link(link)
+            link.mkdir(parents=True, exist_ok=True)  # 恢复为空目录,文件仍在统一工作区
+            con.execute("UPDATE tool_links SET status='removed', removed=? "
+                        "WHERE link_path=? AND status='active'", (time.time(), str(link)))
+            con.commit()
+            return {"ok": True, "action": "undo", "tool": tool, "project": project,
+                    "link_path": str(link), "target_path": str(target),
+                    "note": "链接已摘除并恢复为空目录;项目文件仍在统一工作区,未删除。"}
+        migrated = []
+        if _is_link(link):
+            dest = _link_target(link)
+            if dest is not None and Path(str(dest).removeprefix("\\\\?\\")).expanduser().resolve() == target:
+                return {"ok": True, "action": "already-linked", "tool": tool,
+                        "project": project, "link_path": str(link),
+                        "target_path": str(target)}
+            return {"ok": False, "error": f"该路径已是链接并指向 {dest},拒绝覆盖:{link}"}
+        if link.exists():
+            if not link.is_dir():
+                return {"ok": False, "error": f"工具路径已存在且不是目录:{link}"}
+            entries = list(link.iterdir())
+            if entries and not migrate:
                 return {"ok": False,
-                        "error": f"工具目录是空目录:{link}",
-                        "hint": "加 --replace-empty 用链接替换空目录(不丢文件)。"}
-            link.rmdir()
-    _make_link(link, target)
-    con.execute(
-        "INSERT INTO tool_links(id,tool,project,link_path,target_path,status,created,removed)"
-        " VALUES(?,?,?,?,?,'active',?,0)",
-        (uuid.uuid4().hex[:12], tool, project, str(link), str(target), time.time()))
-    con.execute(
-        "INSERT OR REPLACE INTO tool_seen_projects(path,tool,name,status,first_seen,last_seen)"
-        " VALUES(?,?,?,'linked',?,?)", (str(link), tool, project, time.time(), time.time()))
-    con.commit()
-    return {"ok": True, "action": "linked", "tool": tool, "project": project,
-            "link_path": str(link), "target_path": str(target),
-            "migrated": migrated,
-            "note": "工具在自己目录看到的就是统一工作区项目,文件只存一份;撤销用 link-project --undo。"}
+                        "error": f"工具目录非空({len(entries)} 项),默认拒绝桥接以免丢文件:{link}",
+                        "hint": "确认要迁移时加 --migrate:内容先移入统一项目再桥接;同名冲突会拒绝。"}
+            if entries and migrate:
+                for entry in entries:
+                    dest = target / entry.name
+                    if dest.exists():
+                        return {"ok": False,
+                                "error": f"迁移冲突:统一项目已有同名 {entry.name},拒绝覆盖"}
+                for entry in entries:
+                    shutil.move(str(entry), str(target / entry.name))
+                    migrated.append(entry.name)
+                link.rmdir()
+            elif not entries:
+                if not replace_empty:
+                    return {"ok": False,
+                            "error": f"工具目录是空目录:{link}",
+                            "hint": "加 --replace-empty 用链接替换空目录(不丢文件)。"}
+                link.rmdir()
+        _make_link(link, target)
+        con.execute(
+            "INSERT INTO tool_links(id,tool,project,link_path,target_path,status,created,removed)"
+            " VALUES(?,?,?,?,?,'active',?,0)",
+            (uuid.uuid4().hex[:12], tool, project, str(link), str(target), time.time()))
+        con.execute(
+            "INSERT OR REPLACE INTO tool_seen_projects(path,tool,name,status,first_seen,last_seen)"
+            " VALUES(?,?,?,'linked',?,?)", (str(link), tool, project, time.time(), time.time()))
+        con.commit()
+        return {"ok": True, "action": "linked", "tool": tool, "project": project,
+                "link_path": str(link), "target_path": str(target),
+                "migrated": migrated,
+                "note": "工具在自己目录看到的就是统一工作区项目,文件只存一份;撤销用 link-project --undo。"}
 
 
 def watch_tools_once(root: Path, home=None, os_name="", scan_dirs=None,
@@ -533,58 +558,58 @@ def watch_tools_once(root: Path, home=None, os_name="", scan_dirs=None,
     新项目=候选目录下的子目录,非链接、未登记过。默认只登记+提示,
     auto_link 时迁移内容进统一工作区同名项目并桥接(冲突则只提示)。
     """
-    con = _connect(root)
-    home = Path(home).expanduser() if home else Path.home()
-    os_key = _os_key(os_name)
-    candidates = []
-    for tool in TOOL_REGISTRY:
-        for tpl in tool["project_dirs"]:
-            candidates.append((tool["id"], _expand(tpl, home, os_key)))
-    for tool_id, d in (scan_dirs or []):
-        candidates.append((tool_id, Path(d).expanduser()))
-    found, actions = [], []
-    for tool_id, base in candidates:
-        if not base.is_dir():
-            continue
-        for child in sorted(base.iterdir()):
-            if not child.is_dir() or child.name.startswith("."):
+    with _connect(root) as con:
+        home = Path(home).expanduser() if home else Path.home()
+        os_key = _os_key(os_name)
+        candidates = []
+        for tool in TOOL_REGISTRY:
+            for tpl in tool["project_dirs"]:
+                candidates.append((tool["id"], _expand(tpl, home, os_key)))
+        for tool_id, d in (scan_dirs or []):
+            candidates.append((tool_id, Path(d).expanduser()))
+        found, actions = [], []
+        for tool_id, base in candidates:
+            if not base.is_dir():
                 continue
-            path = str(child)
-            seen = con.execute("SELECT * FROM tool_seen_projects WHERE path=?",
-                               (path,)).fetchone()
-            if _is_link(child):
-                status = "linked"
-            elif seen:
-                # 已提示过的不再重复打扰;状态从 new 落为 prompted
-                status = "prompted" if seen["status"] in ("new", "prompted") else seen["status"]
-            else:
-                status = "new"
-            con.execute(
-                "INSERT OR REPLACE INTO tool_seen_projects"
-                "(path,tool,name,status,first_seen,last_seen) VALUES(?,?,?,?,?,?)",
-                (path, tool_id, child.name, status,
-                 seen["first_seen"] if seen else time.time(), time.time()))
-            con.commit()
-            item = {"tool": tool_id, "name": child.name, "path": path,
-                    "status": status}
-            found.append(item)
-            if status == "new":
-                if auto_link:
-                    r = link_project(root, tool_id, child.name, child,
-                                     migrate=True)
-                    if r.get("ok"):
-                        item["status"] = "linked"
-                        actions.append({"path": path, "action": "auto-linked",
-                                        "project": child.name})
-                    else:
-                        actions.append({"path": path, "action": "prompt",
-                                        "error": r.get("error", "")})
+            for child in sorted(base.iterdir()):
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
+                path = str(child)
+                seen = con.execute("SELECT * FROM tool_seen_projects WHERE path=?",
+                                   (path,)).fetchone()
+                if _is_link(child):
+                    status = "linked"
+                elif seen:
+                    # 已提示过的不再重复打扰;状态从 new 落为 prompted
+                    status = "prompted" if seen["status"] in ("new", "prompted") else seen["status"]
                 else:
-                    actions.append({
-                        "path": path, "action": "prompt",
-                        "hint": f"发现 {tool_id} 新项目「{child.name}」:{path}。"
-                                f"桥接进统一工作区:awm link-project {root} --tool {tool_id} "
-                                f"--project {child.name} --tool-dir \"{path}\" --migrate"})
-    return {"workspace": str(root), "scanned": [str(d) for _, d in candidates],
-            "found": found, "actions": actions,
-            "new_count": sum(1 for a in actions if a["action"] in ("prompt", "auto-linked"))}
+                    status = "new"
+                con.execute(
+                    "INSERT OR REPLACE INTO tool_seen_projects"
+                    "(path,tool,name,status,first_seen,last_seen) VALUES(?,?,?,?,?,?)",
+                    (path, tool_id, child.name, status,
+                     seen["first_seen"] if seen else time.time(), time.time()))
+                con.commit()
+                item = {"tool": tool_id, "name": child.name, "path": path,
+                        "status": status}
+                found.append(item)
+                if status == "new":
+                    if auto_link:
+                        r = link_project(root, tool_id, child.name, child,
+                                         migrate=True)
+                        if r.get("ok"):
+                            item["status"] = "linked"
+                            actions.append({"path": path, "action": "auto-linked",
+                                            "project": child.name})
+                        else:
+                            actions.append({"path": path, "action": "prompt",
+                                            "error": r.get("error", "")})
+                    else:
+                        actions.append({
+                            "path": path, "action": "prompt",
+                            "hint": f"发现 {tool_id} 新项目「{child.name}」:{path}。"
+                                    f"桥接进统一工作区:awm link-project {root} --tool {tool_id} "
+                                    f"--project {child.name} --tool-dir \"{path}\" --migrate"})
+        return {"workspace": str(root), "scanned": [str(d) for _, d in candidates],
+                "found": found, "actions": actions,
+                "new_count": sum(1 for a in actions if a["action"] in ("prompt", "auto-linked"))}

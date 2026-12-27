@@ -133,6 +133,20 @@ def canon_path(path) -> Path:
     return Path(path).expanduser().resolve()
 
 
+def is_link_path(path) -> bool:
+    """符号链接或 Windows junction/reparse 点。junction 的 is_symlink()
+    为 False 且免管理员可建,是真实穿越路径,遍历必须一并跳过。"""
+    p = Path(path)
+    if p.is_symlink():
+        return True
+    if os.name == "nt":
+        try:
+            return bool(getattr(p.lstat(), "st_file_attributes", 0) & 0x400)
+        except OSError:
+            return False
+    return False
+
+
 def rel_posix(path, root) -> str:
     """相对路径统一 POSIX 形式存索引/护照:两端先规范化再 relative_to,
     Windows 不存反斜杠,跨机迁移与 LIKE '%/成品/%' 查询才一致。"""
@@ -182,10 +196,37 @@ def db_path(root: Path) -> Path:
     return root / ".index" / "index.db"
 
 
-def connect(root: Path) -> sqlite3.Connection:
+class ClosingConnection(sqlite3.Connection):
+    """sqlite3.Connection 的 with 只提交/回滚不关闭;Windows 上未关闭连接
+    会占用 index.db,临时目录清理报 WinError 32。此类退出上下文即关闭,
+    且对象被回收时兜底关闭(显式 close 仍是首选)。"""
+
+    _awm_closed = False
+
+    def close(self):
+        if not self._awm_closed:
+            super().close()
+            self._awm_closed = True
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._awm_closed:  # 块内已显式 close,不再提交
+            return False
+        try:
+            return super().__exit__(exc_type, exc, tb)
+        finally:
+            self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def connect(root: Path) -> ClosingConnection:
     p = db_path(root)
     p.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(p, timeout=10)
+    con = sqlite3.connect(p, timeout=10, factory=ClosingConnection)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA busy_timeout=10000")
     # 表已齐时跳过建表语句:GUI 每 5 秒刷新与写操作并发时,
@@ -397,7 +438,7 @@ def _archive_members(p: Path):
     """只读压缩包目录清单(zip/tar/tar.gz),不解压、不读内容。返回 [(路径,大小,是目录)]。"""
     name = p.name.lower()
     out = []
-    if p.is_symlink():
+    if is_link_path(p):
         return out
     if name.endswith(".zip"):
         with zipfile.ZipFile(p) as z:
@@ -481,8 +522,8 @@ def cmd_archive_list(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
-    data = archive_list_data(connect(root), root, args.file_ref,
-                             keyword=args.keyword, limit=args.limit)
+    with connect(root) as con:
+        data = archive_list_data(con, root, args.file_ref,                             keyword=args.keyword, limit=args.limit)
     if data is None:
         return fail(f"找不到该文件(或为敏感文件不显示):{args.file_ref}",
                     "先用 awm search 查文件 ID/文件名;敏感工作区文件不提供清单。")
@@ -504,8 +545,8 @@ def cmd_changes(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
-    data = changes_data(connect(root), since=args.since, limit=args.limit,
-                        project=args.project)
+    with connect(root) as con:
+        data = changes_data(con, since=args.since, limit=args.limit,                        project=args.project)
     if getattr(args, "json", False):
         return emit_json(data)
     for c in data["changes"]:
@@ -637,13 +678,13 @@ def detect_version(name: str) -> str:
 
 
 def unique_dest(dest: Path) -> Path:
-    if not dest.exists() and not dest.is_symlink():
+    if not dest.exists() and not is_link_path(dest):
         return dest
     stem, suffix = dest.stem, dest.suffix
     i = 2
     while True:
         cand = dest.with_name(f"{stem}-{i}{suffix}")
-        if not cand.exists() and not cand.is_symlink():
+        if not cand.exists() and not is_link_path(cand):
             return cand
         i += 1
 
@@ -698,7 +739,7 @@ def safe_project_dir(root: Path, name):
         return None
     base = _resolve_cached(Path(root) / "projects")
     cand = base / n
-    if cand.is_symlink() or not is_within(cand, base):
+    if is_link_path(cand) or not is_within(cand, base):
         return None
     return cand
 
@@ -714,7 +755,7 @@ def safe_vault_source(root: Path, row, zone=VAULT_OUTER):
     if row is None:
         return None
     raw = Path(root) / str(row["path"] or "")
-    if raw.is_symlink():
+    if is_link_path(raw):
         return None
     zone_dir = (Path(root) / SENSITIVE_DIR / zone).resolve()
     if not is_within(raw, zone_dir):
@@ -727,7 +768,7 @@ def safe_indexed_path(root: Path, row):
     if row is None:
         return None
     raw = Path(root) / str(row["path"] or "")
-    if raw.is_symlink():
+    if is_link_path(raw):
         return None
     resolved = raw.resolve()
     if not is_within(resolved, root):
@@ -747,10 +788,10 @@ def dest_is_protected(root: Path, dest_dir) -> bool:
 def write_text_secure(dest: Path, text: str):
     """写含密钥配置文件:拒绝符号链接目标,O_NOFOLLOW,权限 600。"""
     dest = Path(dest)
-    if dest.is_symlink():
+    if is_link_path(dest):
         raise ValueError("目标文件是符号链接,拒绝写入")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.parent.is_symlink():
+    if is_link_path(dest.parent):
         # 父目录链接已由调用方 resolve 校验;此处再确认真实父目录
         pass
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
@@ -1334,124 +1375,124 @@ def classify_data(root: Path, limit=20, file_ref="", threshold=None, dry_run=Fal
     root = canon_path(root)  # 入口规范化:resolve 形式统一(CI#29)
     """对待归类文件调本地模型在候选项目中选一;低置信/不可用留待归类。"""
     cfg = load_model_config(root)
-    con = connect(root)
-    projects = load_projects(con)
-    candidates = [p["name"] for p in projects]
-    sql = ("SELECT * FROM files WHERE status='待归类' AND sensitive=0")
-    params = []
-    if file_ref:
-        sql += " AND (id=? OR name=?)"
-        params += [file_ref, file_ref]
-    sql += " ORDER BY updated LIMIT ?"
-    params.append(max(1, int(limit)))
-    rows = [r for r in con.execute(sql, params).fetchall() if not _is_vault_row(r)]
-    result = {"enabled": bool(cfg["enabled"]), "model": cfg["text_model"],
-              "candidates": candidates, "checked": 0, "moved": [], "kept": [],
-              "degraded": "", "dry_run": dry_run}
-    if not candidates:
-        result["degraded"] = "还没有项目工作区,先 add-project 建项目再分类。"
-        return result
-    if not rows:
-        result["degraded"] = "没有待归类文件需要模型判断。"
-        return result
-    gate = float(cfg["confidence_threshold"] if threshold is None else threshold)
-    batch = uuid.uuid4().hex[:8]
-    cand_desc = "; ".join(
-        f"{p['name']}(别名:{','.join(p['aliases']) or '无'};关键词:{','.join(p['keywords']) or '无'})"
-        for p in projects)
-    for row in rows:
-        result["checked"] += 1
-        snippet = _file_snippet(root, row)[:3000]
-        prompt = (
-            "你是文件归属分类助手。只能从候选项目中选一个;"
-            "选 none(project 设为 null)是完全正常的结果,宁可留待归类也不要硬猜。"
-            "即使只有一个候选项目,也不代表文件就属于它——只有一个候选时"
-            "更要严格:文件名和内容片段里找不到与该项目直接相关的证据,"
-            "必须选 null 且 confidence 不超过 0.3。"
-            "evidence 必须逐字抄自文件名或内容片段的原文词(1-3 个),"
-            "禁止编造、改写或引用候选项目的关键词来凑证据;"
-            "reason 里引用的任何词也必须在文件名或内容片段中真实出现。"
-            "没有可逐字引用的证据就选 null。只输出 JSON:"
-            '{"project": "项目名或null", "confidence": 0到1的小数, '
-            '"evidence": ["原文词"], "reason": "一句话理由"}\n'
-            f"候选项目: {cand_desc}\n文件名: {row['name']}\n类型: {row['type']}\n"
-            f"内容片段: {snippet}")
-        try:
-            ans = ollama_generate_json(cfg, prompt)
-        except ModelUnavailable as e:
-            result["degraded"] = str(e)
-            result["kept"].append({"id": row["id"], "name": row["name"],
-                                   "reason": "模型不可用,保持待归类"})
-            break
-        project = ans.get("project")
-        try:
-            conf = max(0.0, min(1.0, float(ans.get("confidence", 0))))
-        except (TypeError, ValueError):
-            conf = 0.0
-        reason = str(ans.get("reason", ""))[:120]
-        # 程序校验:项目在候选内、置信过门(0.7)、且证据逐字真实,才移动。
-        # 虚构证据/无可核对证据拒绝过门留待归类(误判修复)。
-        evidence, fabricated = _classify_evidence(
-            ans, reason, f"{row['name']}\n{snippet}")
-        if project not in candidates:
-            # suggested=null:模型没有主张归属,不报虚构证据。
-            fabricated = []
-        if project in candidates and conf >= gate and (fabricated or not evidence):
-            why = (f"模型理由引用了原文不存在的词:{'、'.join(fabricated[:3])},"
-                   "疑似虚构证据,拒绝过门留待归类" if fabricated else
-                   "模型未给出可在文件名/内容片段逐字核对的证据,拒绝过门留待归类")
-            result["kept"].append({"id": row["id"], "name": row["name"],
-                                   "suggested": project, "confidence": conf,
-                                   "reason": why, "evidence": evidence,
-                                   "fabricated_evidence": fabricated})
-            audit(root, "model-classify", row["name"], cfg["text_model"],
-                  f"kept-pending fabricated-evidence={fabricated} "
-                  f"suggested={project} confidence={conf:.2f}")
-            continue
-        if project not in candidates or conf < gate:
-            result["kept"].append({"id": row["id"], "name": row["name"],
-                                   "suggested": project if project in candidates else None,
-                                   "confidence": conf, "reason": reason or "置信不足,留待归类",
-                                   "evidence": evidence,
-                                   "fabricated_evidence": fabricated})
-            audit(root, "model-classify", row["name"], cfg["text_model"],
-                  f"kept-pending suggested={project} confidence={conf:.2f}")
-            continue
-        if dry_run:
+    with connect(root) as con:
+        projects = load_projects(con)
+        candidates = [p["name"] for p in projects]
+        sql = ("SELECT * FROM files WHERE status='待归类' AND sensitive=0")
+        params = []
+        if file_ref:
+            sql += " AND (id=? OR name=?)"
+            params += [file_ref, file_ref]
+        sql += " ORDER BY updated LIMIT ?"
+        params.append(max(1, int(limit)))
+        rows = [r for r in con.execute(sql, params).fetchall() if not _is_vault_row(r)]
+        result = {"enabled": bool(cfg["enabled"]), "model": cfg["text_model"],
+                  "candidates": candidates, "checked": 0, "moved": [], "kept": [],
+                  "degraded": "", "dry_run": dry_run}
+        if not candidates:
+            result["degraded"] = "还没有项目工作区,先 add-project 建项目再分类。"
+            return result
+        if not rows:
+            result["degraded"] = "没有待归类文件需要模型判断。"
+            return result
+        gate = float(cfg["confidence_threshold"] if threshold is None else threshold)
+        batch = uuid.uuid4().hex[:8]
+        cand_desc = "; ".join(
+            f"{p['name']}(别名:{','.join(p['aliases']) or '无'};关键词:{','.join(p['keywords']) or '无'})"
+            for p in projects)
+        for row in rows:
+            result["checked"] += 1
+            snippet = _file_snippet(root, row)[:3000]
+            prompt = (
+                "你是文件归属分类助手。只能从候选项目中选一个;"
+                "选 none(project 设为 null)是完全正常的结果,宁可留待归类也不要硬猜。"
+                "即使只有一个候选项目,也不代表文件就属于它——只有一个候选时"
+                "更要严格:文件名和内容片段里找不到与该项目直接相关的证据,"
+                "必须选 null 且 confidence 不超过 0.3。"
+                "evidence 必须逐字抄自文件名或内容片段的原文词(1-3 个),"
+                "禁止编造、改写或引用候选项目的关键词来凑证据;"
+                "reason 里引用的任何词也必须在文件名或内容片段中真实出现。"
+                "没有可逐字引用的证据就选 null。只输出 JSON:"
+                '{"project": "项目名或null", "confidence": 0到1的小数, '
+                '"evidence": ["原文词"], "reason": "一句话理由"}\n'
+                f"候选项目: {cand_desc}\n文件名: {row['name']}\n类型: {row['type']}\n"
+                f"内容片段: {snippet}")
+            try:
+                ans = ollama_generate_json(cfg, prompt)
+            except ModelUnavailable as e:
+                result["degraded"] = str(e)
+                result["kept"].append({"id": row["id"], "name": row["name"],
+                                       "reason": "模型不可用,保持待归类"})
+                break
+            project = ans.get("project")
+            try:
+                conf = max(0.0, min(1.0, float(ans.get("confidence", 0))))
+            except (TypeError, ValueError):
+                conf = 0.0
+            reason = str(ans.get("reason", ""))[:120]
+            # 程序校验:项目在候选内、置信过门(0.7)、且证据逐字真实,才移动。
+            # 虚构证据/无可核对证据拒绝过门留待归类(误判修复)。
+            evidence, fabricated = _classify_evidence(
+                ans, reason, f"{row['name']}\n{snippet}")
+            if project not in candidates:
+                # suggested=null:模型没有主张归属,不报虚构证据。
+                fabricated = []
+            if project in candidates and conf >= gate and (fabricated or not evidence):
+                why = (f"模型理由引用了原文不存在的词:{'、'.join(fabricated[:3])},"
+                       "疑似虚构证据,拒绝过门留待归类" if fabricated else
+                       "模型未给出可在文件名/内容片段逐字核对的证据,拒绝过门留待归类")
+                result["kept"].append({"id": row["id"], "name": row["name"],
+                                       "suggested": project, "confidence": conf,
+                                       "reason": why, "evidence": evidence,
+                                       "fabricated_evidence": fabricated})
+                audit(root, "model-classify", row["name"], cfg["text_model"],
+                      f"kept-pending fabricated-evidence={fabricated} "
+                      f"suggested={project} confidence={conf:.2f}")
+                continue
+            if project not in candidates or conf < gate:
+                result["kept"].append({"id": row["id"], "name": row["name"],
+                                       "suggested": project if project in candidates else None,
+                                       "confidence": conf, "reason": reason or "置信不足,留待归类",
+                                       "evidence": evidence,
+                                       "fabricated_evidence": fabricated})
+                audit(root, "model-classify", row["name"], cfg["text_model"],
+                      f"kept-pending suggested={project} confidence={conf:.2f}")
+                continue
+            if dry_run:
+                result["moved"].append({"id": row["id"], "name": row["name"], "project": project,
+                                        "confidence": conf, "reason": reason,
+                                        "evidence": evidence, "dry_run": True})
+                continue
+            blocker = lock_blocker(con, row["id"], "awm-classify")
+            if blocker:  # 多 AI 并发:被其他工具锁定的文件不移动
+                result["kept"].append({"id": row["id"], "name": row["name"],
+                                       "suggested": project, "confidence": conf,
+                                       "reason": f"文件被 {blocker['tool']} 锁定,未移动;等 unlock/过期"})
+                continue
+            src = safe_indexed_path(root, row)
+            _pd = safe_project_dir(root, project)
+            if src is None or _pd is None:
+                result["kept"].append({"id": row["id"], "name": row["name"],
+                                       "reason": "路径不安全,未移动"})
+                continue
+            dest_dir = _pd / "下载归档"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = unique_dest(dest_dir / row["name"])
+            shutil.move(str(src), str(dest))
+            rel = rel_posix(dest, root)
+            con.execute("UPDATE files SET path=?, project=?, status='已归档', updated=? WHERE id=?",
+                        (rel, project, time.time(), row["id"]))
+            con.execute("INSERT INTO moves(batch,file_id,from_path,to_path,ts) VALUES(?,?,?,?,?)",
+                        (batch, row["id"], str(src), str(dest), time.time()))
             result["moved"].append({"id": row["id"], "name": row["name"], "project": project,
                                     "confidence": conf, "reason": reason,
-                                    "evidence": evidence, "dry_run": True})
-            continue
-        blocker = lock_blocker(con, row["id"], "awm-classify")
-        if blocker:  # 多 AI 并发:被其他工具锁定的文件不移动
-            result["kept"].append({"id": row["id"], "name": row["name"],
-                                   "suggested": project, "confidence": conf,
-                                   "reason": f"文件被 {blocker['tool']} 锁定,未移动;等 unlock/过期"})
-            continue
-        src = safe_indexed_path(root, row)
-        _pd = safe_project_dir(root, project)
-        if src is None or _pd is None:
-            result["kept"].append({"id": row["id"], "name": row["name"],
-                                   "reason": "路径不安全,未移动"})
-            continue
-        dest_dir = _pd / "下载归档"
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest = unique_dest(dest_dir / row["name"])
-        shutil.move(str(src), str(dest))
-        rel = rel_posix(dest, root)
-        con.execute("UPDATE files SET path=?, project=?, status='已归档', updated=? WHERE id=?",
-                    (rel, project, time.time(), row["id"]))
-        con.execute("INSERT INTO moves(batch,file_id,from_path,to_path,ts) VALUES(?,?,?,?,?)",
-                    (batch, row["id"], str(src), str(dest), time.time()))
-        result["moved"].append({"id": row["id"], "name": row["name"], "project": project,
-                                "confidence": conf, "reason": reason,
-                                "evidence": evidence, "path": rel})
-        audit(root, "model-classify", row["name"], cfg["text_model"],
-              f"moved project={project} confidence={conf:.2f} batch={batch}")
-    con.commit()
-    if result["moved"] and not dry_run:
-        result["batch"] = batch
-    return result
+                                    "evidence": evidence, "path": rel})
+            audit(root, "model-classify", row["name"], cfg["text_model"],
+                  f"moved project={project} confidence={conf:.2f} batch={batch}")
+        con.commit()
+        if result["moved"] and not dry_run:
+            result["batch"] = batch
+        return result
 
 
 def cmd_classify(args):
@@ -1478,50 +1519,50 @@ def cmd_classify(args):
 def summarize_data(root: Path, limit=20, file_ref="", project="", force=False) -> dict:
     """给非敏感文档生成一句话摘要+标签存索引;模型不可用优雅降级。"""
     cfg = load_model_config(root)
-    con = connect(root)
-    sql = ("SELECT * FROM files WHERE sensitive=0 AND status NOT IN ('丢失','重复','敏感')"
-           " AND type IN ('文档','表格','数据','代码')")
-    params = []
-    if file_ref:
-        sql += " AND (id=? OR name=?)"
-        params += [file_ref, file_ref]
-    if project:
-        sql += " AND project=?"
-        params.append(project)
-    if not force:
-        sql += " AND (summary IS NULL OR summary='')"
-    sql += " ORDER BY updated DESC LIMIT ?"
-    params.append(max(1, int(limit)))
-    rows = [r for r in con.execute(sql, params).fetchall() if not _is_vault_row(r)]
-    result = {"enabled": bool(cfg["enabled"]), "model": cfg["text_model"],
-              "checked": 0, "summarized": [], "degraded": ""}
-    if not rows:
-        result["degraded"] = "没有需要生成摘要的文档(或都已有摘要,加 --force 重生成)。"
+    with connect(root) as con:
+        sql = ("SELECT * FROM files WHERE sensitive=0 AND status NOT IN ('丢失','重复','敏感')"
+               " AND type IN ('文档','表格','数据','代码')")
+        params = []
+        if file_ref:
+            sql += " AND (id=? OR name=?)"
+            params += [file_ref, file_ref]
+        if project:
+            sql += " AND project=?"
+            params.append(project)
+        if not force:
+            sql += " AND (summary IS NULL OR summary='')"
+        sql += " ORDER BY updated DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        rows = [r for r in con.execute(sql, params).fetchall() if not _is_vault_row(r)]
+        result = {"enabled": bool(cfg["enabled"]), "model": cfg["text_model"],
+                  "checked": 0, "summarized": [], "degraded": ""}
+        if not rows:
+            result["degraded"] = "没有需要生成摘要的文档(或都已有摘要,加 --force 重生成)。"
+            return result
+        for row in rows:
+            result["checked"] += 1
+            prompt = (
+                "给下面文件生成一句话中文摘要(不超过60字)和3-5个标签。只输出 JSON:"
+                '{"summary": "一句话摘要", "tags": ["标签1", "标签2"]}\n'
+                f"文件名: {row['name']}\n项目: {row['project'] or '待归类'}\n"
+                f"内容片段: {_file_snippet(root, row, 4000)}")
+            try:
+                ans = ollama_generate_json(cfg, prompt)
+            except ModelUnavailable as e:
+                result["degraded"] = str(e)
+                break
+            summary = str(ans.get("summary", "")).strip()[:200]
+            tags = ans.get("tags") if isinstance(ans.get("tags"), list) else []
+            tags = [str(t).strip()[:30] for t in tags if str(t).strip()][:5]
+            if not summary:
+                continue
+            con.execute("UPDATE files SET summary=?, tags=?, embedding='', embedding_src='', updated=? WHERE id=?",
+                        (summary, json.dumps(tags, ensure_ascii=False), time.time(), row["id"]))
+            result["summarized"].append({"id": row["id"], "name": row["name"],
+                                         "summary": summary, "tags": tags})
+            audit(root, "model-summarize", row["name"], cfg["text_model"], "ok")
+        con.commit()
         return result
-    for row in rows:
-        result["checked"] += 1
-        prompt = (
-            "给下面文件生成一句话中文摘要(不超过60字)和3-5个标签。只输出 JSON:"
-            '{"summary": "一句话摘要", "tags": ["标签1", "标签2"]}\n'
-            f"文件名: {row['name']}\n项目: {row['project'] or '待归类'}\n"
-            f"内容片段: {_file_snippet(root, row, 4000)}")
-        try:
-            ans = ollama_generate_json(cfg, prompt)
-        except ModelUnavailable as e:
-            result["degraded"] = str(e)
-            break
-        summary = str(ans.get("summary", "")).strip()[:200]
-        tags = ans.get("tags") if isinstance(ans.get("tags"), list) else []
-        tags = [str(t).strip()[:30] for t in tags if str(t).strip()][:5]
-        if not summary:
-            continue
-        con.execute("UPDATE files SET summary=?, tags=?, embedding='', embedding_src='', updated=? WHERE id=?",
-                    (summary, json.dumps(tags, ensure_ascii=False), time.time(), row["id"]))
-        result["summarized"].append({"id": row["id"], "name": row["name"],
-                                     "summary": summary, "tags": tags})
-        audit(root, "model-summarize", row["name"], cfg["text_model"], "ok")
-    con.commit()
-    return result
 
 
 def cmd_summarize(args):
@@ -1605,65 +1646,65 @@ def _parse_tags(row) -> list:
 def semantic_search_data(root: Path, keyword: str, limit=5, project="", type_="") -> dict:
     """语义搜索:本地嵌入模型算向量,本地排序只回少量;不可用降级关键词。"""
     cfg = load_model_config(root)
-    con = connect(root)
-    try:
-        qvec = ollama_embed(cfg, keyword)
-    except ModelUnavailable as e:
-        data = search_data(con, project=project, type_=type_, keyword=keyword, limit=limit)
-        data["semantic"] = False
-        data["degraded"] = str(e)
-        return data
-    sql = ("SELECT * FROM files WHERE status NOT IN ('丢失','重复') AND sensitive=0"
-           " AND COALESCE(is_final,1)=1")  # 语义搜索同样默认只回最终版
-    params = []
-    if project:
-        sql += " AND project=?"
-        params.append(project)
-    if type_:
-        sql += " AND type=?"
-        params.append(type_)
-    rows = [r for r in con.execute(sql, params).fetchall() if not _is_vault_row(r)]
-    scored = []
-    for row in rows:
-        text = _semantic_text(row)
-        src = hashlib.sha256(text.encode()).hexdigest()
-        vec = None
-        # 缓存向量只在语义文本未变时复用:转写/摘要/视觉后加的内容
-        # 会改变哈希,旧向量自动失效重算(旧库无哈希也重算一次)
-        if row["embedding"] and _row_col(row, "embedding_src") == src:
-            try:
-                vec = json.loads(row["embedding"])
-            except ValueError:
-                vec = None
-        if not vec:
-            try:
-                vec = ollama_embed(cfg, text)
-            except ModelUnavailable as e:
-                data = search_data(con, project=project, type_=type_, keyword=keyword, limit=limit)
-                data["semantic"] = False
-                data["degraded"] = str(e)
-                return data
-            con.execute("UPDATE files SET embedding=?, embedding_src=? WHERE id=?",
-                        (json.dumps(vec), src, row["id"]))
-        scored.append((_cosine(qvec, vec), row))
-    con.commit()
-    scored.sort(key=lambda x: x[0], reverse=True)
-    top = scored[:max(1, int(limit))]
-    outer, inner = sensitive_counts(con)
-    return {
-        "semantic": True, "model": cfg["embedding_model"],
-        "results": [{"id": r["id"], "name": r["name"], "project": r["project"] or "待归类",
-                     "type": r["type"], "version": r["version"], "path": r["path"],
-                     "status": r["status"], "size": r["size"],
-                     "summary": r["summary"] or "", "tags": _parse_tags(r),
-                     "matched_fields": _matched_fields(r, keyword),
-                     "match_snippet": _match_snippet(r, keyword),
-                     "score": round(score, 4)}
-                    for score, r in top],
-        "count": len(top),
-        "sensitive_workspace": {"inner_count": inner, "outer_count": outer,
-                                "note": "内区绝密 AI 绝对禁止;外区须用户单文件授权;不显示名称/路径"},
-    }
+    with connect(root) as con:
+        try:
+            qvec = ollama_embed(cfg, keyword)
+        except ModelUnavailable as e:
+            data = search_data(con, project=project, type_=type_, keyword=keyword, limit=limit)
+            data["semantic"] = False
+            data["degraded"] = str(e)
+            return data
+        sql = ("SELECT * FROM files WHERE status NOT IN ('丢失','重复') AND sensitive=0"
+               " AND COALESCE(is_final,1)=1")  # 语义搜索同样默认只回最终版
+        params = []
+        if project:
+            sql += " AND project=?"
+            params.append(project)
+        if type_:
+            sql += " AND type=?"
+            params.append(type_)
+        rows = [r for r in con.execute(sql, params).fetchall() if not _is_vault_row(r)]
+        scored = []
+        for row in rows:
+            text = _semantic_text(row)
+            src = hashlib.sha256(text.encode()).hexdigest()
+            vec = None
+            # 缓存向量只在语义文本未变时复用:转写/摘要/视觉后加的内容
+            # 会改变哈希,旧向量自动失效重算(旧库无哈希也重算一次)
+            if row["embedding"] and _row_col(row, "embedding_src") == src:
+                try:
+                    vec = json.loads(row["embedding"])
+                except ValueError:
+                    vec = None
+            if not vec:
+                try:
+                    vec = ollama_embed(cfg, text)
+                except ModelUnavailable as e:
+                    data = search_data(con, project=project, type_=type_, keyword=keyword, limit=limit)
+                    data["semantic"] = False
+                    data["degraded"] = str(e)
+                    return data
+                con.execute("UPDATE files SET embedding=?, embedding_src=? WHERE id=?",
+                            (json.dumps(vec), src, row["id"]))
+            scored.append((_cosine(qvec, vec), row))
+        con.commit()
+        scored.sort(key=lambda x: x[0], reverse=True)
+        top = scored[:max(1, int(limit))]
+        outer, inner = sensitive_counts(con)
+        return {
+            "semantic": True, "model": cfg["embedding_model"],
+            "results": [{"id": r["id"], "name": r["name"], "project": r["project"] or "待归类",
+                         "type": r["type"], "version": r["version"], "path": r["path"],
+                         "status": r["status"], "size": r["size"],
+                         "summary": r["summary"] or "", "tags": _parse_tags(r),
+                         "matched_fields": _matched_fields(r, keyword),
+                         "match_snippet": _match_snippet(r, keyword),
+                         "score": round(score, 4)}
+                        for score, r in top],
+            "count": len(top),
+            "sensitive_workspace": {"inner_count": inner, "outer_count": outer,
+                                    "note": "内区绝密 AI 绝对禁止;外区须用户单文件授权;不显示名称/路径"},
+        }
 
 
 def cmd_model_config(args):
@@ -1916,79 +1957,79 @@ def finetune_export_data(root: Path, out_dir="", hash_names=False,
 
     来源:已归档文件的最终项目=标签;模型曾建议错/留待归类后用户归到
     某项目=纠正样本(权重更高)。敏感工作区、个人信息值一律不导出。"""
-    con = connect(root)
-    projects = load_projects(con)
-    candidates = [p["name"] for p in projects]
-    cand_desc = "; ".join(
-        f"{p['name']}(别名:{','.join(p['aliases']) or '无'};关键词:{','.join(p['keywords']) or '无'})"
-        for p in projects)
-    # 审计里的模型建议:文件名 -> 曾建议项目(纠正样本识别)
-    suggested = {}
-    log = root / ".index" / "audit.log"
-    if log.is_file():
-        for line in log.read_text(encoding="utf-8", errors="ignore").splitlines():
-            try:
-                e = json.loads(line)
-            except ValueError:
-                continue
-            if e.get("action") == "model-classify":
-                m = re.search(r"suggested=(\S+)", str(e.get("result", "")))
-                if m:
-                    suggested[e.get("file", "")] = m.group(1)
-    rows = [r for r in con.execute(
-        "SELECT * FROM files WHERE sensitive=0 AND status='已归档' AND project!='' "
-        "ORDER BY updated LIMIT ?", (max(1, int(limit)),)).fetchall()
-        if not _is_vault_row(r)]
-    records, corrections = [], 0
-    for row in rows:
-        name = row["name"]
-        shown = (hashlib.sha256(name.encode()).hexdigest()[:12] + Path(name).suffix) \
-            if hash_names else _desensitize(name)
-        snippet = _desensitize(_file_snippet(root, row, 1000))
-        is_correction = name in suggested and suggested[name] not in (row["project"], "None")
-        corrections += 1 if is_correction else 0
-        records.append({
-            "task": "classify", "source": "correction" if is_correction else "archive",
-            "messages": [
-                {"role": "system", "content": "你是文件归属分类助手。只能从候选项目中选一个;"
-                 "判断不了把 project 设为 null。只输出 JSON。"},
-                {"role": "user", "content": f"候选项目: {cand_desc}\n文件名: {shown}\n"
-                 f"类型: {row['type']}\n内容片段: {snippet}"},
-                {"role": "assistant", "content": json.dumps(
-                    {"project": row["project"], "confidence": 0.95,
-                     "reason": "用户最终归档结果"}, ensure_ascii=False)},
-            ]})
-        if include_summary and row["summary"]:
+    with connect(root) as con:
+        projects = load_projects(con)
+        candidates = [p["name"] for p in projects]
+        cand_desc = "; ".join(
+            f"{p['name']}(别名:{','.join(p['aliases']) or '无'};关键词:{','.join(p['keywords']) or '无'})"
+            for p in projects)
+        # 审计里的模型建议:文件名 -> 曾建议项目(纠正样本识别)
+        suggested = {}
+        log = root / ".index" / "audit.log"
+        if log.is_file():
+            for line in log.read_text(encoding="utf-8", errors="ignore").splitlines():
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if e.get("action") == "model-classify":
+                    m = re.search(r"suggested=(\S+)", str(e.get("result", "")))
+                    if m:
+                        suggested[e.get("file", "")] = m.group(1)
+        rows = [r for r in con.execute(
+            "SELECT * FROM files WHERE sensitive=0 AND status='已归档' AND project!='' "
+            "ORDER BY updated LIMIT ?", (max(1, int(limit)),)).fetchall()
+            if not _is_vault_row(r)]
+        records, corrections = [], 0
+        for row in rows:
+            name = row["name"]
+            shown = (hashlib.sha256(name.encode()).hexdigest()[:12] + Path(name).suffix) \
+                if hash_names else _desensitize(name)
+            snippet = _desensitize(_file_snippet(root, row, 1000))
+            is_correction = name in suggested and suggested[name] not in (row["project"], "None")
+            corrections += 1 if is_correction else 0
             records.append({
-                "task": "summarize", "source": "archive",
+                "task": "classify", "source": "correction" if is_correction else "archive",
                 "messages": [
-                    {"role": "system", "content": "给文件生成一句话中文摘要和3-5个标签。只输出 JSON。"},
-                    {"role": "user", "content": f"文件名: {shown}\n项目: {row['project']}\n"
-                     f"内容片段: {snippet}"},
+                    {"role": "system", "content": "你是文件归属分类助手。只能从候选项目中选一个;"
+                     "判断不了把 project 设为 null。只输出 JSON。"},
+                    {"role": "user", "content": f"候选项目: {cand_desc}\n文件名: {shown}\n"
+                     f"类型: {row['type']}\n内容片段: {snippet}"},
                     {"role": "assistant", "content": json.dumps(
-                        {"summary": _desensitize(row["summary"]),
-                         "tags": json.loads(row["tags"] or "[]")}, ensure_ascii=False)},
+                        {"project": row["project"], "confidence": 0.95,
+                         "reason": "用户最终归档结果"}, ensure_ascii=False)},
                 ]})
-    # 确定性划分训练/评估(同数据重跑结果一致),评估集不进训练
-    train, eval_ = [], []
-    for i, rec in enumerate(records):
-        key = hashlib.sha256(json.dumps(rec, ensure_ascii=False).encode()).hexdigest()
-        (eval_ if int(key[:2], 16) % 10 == 0 else train).append(rec)
-    out = Path(out_dir).expanduser() if out_dir else root / ".index" / "finetune-export"
-    out.mkdir(parents=True, exist_ok=True)
-    for fname, part in (("train.jsonl", train), ("eval.jsonl", eval_)):
-        (out / fname).write_text(
-            "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in part), encoding="utf-8")
-    manifest = {"records": len(records), "train": len(train), "eval": len(eval_),
-                "corrections": corrections, "candidates": candidates,
-                "hash_names": hash_names, "desensitized": True,
-                "excluded": "敏感工作区(外区/内区)、个人信息值、路径、密钥",
-                "note": "用户数据默认不上传;导出仅在本机,供本地微调"}
-    (out / "manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    audit(root, "finetune-export", "-", "local",
-          f"records={len(records)} corrections={corrections}")
-    return {"out_dir": str(out), **manifest}
+            if include_summary and row["summary"]:
+                records.append({
+                    "task": "summarize", "source": "archive",
+                    "messages": [
+                        {"role": "system", "content": "给文件生成一句话中文摘要和3-5个标签。只输出 JSON。"},
+                        {"role": "user", "content": f"文件名: {shown}\n项目: {row['project']}\n"
+                         f"内容片段: {snippet}"},
+                        {"role": "assistant", "content": json.dumps(
+                            {"summary": _desensitize(row["summary"]),
+                             "tags": json.loads(row["tags"] or "[]")}, ensure_ascii=False)},
+                    ]})
+        # 确定性划分训练/评估(同数据重跑结果一致),评估集不进训练
+        train, eval_ = [], []
+        for i, rec in enumerate(records):
+            key = hashlib.sha256(json.dumps(rec, ensure_ascii=False).encode()).hexdigest()
+            (eval_ if int(key[:2], 16) % 10 == 0 else train).append(rec)
+        out = Path(out_dir).expanduser() if out_dir else root / ".index" / "finetune-export"
+        out.mkdir(parents=True, exist_ok=True)
+        for fname, part in (("train.jsonl", train), ("eval.jsonl", eval_)):
+            (out / fname).write_text(
+                "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in part), encoding="utf-8")
+        manifest = {"records": len(records), "train": len(train), "eval": len(eval_),
+                    "corrections": corrections, "candidates": candidates,
+                    "hash_names": hash_names, "desensitized": True,
+                    "excluded": "敏感工作区(外区/内区)、个人信息值、路径、密钥",
+                    "note": "用户数据默认不上传;导出仅在本机,供本地微调"}
+        (out / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        audit(root, "finetune-export", "-", "local",
+              f"records={len(records)} corrections={corrections}")
+        return {"out_dir": str(out), **manifest}
 
 
 def cmd_finetune_export(args):
@@ -2027,28 +2068,28 @@ def cmd_add_project(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
-    con = connect(root)
-    aliases = [a.strip() for a in (args.alias or "").split(",") if a.strip()]
-    keywords = [k.strip() for k in (args.keywords or "").split(",") if k.strip()]
-    name = validate_project_name(args.name)
-    if not name:
-        return fail(f"项目名不合法:{args.name!r}",
-                    "项目名只能是单个目录名,不能含 / 或 ..,不能用保留名"
-                    "(敏感工作区/.index/待归类等);换个普通名字重试。", code=2)
-    proj_dir = safe_project_dir(root, name)
-    if proj_dir is None:
-        return fail("项目目录不安全(可能是逃出工作区的符号链接)",
-                    "检查 projects/ 下同名目录,删掉异常链接后重试。", code=2)
-    for sub in PROJECT_SUBDIRS:
-        (proj_dir / sub).mkdir(parents=True, exist_ok=True)
-    con.execute(
-        "INSERT OR REPLACE INTO projects(id,name,aliases,keywords,created) VALUES(?,?,?,?,?)",
-        (uuid.uuid4().hex[:12], name, json.dumps(aliases, ensure_ascii=False),
-         json.dumps(keywords, ensure_ascii=False), time.time()),
-    )
-    con.commit()
-    print(f"项目工作区已建: projects/{name}  别名={aliases} 关键词={keywords}")
-    return 0
+    with connect(root) as con:
+        aliases = [a.strip() for a in (args.alias or "").split(",") if a.strip()]
+        keywords = [k.strip() for k in (args.keywords or "").split(",") if k.strip()]
+        name = validate_project_name(args.name)
+        if not name:
+            return fail(f"项目名不合法:{args.name!r}",
+                        "项目名只能是单个目录名,不能含 / 或 ..,不能用保留名"
+                        "(敏感工作区/.index/待归类等);换个普通名字重试。", code=2)
+        proj_dir = safe_project_dir(root, name)
+        if proj_dir is None:
+            return fail("项目目录不安全(可能是逃出工作区的符号链接)",
+                        "检查 projects/ 下同名目录,删掉异常链接后重试。", code=2)
+        for sub in PROJECT_SUBDIRS:
+            (proj_dir / sub).mkdir(parents=True, exist_ok=True)
+        con.execute(
+            "INSERT OR REPLACE INTO projects(id,name,aliases,keywords,created) VALUES(?,?,?,?,?)",
+            (uuid.uuid4().hex[:12], name, json.dumps(aliases, ensure_ascii=False),
+             json.dumps(keywords, ensure_ascii=False), time.time()),
+        )
+        con.commit()
+        print(f"项目工作区已建: projects/{name}  别名={aliases} 关键词={keywords}")
+        return 0
 
 
 def load_projects(con):
@@ -2091,7 +2132,7 @@ def score_project(p: Path, proj) -> int:
     for t in terms:
         if t in fname:
             score += 3
-    if p.is_symlink():
+    if is_link_path(p):
         return 0
     if p.suffix.lower() == ".zip":
         try:
@@ -2109,6 +2150,91 @@ def score_project(p: Path, proj) -> int:
                 score += 1
     return score
 
+
+def _ingest_journal_path(root: Path, batch: str = "") -> Path:
+    # 每批次独立日志:并发 ingest 互不删除/覆盖对方意图
+    name = f"ingest-journal-{os.getpid()}-{batch}.jsonl" if batch \
+        else "ingest-journal.jsonl"
+    return root / ".index" / name
+
+
+def _journal_append(root: Path, entry: dict, batch: str = ""):
+    """归档意图日志:移动前落盘,进程被杀后下次 ingest 对账补登记。
+
+    只记非敏感文件;敏感文件不写名称/路径进日志(孤儿留在内区,安全优先)。
+    """
+    try:
+        jp = _ingest_journal_path(root, batch)
+        jp.parent.mkdir(parents=True, exist_ok=True)
+        with open(jp, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            f.flush()
+    except OSError:
+        pass
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0 or pid == os.getpid():
+        return pid == os.getpid()
+    if sys.platform == "win32":
+        return False  # Windows 无可靠探活:靠日志新旧判断(见 recover)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _journal_recover(con, root: Path) -> int:
+    """对账:已结束批次日志里已移动但未入索引的文件补登记。
+
+    仍在运行的批次(pid 存活,或 Windows 上日志 5 秒内刚写)不碰,
+    防并发 ingest 误删对方意图;补登记用 INSERT OR IGNORE 防竞态重复。
+    """
+    idx = root / ".index"
+    if not idx.exists():
+        return 0
+    recovered = 0
+    for jp in sorted(idx.glob("ingest-journal*.jsonl")):
+        m = re.match(r"ingest-journal-(\d+)-", jp.name)
+        if m and _pid_alive(int(m.group(1))):
+            continue
+        if sys.platform == "win32":
+            try:
+                if time.time() - jp.stat().st_mtime < 5:
+                    continue
+            except OSError:
+                continue
+        try:
+            lines = jp.read_text(encoding="utf-8",
+                                 errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            dest = root / e.get("rel", "")
+            if not e.get("rel") or not dest.is_file() or is_link_path(dest):
+                continue
+            cur = con.execute(
+                "INSERT OR IGNORE INTO files(id,name,path,project,source,type,version,status,hash,size,updated,sensitive,vault_zone,base_name)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (e["fid"], dest.name, e["rel"], e.get("project", ""),
+                 "中断恢复", detect_type(dest), detect_version(dest.name),
+                 e.get("status", "已归档"), e.get("hash", ""),
+                 dest.stat().st_size, time.time(), 0, "",
+                 base_name(dest.name)))
+            recovered += cur.rowcount if cur.rowcount > 0 else 0
+        try:
+            jp.unlink()
+        except OSError:
+            pass
+    if recovered:
+        con.commit()
+        print(f"[中断恢复] 上次归档中断的 {recovered} 个文件已补登记,未丢失")
+    return recovered
 
 def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str = "",
                rel_dir: Path = None):
@@ -2193,6 +2319,10 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
             pass
     dest = unique_dest(dest_dir / p.name)
     fid = uuid.uuid4().hex[:12]
+    if not sensitive:
+        _journal_append(root, {"fid": fid, "rel": rel_posix(dest, root),
+                               "project": project, "status": status,
+                               "hash": h}, batch)
     shutil.move(str(p), str(dest))
     if sensitive:
         try:
@@ -2260,53 +2390,58 @@ def ingest_dir(root: Path, src_dir: Path, only=None):
     if source_overlaps_workspace(root, src_dir):
         raise ValueError("源目录与统一工作区重叠(不能把工作区/保险箱/其上级目录"
                          "当下载目录归档),已拒绝,文件未动")
-    con = connect(root)
-    projects = load_projects(con)
-    batch = uuid.uuid4().hex[:8]
-    counts = {}
-    if only is not None:
-        items = [(Path(p), None) for p in only]
-    else:
-        # 递归遍历完整项目树,保留相对结构;跳过敏感缓存类目录并计数,不静默丢失
-        skip_dirs = {".git", "node_modules", "__pycache__", ".oph", ".venv",
-                     "venv", ".cache", ".next", ".tox", ".pytest_cache"}
-        items = []
-        skipped = 0
-        for dirpath, dirnames, filenames in os.walk(src_dir):
-            kept = []
-            for d in sorted(dirnames):
-                dp = Path(dirpath) / d
-                if d in skip_dirs or d.startswith(".") or dp.is_symlink():
-                    skipped += sum(1 for _ in dp.rglob("*") if _.is_file()) \
-                        if not dp.is_symlink() else 1
-                else:
-                    kept.append(d)
-            dirnames[:] = kept
-            for fn in sorted(filenames):
-                p = Path(dirpath) / fn
-                if p.is_symlink() or fn.startswith("."):
-                    skipped += 1  # 符号链接不跟随:可能指向敏感区/工作区外
-                    continue
-                items.append((p, p.parent.relative_to(src_dir)))
-        if skipped:
-            counts["跳过"] = skipped
-    for p, rel_dir in items:
-        if p.is_symlink() or not p.is_file() or p.name.startswith("."):
-            continue
-        cat = ingest_one(con, root, p, batch, projects, rel_dir=rel_dir)
-        counts[cat] = counts.get(cat, 0) + 1
-    con.commit()
-    if counts:
-        summary = ", ".join(f"{k} {v} 个" for k, v in counts.items())
-        print(f"完成: {summary}。批次={batch}(可用 undo 撤销)")
-        if counts.get("待归类"):
-            print(f"[待归类] {counts['待归类']} 个文件无法确定归属,已保留相对结构"
-                  "移入待归类区,未丢失;可用 classify 指定项目")
-        if counts.get("安装包"):
-            print_installer_report(con)
-    else:
-        print("没有可归档的新文件")
-    return counts
+    with connect(root) as con:
+        _journal_recover(con, root)
+        projects = load_projects(con)
+        batch = uuid.uuid4().hex[:8]
+        counts = {}
+        if only is not None:
+            items = [(Path(p), None) for p in only]
+        else:
+            # 递归遍历完整项目树,保留相对结构;跳过敏感缓存类目录并计数,不静默丢失
+            skip_dirs = {".git", "node_modules", "__pycache__", ".oph", ".venv",
+                         "venv", ".cache", ".next", ".tox", ".pytest_cache"}
+            items = []
+            skipped = 0
+            for dirpath, dirnames, filenames in os.walk(src_dir):
+                kept = []
+                for d in sorted(dirnames):
+                    dp = Path(dirpath) / d
+                    if d in skip_dirs or d.startswith(".") or is_link_path(dp):
+                        skipped += sum(1 for _ in dp.rglob("*") if _.is_file()) \
+                            if not is_link_path(dp) else 1
+                    else:
+                        kept.append(d)
+                dirnames[:] = kept
+                for fn in sorted(filenames):
+                    p = Path(dirpath) / fn
+                    if is_link_path(p) or fn.startswith("."):
+                        skipped += 1  # 符号链接不跟随:可能指向敏感区/工作区外
+                        continue
+                    items.append((p, p.parent.relative_to(src_dir)))
+            if skipped:
+                counts["跳过"] = skipped
+        for p, rel_dir in items:
+            if is_link_path(p) or not p.is_file() or p.name.startswith("."):
+                continue
+            cat = ingest_one(con, root, p, batch, projects, rel_dir=rel_dir)
+            counts[cat] = counts.get(cat, 0) + 1
+            con.commit()  # 逐文件提交:中途被杀只丢当前一个,由意图日志对账补登记
+        try:
+            _ingest_journal_path(root, batch).unlink()
+        except OSError:
+            pass
+        if counts:
+            summary = ", ".join(f"{k} {v} 个" for k, v in counts.items())
+            print(f"完成: {summary}。批次={batch}(可用 undo 撤销)")
+            if counts.get("待归类"):
+                print(f"[待归类] {counts['待归类']} 个文件无法确定归属,已保留相对结构"
+                      "移入待归类区,未丢失;可用 classify 指定项目")
+            if counts.get("安装包"):
+                print_installer_report(con)
+        else:
+            print("没有可归档的新文件")
+        return counts
 
 
 def print_installer_report(con):
@@ -2372,7 +2507,7 @@ def cmd_watch(args):
     def snapshot():
         out = {}
         for p in src_dir.iterdir():
-            if not p.is_symlink() and p.is_file() and not p.name.startswith("."):
+            if not is_link_path(p) and p.is_file() and not p.name.startswith("."):
                 st = p.stat()
                 out[p] = (st.st_size, st.st_mtime)
         return out
@@ -2437,7 +2572,9 @@ def cmd_dupes(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
-    data = dupes_data(connect(root))
+    with connect(root) as con:
+        data = dupes_data(con)
+
     if getattr(args, "json", False):
         return emit_json(data)
     for g in data["groups"]:
@@ -2463,14 +2600,16 @@ def cmd_installers(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
-    con = connect(root)
-    data = installers_data(con)
-    if getattr(args, "json", False):
-        return emit_json(data)
-    for f in data["installers"]:
-        print(f"{f['path']} ({human_size(f['size'])})")
-    print_installer_report(con)
-    return 0
+    with connect(root) as con:
+        data = installers_data(con)
+
+
+        if getattr(args, "json", False):
+            return emit_json(data)
+        for f in data["installers"]:
+            print(f"{f['path']} ({human_size(f['size'])})")
+        print_installer_report(con)
+        return 0
 
 
 def _root_of(con) -> Path:
@@ -2585,8 +2724,8 @@ def cmd_search(args):
         data = semantic_search_data(root, args.keyword, limit=args.limit,
                                     project=args.project, type_=args.type)
     else:
-        data = search_data(connect(root), args.project, args.type, args.keyword,
-                           args.limit, args.include_dupes,
+        with connect(root) as con:
+            data = search_data(con, args.project, args.type, args.keyword,                           args.limit, args.include_dupes,
                            all_versions=getattr(args, "all_versions", False),
                            include_deprecated=getattr(args, "include_deprecated", False))
     if getattr(args, "json", False):
@@ -2637,20 +2776,22 @@ def cmd_projects(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
-    con = connect(root)
-    data = projects_data(con)
-    if getattr(args, "json", False):
-        return emit_json(data)
-    for proj in data["projects"]:
-        print(f"{proj['name']}: {proj['file_count']} 个文件  别名={','.join(proj['aliases'])}")
-    print(f"待归类: {data['pending_count']} 个文件")
-    print_installer_report(con)
-    print(f"重复文件: {data['duplicates']['count']} 个,可省 {human_size(data['duplicates']['save_bytes'])}")
-    sw = data["sensitive_workspace"]
-    if sw["outer_count"] or sw["inner_count"]:
-        print(f"敏感工作区: 内区 {sw['inner_count']} 个(绝密,AI绝对禁止)、"
-              f"外区 {sw['outer_count']} 个(须用户授权取用);不列名称/路径")
-    return 0
+    with connect(root) as con:
+        data = projects_data(con)
+
+
+        if getattr(args, "json", False):
+            return emit_json(data)
+        for proj in data["projects"]:
+            print(f"{proj['name']}: {proj['file_count']} 个文件  别名={','.join(proj['aliases'])}")
+        print(f"待归类: {data['pending_count']} 个文件")
+        print_installer_report(con)
+        print(f"重复文件: {data['duplicates']['count']} 个,可省 {human_size(data['duplicates']['save_bytes'])}")
+        sw = data["sensitive_workspace"]
+        if sw["outer_count"] or sw["inner_count"]:
+            print(f"敏感工作区: 内区 {sw['inner_count']} 个(绝密,AI绝对禁止)、"
+                  f"外区 {sw['outer_count']} 个(须用户授权取用);不列名称/路径")
+        return 0
 
 
 def cmd_sync(args):
@@ -2658,133 +2799,133 @@ def cmd_sync(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
-    con = connect(root)
-    on_disk = {}  # hash -> (path, size)
-    for base in [root / "projects", root / "待归类", root / "shared",
-                 root / "软件安装包", root / "重复文件"]:
-        if not base.exists():
-            continue
-        for p in base.rglob("*"):
-            if any(is_bundle(Path(part)) for part in p.relative_to(root).parts[:-1]):
-                continue  # 应用包整包登记,内部文件不哈希不展开
-            if p.is_symlink():
-                continue  # 链接不跟随、不哈希、不登记;rglob 已限定在工作区非敏感区内,无需逐文件 resolve
-            if p.is_file() and not p.name.startswith(".") and ".oph" not in p.relative_to(root).parts \
-                    and not is_blocked_read_name(p.name):
-                on_disk.setdefault(file_hash(p), []).append(p)
-    updated = lost = added = 0
-    known_hashes = set()
-    claimed = set()
-    _has_locations = con.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name='asset_locations'"
-    ).fetchone() is not None
-    _external_ids = ({r[0] for r in con.execute(
-        "SELECT file_id FROM asset_locations")} if _has_locations else set())
-    for r in con.execute("SELECT * FROM files").fetchall():
-        known_hashes.add(r["hash"])
-        cur = root / r["path"]
-        if r["id"] in _external_ids and not cur.exists():
-            continue  # 外接盘资产:本机缺失是正常状态,离线也不标丢失不删索引
-        # 敏感文件若被手动挪出保险箱,sync 立即移回内区(最安全),不读内容不算哈希
-        if r["sensitive"] and cur.exists() and Path(r["path"]).parts[0] != SENSITIVE_DIR:
-            dest = unique_dest(ensure_vault(root) / VAULT_INNER / cur.name)
-            shutil.move(str(cur), str(dest))
-            try:
-                restrict_path(dest)
-            except OSError:
-                pass
-            con.execute("UPDATE files SET path=?, name=?, project='', vault_zone=?, updated=? WHERE id=?",
-                        (rel_posix(dest, root), dest.name, VAULT_INNER, time.time(), r["id"]))
-            print("[敏感] 1 个敏感文件已移回敏感工作区内区(不显示名称/路径)")
-            updated += 1
-            continue
-        if cur.exists():
-            claimed.add(str(cur))
-            # 丢失文件拷回原路径(护照导入缺失资产后补拷):哈希一致恢复状态
-            if r["status"] == "丢失" and not r["sensitive"] and r["hash"] \
-                    and cur.is_file() and not cur.is_symlink() \
-                    and file_hash(cur) == r["hash"]:
-                con.execute("UPDATE files SET status=?, updated=? WHERE id=?",
-                            ("已归档" if r["project"] else "待归类",
-                             time.time(), r["id"]))
-                print(f"[找回] {r['path']}")
-                updated += 1
-            continue
-        if r["sensitive"] or not r["hash"]:
-            con.execute("UPDATE files SET status='丢失', updated=? WHERE id=?", (time.time(), r["id"]))
-            print(f"[丢失] 敏感文件 {r['id']}(不显示路径)")
-            lost += 1
-            continue
-        cands = [c for c in on_disk.get(r["hash"], []) if str(c) not in claimed]
-        if cands and lock_blocker(con, r["id"], "user"):
-            print(f"[跳过-锁定] {r['path']} 被其他工具锁定,sync 不更新其路径")
-            continue
-        if cands:
-            newp = cands[0]
-            claimed.add(str(newp))
-            rel = rel_posix(newp, root)
-            # 从新路径推断项目归属
-            parts = Path(rel).parts
-            project = parts[1] if len(parts) > 2 and parts[0] == "projects" else r["project"]
-            con.execute("UPDATE files SET path=?, name=?, project=?, status=?, updated=? WHERE id=?",
-                        (rel, newp.name, project,
-                         "已归档" if project else r["status"], time.time(), r["id"]))
-            print(f"[路径更新] {r['path']} -> {rel}")
-            try:
-                import awm_ext as _ext2
-                _ext2.record_path(con, r["id"], r["path"], rel, "sync 找回")
-            except Exception:
-                pass
-            index_archive_entries(con, r["id"], newp)
-            record_change(con, root, "sync:path-updated", r["id"], newp.name,
-                          project, rel, f"原路径 {r['path']}")
-            updated += 1
-        else:
-            con.execute("UPDATE files SET status='丢失', updated=? WHERE id=?", (time.time(), r["id"]))
-            print(f"[丢失] {r['path']}")
-            lost += 1
-    # 工作区里新出现、索引没登记的文件,自动登记
-    for h, paths in on_disk.items():
-        if h in known_hashes:
-            continue
-        for p in paths:
-            secret_hit = (not is_sensitive(p) and p.suffix.lower() in TEXT_EXTS
-                          and any(h["high"] for h in (scan_file_secrets(p) or [])))
-            if is_sensitive(p) or secret_hit:
-                dest = unique_dest(ensure_vault(root) / VAULT_INNER / p.name)
-                size = p.stat().st_size
-                shutil.move(str(p), str(dest))
+    with connect(root) as con:
+        on_disk = {}  # hash -> (path, size)
+        for base in [root / "projects", root / "待归类", root / "shared",
+                     root / "软件安装包", root / "重复文件"]:
+            if not base.exists():
+                continue
+            for p in base.rglob("*"):
+                if any(is_bundle(Path(part)) for part in p.relative_to(root).parts[:-1]):
+                    continue  # 应用包整包登记,内部文件不哈希不展开
+                if is_link_path(p):
+                    continue  # 链接不跟随、不哈希、不登记;rglob 已限定在工作区非敏感区内,无需逐文件 resolve
+                if p.is_file() and not p.name.startswith(".") and ".oph" not in p.relative_to(root).parts \
+                        and not is_blocked_read_name(p.name):
+                    on_disk.setdefault(file_hash(p), []).append(p)
+        updated = lost = added = 0
+        known_hashes = set()
+        claimed = set()
+        _has_locations = con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='asset_locations'"
+        ).fetchone() is not None
+        _external_ids = ({r[0] for r in con.execute(
+            "SELECT file_id FROM asset_locations")} if _has_locations else set())
+        for r in con.execute("SELECT * FROM files").fetchall():
+            known_hashes.add(r["hash"])
+            cur = root / r["path"]
+            if r["id"] in _external_ids and not cur.exists():
+                continue  # 外接盘资产:本机缺失是正常状态,离线也不标丢失不删索引
+            # 敏感文件若被手动挪出保险箱,sync 立即移回内区(最安全),不读内容不算哈希
+            if r["sensitive"] and cur.exists() and Path(r["path"]).parts[0] != SENSITIVE_DIR:
+                dest = unique_dest(ensure_vault(root) / VAULT_INNER / cur.name)
+                shutil.move(str(cur), str(dest))
                 try:
                     restrict_path(dest)
                 except OSError:
                     pass
-                con.execute(
-                    "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,updated,sensitive,vault_zone)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (uuid.uuid4().hex[:12], dest.name, rel_posix(dest, root), "", "工作区扫描",
-                     detect_type(dest), "", "敏感", "", size, time.time(), 1, VAULT_INNER))
-                print("[敏感] 1 个敏感文件已移入敏感工作区内区(不显示名称/路径)")
-                added += 1
+                con.execute("UPDATE files SET path=?, name=?, project='', vault_zone=?, updated=? WHERE id=?",
+                            (rel_posix(dest, root), dest.name, VAULT_INNER, time.time(), r["id"]))
+                print("[敏感] 1 个敏感文件已移回敏感工作区内区(不显示名称/路径)")
+                updated += 1
                 continue
-            rel = rel_posix(p, root)
-            parts = Path(rel).parts
-            project = parts[1] if len(parts) > 2 and parts[0] == "projects" else ""
-            con.execute(
-                "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,updated,sensitive)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                (uuid.uuid4().hex[:12], p.name, rel, project, "工作区扫描", detect_type(p),
-                 detect_version(p.name), "已归档" if project else "待归类", h,
-                 p.stat().st_size, time.time(), 1 if is_sensitive(p) else 0),
-            )
-            _fid = con.execute("SELECT id FROM files WHERE path=? ORDER BY updated DESC LIMIT 1",
-                               (rel,)).fetchone()["id"]
-            index_archive_entries(con, _fid, p)
-            record_change(con, root, "sync:added", _fid, p.name, project, rel, "")
-            print(f"[新登记] {rel}")
-            added += 1
-    con.commit()
-    print(f"sync 完成: 路径更新 {updated},新登记 {added},丢失 {lost}")
-    return 0
+            if cur.exists():
+                claimed.add(str(cur))
+                # 丢失文件拷回原路径(护照导入缺失资产后补拷):哈希一致恢复状态
+                if r["status"] == "丢失" and not r["sensitive"] and r["hash"] \
+                        and cur.is_file() and not is_link_path(cur) \
+                        and file_hash(cur) == r["hash"]:
+                    con.execute("UPDATE files SET status=?, updated=? WHERE id=?",
+                                ("已归档" if r["project"] else "待归类",
+                                 time.time(), r["id"]))
+                    print(f"[找回] {r['path']}")
+                    updated += 1
+                continue
+            if r["sensitive"] or not r["hash"]:
+                con.execute("UPDATE files SET status='丢失', updated=? WHERE id=?", (time.time(), r["id"]))
+                print(f"[丢失] 敏感文件 {r['id']}(不显示路径)")
+                lost += 1
+                continue
+            cands = [c for c in on_disk.get(r["hash"], []) if str(c) not in claimed]
+            if cands and lock_blocker(con, r["id"], "user"):
+                print(f"[跳过-锁定] {r['path']} 被其他工具锁定,sync 不更新其路径")
+                continue
+            if cands:
+                newp = cands[0]
+                claimed.add(str(newp))
+                rel = rel_posix(newp, root)
+                # 从新路径推断项目归属
+                parts = Path(rel).parts
+                project = parts[1] if len(parts) > 2 and parts[0] == "projects" else r["project"]
+                con.execute("UPDATE files SET path=?, name=?, project=?, status=?, updated=? WHERE id=?",
+                            (rel, newp.name, project,
+                             "已归档" if project else r["status"], time.time(), r["id"]))
+                print(f"[路径更新] {r['path']} -> {rel}")
+                try:
+                    import awm_ext as _ext2
+                    _ext2.record_path(con, r["id"], r["path"], rel, "sync 找回")
+                except Exception:
+                    pass
+                index_archive_entries(con, r["id"], newp)
+                record_change(con, root, "sync:path-updated", r["id"], newp.name,
+                              project, rel, f"原路径 {r['path']}")
+                updated += 1
+            else:
+                con.execute("UPDATE files SET status='丢失', updated=? WHERE id=?", (time.time(), r["id"]))
+                print(f"[丢失] {r['path']}")
+                lost += 1
+        # 工作区里新出现、索引没登记的文件,自动登记
+        for h, paths in on_disk.items():
+            if h in known_hashes:
+                continue
+            for p in paths:
+                secret_hit = (not is_sensitive(p) and p.suffix.lower() in TEXT_EXTS
+                              and any(h["high"] for h in (scan_file_secrets(p) or [])))
+                if is_sensitive(p) or secret_hit:
+                    dest = unique_dest(ensure_vault(root) / VAULT_INNER / p.name)
+                    size = p.stat().st_size
+                    shutil.move(str(p), str(dest))
+                    try:
+                        restrict_path(dest)
+                    except OSError:
+                        pass
+                    con.execute(
+                        "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,updated,sensitive,vault_zone)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (uuid.uuid4().hex[:12], dest.name, rel_posix(dest, root), "", "工作区扫描",
+                         detect_type(dest), "", "敏感", "", size, time.time(), 1, VAULT_INNER))
+                    print("[敏感] 1 个敏感文件已移入敏感工作区内区(不显示名称/路径)")
+                    added += 1
+                    continue
+                rel = rel_posix(p, root)
+                parts = Path(rel).parts
+                project = parts[1] if len(parts) > 2 and parts[0] == "projects" else ""
+                con.execute(
+                    "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,updated,sensitive)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (uuid.uuid4().hex[:12], p.name, rel, project, "工作区扫描", detect_type(p),
+                     detect_version(p.name), "已归档" if project else "待归类", h,
+                     p.stat().st_size, time.time(), 1 if is_sensitive(p) else 0),
+                )
+                _fid = con.execute("SELECT id FROM files WHERE path=? ORDER BY updated DESC LIMIT 1",
+                                   (rel,)).fetchone()["id"]
+                index_archive_entries(con, _fid, p)
+                record_change(con, root, "sync:added", _fid, p.name, project, rel, "")
+                print(f"[新登记] {rel}")
+                added += 1
+        con.commit()
+        print(f"sync 完成: 路径更新 {updated},新登记 {added},丢失 {lost}")
+        return 0
 
 
 def cmd_vault_put(args):
@@ -2793,7 +2934,7 @@ def cmd_vault_put(args):
     if root is None:
         return 1
     raw_src = Path(args.file).expanduser()
-    if raw_src.is_symlink():
+    if is_link_path(raw_src):
         return fail("要放入保险箱的是符号链接,拒绝(不跟随链接搬走目标文件)",
                     "写真实文件路径再放入。", code=2)
     src = raw_src.resolve()
@@ -2805,28 +2946,28 @@ def cmd_vault_put(args):
     if vault in src.parents or src.parent == vault:
         return fail("文件已在敏感工作区内,不重复放入",
                     "外区文件可直接 awm grant 授权;内区文件绝对不给 AI,不能授权。")
-    con = connect(root)
-    size = src.stat().st_size
-    dest = unique_dest(vault / zone / src.name)
-    shutil.move(str(src), str(dest))
-    try:
-        restrict_path(dest)
-    except OSError:
-        pass
-    fid = uuid.uuid4().hex[:12]
-    con.execute(
-        "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,updated,sensitive,vault_zone)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (fid, dest.name, rel_posix(dest, root), "", "用户手动放入", detect_type(dest),
-         "", "敏感", "", size, time.time(), 1, zone))
-    con.commit()
-    audit(root, "vault-put", dest.name if zone == VAULT_OUTER else "<内区文件>", "user", f"ok:{zone}")
-    if zone == VAULT_OUTER:
-        print(f"已放入敏感工作区外区(可授权): {dest.name}  文件ID={fid}")
-        print("授权取用: grant --file <文件ID或文件名> --tool <AI工具名>")
-    else:
-        print("已放入敏感工作区内区(绝密,AI绝对禁止;不显示名称/路径)")
-    return 0
+    with connect(root) as con:
+        size = src.stat().st_size
+        dest = unique_dest(vault / zone / src.name)
+        shutil.move(str(src), str(dest))
+        try:
+            restrict_path(dest)
+        except OSError:
+            pass
+        fid = uuid.uuid4().hex[:12]
+        con.execute(
+            "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,updated,sensitive,vault_zone)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (fid, dest.name, rel_posix(dest, root), "", "用户手动放入", detect_type(dest),
+             "", "敏感", "", size, time.time(), 1, zone))
+        con.commit()
+        audit(root, "vault-put", dest.name if zone == VAULT_OUTER else "<内区文件>", "user", f"ok:{zone}")
+        if zone == VAULT_OUTER:
+            print(f"已放入敏感工作区外区(可授权): {dest.name}  文件ID={fid}")
+            print("授权取用: grant --file <文件ID或文件名> --tool <AI工具名>")
+        else:
+            print("已放入敏感工作区内区(绝密,AI绝对禁止;不显示名称/路径)")
+        return 0
 
 
 def cmd_grant(args):
@@ -2858,51 +2999,51 @@ def cmd_grant(args):
     if bad:
         return fail(f"字段名不合法:{','.join(bad)}",
                     "--fields 用逗号分隔字段名,如 --fields email,phone。", code=2)
-    con = connect(root)
-    rows = con.execute(
-        "SELECT * FROM files WHERE sensitive=1 AND status!='丢失' AND (id=? OR name=?)",
-        (args.file, args.file)).fetchall()
-    if not rows:
-        audit(root, "grant", "<未找到>", args.tool, "denied:not_found")
-        return fail("未找到可授权的敏感文件(只可授权外区文件)",
-                    "先用 awm vault-put <工作区> <文件> --zone outer 把文件放外区,再 grant;"
-                    "内区文件不能授权。", code=2)
-    if len(rows) > 1:
-        audit(root, "grant", "<多义>", args.tool, "denied:ambiguous")
-        return fail("同名文件多个,不能按文件名授权",
-                    "改用文件ID授权:vault-put 放入外区时会显示文件ID。", code=2)
-    r = rows[0]
-    if r["vault_zone"] != VAULT_OUTER:
-        # 内区:不返回文件名/路径,审计也不记名称
-        audit(root, "grant", "<内区文件>", args.tool, "denied:inner_zone")
-        return fail("内区(绝密)文件绝对不给 AI,不能授权",
-                    "确需 AI 本次任务使用的文件,由你本人移到外区后重新 grant;"
-                    "备用验证码/证件/助记词类不要移出内区。", code=2)
-    if r["name"].lower().endswith(ENCRYPT_SUFFIX):
-        audit(root, "grant", r["name"], args.tool, "denied:encrypted_archive")
-        return fail("外区加密档案不能直接授权",
-                    "先由你本人 awm vault-decrypt 解密回外区,再 grant;加密件给 AI 也解不开。",
-                    code=2)
-    code, expires = _create_grant(con, root, r, args.tool, args.minutes,
-                                  fields=fields, purpose=purpose, site=site, via="cli")
-    if fields:
-        print(f"已字段级授权: {r['name']} 字段 {','.join(fields)} -> 工具 {args.tool}"
-              f"(用途:{purpose}" + (f";目标站点:{site}" if site else "")
-              + ";只含指定字段,一次性)")
-        print("密码类字段即使授权也只回代填占位,不回明文;字段级授权不能 fetch 整个档案。")
-        if any(is_password_field(f) for f in fields):
-            if site:
-                print("密码交付:AI 凭码调用 deliver,由本地程序把凭据交付到工具保险箱/钥匙串/"
-                      "浏览器填充,全不可用则停下由你本人填;密码不给 AI。")
-            else:
-                print("提醒:授权含密码字段但未绑定站点,deliver 会拒绝;登录交付请重新 grant "
-                      "并加 --site <目标站点域名>。")
-    else:
-        print(f"已授权: {r['name']} -> 工具 {args.tool}(单文件、本次任务、一次性)")
-    print(f"授权码(只显示一次): {code}")
-    print(f"过期时间: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(expires))}"
-          f"({args.minutes:g} 分钟后失效,用后立即失效)")
-    return 0
+    with connect(root) as con:
+        rows = con.execute(
+            "SELECT * FROM files WHERE sensitive=1 AND status!='丢失' AND (id=? OR name=?)",
+            (args.file, args.file)).fetchall()
+        if not rows:
+            audit(root, "grant", "<未找到>", args.tool, "denied:not_found")
+            return fail("未找到可授权的敏感文件(只可授权外区文件)",
+                        "先用 awm vault-put <工作区> <文件> --zone outer 把文件放外区,再 grant;"
+                        "内区文件不能授权。", code=2)
+        if len(rows) > 1:
+            audit(root, "grant", "<多义>", args.tool, "denied:ambiguous")
+            return fail("同名文件多个,不能按文件名授权",
+                        "改用文件ID授权:vault-put 放入外区时会显示文件ID。", code=2)
+        r = rows[0]
+        if r["vault_zone"] != VAULT_OUTER:
+            # 内区:不返回文件名/路径,审计也不记名称
+            audit(root, "grant", "<内区文件>", args.tool, "denied:inner_zone")
+            return fail("内区(绝密)文件绝对不给 AI,不能授权",
+                        "确需 AI 本次任务使用的文件,由你本人移到外区后重新 grant;"
+                        "备用验证码/证件/助记词类不要移出内区。", code=2)
+        if r["name"].lower().endswith(ENCRYPT_SUFFIX):
+            audit(root, "grant", r["name"], args.tool, "denied:encrypted_archive")
+            return fail("外区加密档案不能直接授权",
+                        "先由你本人 awm vault-decrypt 解密回外区,再 grant;加密件给 AI 也解不开。",
+                        code=2)
+        code, expires = _create_grant(con, root, r, args.tool, args.minutes,
+                                      fields=fields, purpose=purpose, site=site, via="cli")
+        if fields:
+            print(f"已字段级授权: {r['name']} 字段 {','.join(fields)} -> 工具 {args.tool}"
+                  f"(用途:{purpose}" + (f";目标站点:{site}" if site else "")
+                  + ";只含指定字段,一次性)")
+            print("密码类字段即使授权也只回代填占位,不回明文;字段级授权不能 fetch 整个档案。")
+            if any(is_password_field(f) for f in fields):
+                if site:
+                    print("密码交付:AI 凭码调用 deliver,由本地程序把凭据交付到工具保险箱/钥匙串/"
+                          "浏览器填充,全不可用则停下由你本人填;密码不给 AI。")
+                else:
+                    print("提醒:授权含密码字段但未绑定站点,deliver 会拒绝;登录交付请重新 grant "
+                          "并加 --site <目标站点域名>。")
+        else:
+            print(f"已授权: {r['name']} -> 工具 {args.tool}(单文件、本次任务、一次性)")
+        print(f"授权码(只显示一次): {code}")
+        print(f"过期时间: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(expires))}"
+              f"({args.minutes:g} 分钟后失效,用后立即失效)")
+        return 0
 
 
 def cmd_fetch(args):
@@ -2910,65 +3051,65 @@ def cmd_fetch(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
-    con = connect(root)
-    code_hash = hashlib.sha256(args.code.encode()).hexdigest()
-    g = con.execute("SELECT * FROM grants WHERE code_hash=?", (code_hash,)).fetchone()
+    with connect(root) as con:
+        code_hash = hashlib.sha256(args.code.encode()).hexdigest()
+        g = con.execute("SELECT * FROM grants WHERE code_hash=?", (code_hash,)).fetchone()
 
-    def deny(reason, label="<未知>"):
-        audit(root, "fetch", label, args.tool, f"denied:{reason}")
-        return fail(f"拒绝取用:{reason}",
-                    "请用户本人重新运行 awm grant 对外区单文件授权(限时、一次性),"
-                    "再凭新授权码 fetch;不要让用户把敏感内容贴进聊天。", code=2)
+        def deny(reason, label="<未知>"):
+            audit(root, "fetch", label, args.tool, f"denied:{reason}")
+            return fail(f"拒绝取用:{reason}",
+                        "请用户本人重新运行 awm grant 对外区单文件授权(限时、一次性),"
+                        "再凭新授权码 fetch;不要让用户把敏感内容贴进聊天。", code=2)
 
-    if g is None:
-        return deny("授权码无效")
-    r = con.execute("SELECT * FROM files WHERE id=?", (g["file_id"],)).fetchone()
-    label = r["name"] if (r and r["vault_zone"] == VAULT_OUTER) else "<内区文件>"
-    if r is None or r["vault_zone"] != VAULT_OUTER or r["status"] == "丢失":
-        return deny("文件不在外区", label)
-    if g["tool"] != args.tool:
-        return deny("授权工具不符", label)
-    if g["used_at"] is not None or g["status"] != "active":
-        return deny("授权码已使用/已失效", label)
-    if time.time() > g["expires"]:
-        con.execute("UPDATE grants SET status='expired' WHERE code_hash=?", (code_hash,))
+        if g is None:
+            return deny("授权码无效")
+        r = con.execute("SELECT * FROM files WHERE id=?", (g["file_id"],)).fetchone()
+        label = r["name"] if (r and r["vault_zone"] == VAULT_OUTER) else "<内区文件>"
+        if r is None or r["vault_zone"] != VAULT_OUTER or r["status"] == "丢失":
+            return deny("文件不在外区", label)
+        if g["tool"] != args.tool:
+            return deny("授权工具不符", label)
+        if g["used_at"] is not None or g["status"] != "active":
+            return deny("授权码已使用/已失效", label)
+        if time.time() > g["expires"]:
+            con.execute("UPDATE grants SET status='expired' WHERE code_hash=?", (code_hash,))
+            con.commit()
+            return deny("授权码已过期", label)
+        if (g["fields"] or "").strip():
+            return deny("字段级授权只能用 profile 取指定字段或 deliver 交付密码,不能取整个文件", label)
+        src = safe_vault_source(root, r)
+        if src is None or not src.is_file():
+            return deny("文件不存在或不在外区(符号链接不跟随)", label)
+        if args.project:
+            _pd = safe_project_dir(root, args.project)
+            if _pd is None:
+                return deny("项目名不合法或项目目录不安全", label)
+            dest_dir = _pd / "下载归档"
+        elif args.dest:
+            dest_dir = Path(args.dest).expanduser().resolve()
+        else:
+            return deny("必须指定 --dest 目录或 --project 项目", label)
+        dest_dir = dest_dir.resolve()
+        if dest_is_protected(root, dest_dir):
+            return deny("目标目录不能在敏感工作区或索引目录内", label)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = unique_dest(dest_dir / r["name"])
+        # 先原子标记已用再复制:失败也失效(fail-closed),杜绝二次取用
+        cur = con.execute(
+            "UPDATE grants SET used_at=?, status='used' WHERE code_hash=? AND used_at IS NULL AND status='active'",
+            (time.time(), code_hash))
         con.commit()
-        return deny("授权码已过期", label)
-    if (g["fields"] or "").strip():
-        return deny("字段级授权只能用 profile 取指定字段或 deliver 交付密码,不能取整个文件", label)
-    src = safe_vault_source(root, r)
-    if src is None or not src.is_file():
-        return deny("文件不存在或不在外区(符号链接不跟随)", label)
-    if args.project:
-        _pd = safe_project_dir(root, args.project)
-        if _pd is None:
-            return deny("项目名不合法或项目目录不安全", label)
-        dest_dir = _pd / "下载归档"
-    elif args.dest:
-        dest_dir = Path(args.dest).expanduser().resolve()
-    else:
-        return deny("必须指定 --dest 目录或 --project 项目", label)
-    dest_dir = dest_dir.resolve()
-    if dest_is_protected(root, dest_dir):
-        return deny("目标目录不能在敏感工作区或索引目录内", label)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = unique_dest(dest_dir / r["name"])
-    # 先原子标记已用再复制:失败也失效(fail-closed),杜绝二次取用
-    cur = con.execute(
-        "UPDATE grants SET used_at=?, status='used' WHERE code_hash=? AND used_at IS NULL AND status='active'",
-        (time.time(), code_hash))
-    con.commit()
-    if cur.rowcount != 1:
-        return deny("授权码已使用/已失效", label)
-    shutil.copy2(str(src), str(dest))
-    try:
-        restrict_path(dest)
-    except OSError:
-        pass
-    audit(root, "fetch", label, args.tool, "ok")
-    print(f"已取用(一次性授权已失效): {r['name']} -> {dest}")
-    print("提醒:这是敏感文件副本,用完请删除;sync 发现后会移回内区")
-    return 0
+        if cur.rowcount != 1:
+            return deny("授权码已使用/已失效", label)
+        shutil.copy2(str(src), str(dest))
+        try:
+            restrict_path(dest)
+        except OSError:
+            pass
+        audit(root, "fetch", label, args.tool, "ok")
+        print(f"已取用(一次性授权已失效): {r['name']} -> {dest}")
+        print("提醒:这是敏感文件副本,用完请删除;sync 发现后会移回内区")
+        return 0
 
 
 def _env_name(provider: str, field: str) -> str:
@@ -2996,162 +3137,162 @@ def cmd_configure(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
-    con = connect(root)
-    code_hash = hashlib.sha256(args.code.encode()).hexdigest()
-    g = con.execute("SELECT * FROM grants WHERE code_hash=?", (code_hash,)).fetchone()
+    with connect(root) as con:
+        code_hash = hashlib.sha256(args.code.encode()).hexdigest()
+        g = con.execute("SELECT * FROM grants WHERE code_hash=?", (code_hash,)).fetchone()
 
-    def deny(reason, label="<未知>"):
-        audit(root, "configure", label, args.tool, f"denied:{reason}")
-        return fail(f"拒绝配置:{reason}",
-                    "请用户本人重新运行 awm grant 授权外区配置档案(如 providers.json),"
-                    "再凭新授权码 configure;密钥不要贴进聊天。", code=2)
+        def deny(reason, label="<未知>"):
+            audit(root, "configure", label, args.tool, f"denied:{reason}")
+            return fail(f"拒绝配置:{reason}",
+                        "请用户本人重新运行 awm grant 授权外区配置档案(如 providers.json),"
+                        "再凭新授权码 configure;密钥不要贴进聊天。", code=2)
 
-    if g is None:
-        return deny("授权码无效")
-    r = con.execute("SELECT * FROM files WHERE id=?", (g["file_id"],)).fetchone()
-    label = r["name"] if (r and r["vault_zone"] == VAULT_OUTER) else "<内区文件>"
-    if r is None or r["vault_zone"] != VAULT_OUTER or r["status"] == "丢失":
-        return deny("配置档案不在外区", label)
-    if g["tool"] != args.tool:
-        return deny("授权工具不符", label)
-    if g["used_at"] is not None or g["status"] != "active":
-        return deny("授权码已使用/已失效", label)
-    if time.time() > g["expires"]:
-        con.execute("UPDATE grants SET status='expired' WHERE code_hash=?", (code_hash,))
-        con.commit()
-        return deny("授权码已过期", label)
-    if (g["fields"] or "").strip():
-        return deny("字段级授权只能用 profile 取指定字段或 deliver 交付密码,不能用于 configure", label)
-    src = safe_vault_source(root, r)
-    if src is None or not src.is_file() or src.suffix.lower() != ".json":
-        return deny("配置档案须为外区 JSON 文件(如 providers.json,符号链接不跟随)", label)
-    if args.project:
-        _pd = safe_project_dir(root, args.project)
-        if _pd is None:
-            return deny("项目名不合法或项目目录不安全", label)
-        dest_dir = _pd / "下载归档"
-    elif args.dest:
-        dest_dir = Path(args.dest).expanduser().resolve()
-    else:
-        return deny("必须指定 --dest 目录或 --project 项目", label)
-    dest_dir = dest_dir.resolve()
-    if dest_is_protected(root, dest_dir):
-        return deny("目标目录不能在敏感工作区或索引目录内", label)
-    # 本地程序读取配置档案;内容只在本进程内流转,永不打印
-    try:
-        profile = json.loads(src.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return deny("配置档案无法解析(须为合法 JSON)", label)
-    providers = profile.get("providers", profile) if isinstance(profile, dict) else {}
-    cfg = providers.get(args.provider) if isinstance(providers, dict) else None
-    if not isinstance(cfg, dict) or not cfg:
-        return deny(f"配置档案中无 provider: {args.provider}", label)
-    fields = [k for k, v in cfg.items() if isinstance(v, (str, int, float, bool))]
-    if not fields:
-        return deny(f"provider {args.provider} 无可注入字段", label)
-    # 配置模板库:--template 决定格式/文件名/字段名映射;显式 --format/--filename 优先
-    template_name = str(getattr(args, "template", "") or "")
-    template = CONFIG_TEMPLATES.get(template_name) if template_name else None
-    if template_name and template is None:
-        return deny(f"配置模板不存在:{template_name}(awm templates 看清单)", label)
-    if template and template.get("required"):
-        missing_req = [f for f in template["required"] if f not in fields]
-        if missing_req:
-            return deny(f"provider {args.provider} 缺模板必填字段:{','.join(missing_req)}",
-                        label)
-    fmt = getattr(args, "format", "") or (template["format"] if template else "env")
-    if fmt not in ("env", "json", "toml"):
-        return deny("format 只能是 env/json/toml", label)
-    filename = str(getattr(args, "filename", "") or "") or \
-        (template["filename"] if template else
-         {"env": ".env", "json": "tool-config.json", "toml": "tool-config.toml"}[fmt])
-    if Path(filename).is_absolute() or ".." in Path(filename).parts:
-        return deny("配置文件名不能是绝对路径或含 ..", label)
-    _dest_probe = (dest_dir / filename).resolve()
-    if not is_within(_dest_probe, dest_dir) or dest_is_protected(root, _dest_probe.parent):
-        return deny("配置文件目标逃出目标目录或进入受保护目录(符号链接)", label)
-    if (dest_dir / filename).is_symlink():
-        return deny("配置文件目标是符号链接,拒绝写入", label)
-    field_map = (template or {}).get("field_map", {})
-    # 先原子标记已用再写出:失败也失效(fail-closed),杜绝二次使用
-    cur = con.execute(
-        "UPDATE grants SET used_at=?, status='used' WHERE code_hash=? AND used_at IS NULL AND status='active'",
-        (time.time(), code_hash))
-    con.commit()
-    if cur.rowcount != 1:
-        return deny("授权码已使用/已失效", label)
-    dest = dest_dir / filename
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if fmt == "json":
-        mapped = {field_map.get(k, k): cfg[k] for k in fields}
-        wrapper = (template or {}).get("json_wrapper")
-        existing = {}
-        if dest.is_file():
-            try:
-                existing = json.loads(dest.read_text(encoding="utf-8"))
-                if not isinstance(existing, dict):
-                    existing = {}
-            except (OSError, json.JSONDecodeError):
-                existing = {}
-        if wrapper:
-            node = existing
-            for key in wrapper:
-                if not isinstance(node.get(key), dict):
-                    node[key] = {}
-                node = node[key]
-            node.update(mapped)
-            payload = existing
+        if g is None:
+            return deny("授权码无效")
+        r = con.execute("SELECT * FROM files WHERE id=?", (g["file_id"],)).fetchone()
+        label = r["name"] if (r and r["vault_zone"] == VAULT_OUTER) else "<内区文件>"
+        if r is None or r["vault_zone"] != VAULT_OUTER or r["status"] == "丢失":
+            return deny("配置档案不在外区", label)
+        if g["tool"] != args.tool:
+            return deny("授权工具不符", label)
+        if g["used_at"] is not None or g["status"] != "active":
+            return deny("授权码已使用/已失效", label)
+        if time.time() > g["expires"]:
+            con.execute("UPDATE grants SET status='expired' WHERE code_hash=?", (code_hash,))
+            con.commit()
+            return deny("授权码已过期", label)
+        if (g["fields"] or "").strip():
+            return deny("字段级授权只能用 profile 取指定字段或 deliver 交付密码,不能用于 configure", label)
+        src = safe_vault_source(root, r)
+        if src is None or not src.is_file() or src.suffix.lower() != ".json":
+            return deny("配置档案须为外区 JSON 文件(如 providers.json,符号链接不跟随)", label)
+        if args.project:
+            _pd = safe_project_dir(root, args.project)
+            if _pd is None:
+                return deny("项目名不合法或项目目录不安全", label)
+            dest_dir = _pd / "下载归档"
+        elif args.dest:
+            dest_dir = Path(args.dest).expanduser().resolve()
         else:
-            existing[args.provider] = mapped
-            payload = existing
-        write_text_secure(dest, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-    elif fmt == "toml":
-        section = (template or {}).get("toml_section", "{provider}").format(
-            provider=args.provider)
-        lines = [f"[{section}]"]
-        for k in fields:
-            v = cfg[k]
-            rendered = json.dumps(v, ensure_ascii=False) if isinstance(v, str) \
-                else ("true" if v is True else "false" if v is False else str(v))
-            lines.append(f"{field_map.get(k, k)} = {rendered}")
-        kept = []
-        if dest.is_file():  # 替换同名段,其余段保留(不打印内容)
-            skip = False
-            for line in dest.read_text(encoding="utf-8", errors="ignore").splitlines():
-                m = re.match(r"\s*\[([^\]]+)\]\s*$", line)
-                if m:
-                    skip = m.group(1).strip() == section
-                if not skip:
+            return deny("必须指定 --dest 目录或 --project 项目", label)
+        dest_dir = dest_dir.resolve()
+        if dest_is_protected(root, dest_dir):
+            return deny("目标目录不能在敏感工作区或索引目录内", label)
+        # 本地程序读取配置档案;内容只在本进程内流转,永不打印
+        try:
+            profile = json.loads(src.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return deny("配置档案无法解析(须为合法 JSON)", label)
+        providers = profile.get("providers", profile) if isinstance(profile, dict) else {}
+        cfg = providers.get(args.provider) if isinstance(providers, dict) else None
+        if not isinstance(cfg, dict) or not cfg:
+            return deny(f"配置档案中无 provider: {args.provider}", label)
+        fields = [k for k, v in cfg.items() if isinstance(v, (str, int, float, bool))]
+        if not fields:
+            return deny(f"provider {args.provider} 无可注入字段", label)
+        # 配置模板库:--template 决定格式/文件名/字段名映射;显式 --format/--filename 优先
+        template_name = str(getattr(args, "template", "") or "")
+        template = CONFIG_TEMPLATES.get(template_name) if template_name else None
+        if template_name and template is None:
+            return deny(f"配置模板不存在:{template_name}(awm templates 看清单)", label)
+        if template and template.get("required"):
+            missing_req = [f for f in template["required"] if f not in fields]
+            if missing_req:
+                return deny(f"provider {args.provider} 缺模板必填字段:{','.join(missing_req)}",
+                            label)
+        fmt = getattr(args, "format", "") or (template["format"] if template else "env")
+        if fmt not in ("env", "json", "toml"):
+            return deny("format 只能是 env/json/toml", label)
+        filename = str(getattr(args, "filename", "") or "") or \
+            (template["filename"] if template else
+             {"env": ".env", "json": "tool-config.json", "toml": "tool-config.toml"}[fmt])
+        if Path(filename).is_absolute() or ".." in Path(filename).parts:
+            return deny("配置文件名不能是绝对路径或含 ..", label)
+        _dest_probe = (dest_dir / filename).resolve()
+        if not is_within(_dest_probe, dest_dir) or dest_is_protected(root, _dest_probe.parent):
+            return deny("配置文件目标逃出目标目录或进入受保护目录(符号链接)", label)
+        if is_link_path(dest_dir / filename):
+            return deny("配置文件目标是符号链接,拒绝写入", label)
+        field_map = (template or {}).get("field_map", {})
+        # 先原子标记已用再写出:失败也失效(fail-closed),杜绝二次使用
+        cur = con.execute(
+            "UPDATE grants SET used_at=?, status='used' WHERE code_hash=? AND used_at IS NULL AND status='active'",
+            (time.time(), code_hash))
+        con.commit()
+        if cur.rowcount != 1:
+            return deny("授权码已使用/已失效", label)
+        dest = dest_dir / filename
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if fmt == "json":
+            mapped = {field_map.get(k, k): cfg[k] for k in fields}
+            wrapper = (template or {}).get("json_wrapper")
+            existing = {}
+            if dest.is_file():
+                try:
+                    existing = json.loads(dest.read_text(encoding="utf-8"))
+                    if not isinstance(existing, dict):
+                        existing = {}
+                except (OSError, json.JSONDecodeError):
+                    existing = {}
+            if wrapper:
+                node = existing
+                for key in wrapper:
+                    if not isinstance(node.get(key), dict):
+                        node[key] = {}
+                    node = node[key]
+                node.update(mapped)
+                payload = existing
+            else:
+                existing[args.provider] = mapped
+                payload = existing
+            write_text_secure(dest, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        elif fmt == "toml":
+            section = (template or {}).get("toml_section", "{provider}").format(
+                provider=args.provider)
+            lines = [f"[{section}]"]
+            for k in fields:
+                v = cfg[k]
+                rendered = json.dumps(v, ensure_ascii=False) if isinstance(v, str) \
+                    else ("true" if v is True else "false" if v is False else str(v))
+                lines.append(f"{field_map.get(k, k)} = {rendered}")
+            kept = []
+            if dest.is_file():  # 替换同名段,其余段保留(不打印内容)
+                skip = False
+                for line in dest.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    m = re.match(r"\s*\[([^\]]+)\]\s*$", line)
+                    if m:
+                        skip = m.group(1).strip() == section
+                    if not skip:
+                        kept.append(line)
+                while kept and not kept[-1].strip():
+                    kept.pop()
+            write_text_secure(dest, "\n".join(kept + lines) + "\n")
+        else:
+            new_lines = {}
+            for k in fields:
+                env_key = field_map.get(k) or _env_name(args.provider, k)
+                new_lines[env_key] = f"{env_key}={_env_quote(cfg[k])}"
+            kept = []
+            if dest.is_file():  # 合并已有 .env:同名字段替换,其余保留(不打印内容)
+                for line in dest.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    m = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
+                    if m and m.group(1) in new_lines:
+                        continue
                     kept.append(line)
-            while kept and not kept[-1].strip():
-                kept.pop()
-        write_text_secure(dest, "\n".join(kept + lines) + "\n")
-    else:
-        new_lines = {}
-        for k in fields:
-            env_key = field_map.get(k) or _env_name(args.provider, k)
-            new_lines[env_key] = f"{env_key}={_env_quote(cfg[k])}"
-        kept = []
-        if dest.is_file():  # 合并已有 .env:同名字段替换,其余保留(不打印内容)
-            for line in dest.read_text(encoding="utf-8", errors="ignore").splitlines():
-                m = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
-                if m and m.group(1) in new_lines:
-                    continue
-                kept.append(line)
-        write_text_secure(dest, "\n".join(kept + list(new_lines.values())) + "\n")
-    try:
-        restrict_path(dest)
-    except OSError:
-        pass
-    # 登记注入文件:search/get_file/MCP 读取拦截清单从此包含它
-    register_injected_config(root, dest, provider=args.provider, tool=args.tool)
-    audit(root, "configure", label, args.tool,
-          f"ok:provider={args.provider};format={fmt}"
-          + (f";template={template_name}" if template_name else ""))
-    print(f"已配置(一次性授权已失效): provider={args.provider} -> {dest}")
-    print(f"写入字段: {', '.join(fields)}(密钥值不输出、不进模型上下文;配置文件权限600,"
-          "已登记读取拦截,AI 查询不会返回它,请勿读入聊天)")
-    return 0
+            write_text_secure(dest, "\n".join(kept + list(new_lines.values())) + "\n")
+        try:
+            restrict_path(dest)
+        except OSError:
+            pass
+        # 登记注入文件:search/get_file/MCP 读取拦截清单从此包含它
+        register_injected_config(root, dest, provider=args.provider, tool=args.tool)
+        audit(root, "configure", label, args.tool,
+              f"ok:provider={args.provider};format={fmt}"
+              + (f";template={template_name}" if template_name else ""))
+        print(f"已配置(一次性授权已失效): provider={args.provider} -> {dest}")
+        print(f"写入字段: {', '.join(fields)}(密钥值不输出、不进模型上下文;配置文件权限600,"
+              "已登记读取拦截,AI 查询不会返回它,请勿读入聊天)")
+        return 0
 
 
 def _profile_lookup(data: dict, field: str):
@@ -3185,142 +3326,142 @@ def profile_data(root: Path, code: str, tool: str, purpose: str, requested=None)
     if not str(code or "").strip():
         # 无授权码:走普通字段常用授权(用户预设,分级限时限次,密码类永不)
         return _profile_standing_data(root, tool, purpose, req)
-    con = connect(root)
-    code_hash = hashlib.sha256(str(code or "").encode()).hexdigest()
-    g = con.execute("SELECT * FROM grants WHERE code_hash=?", (code_hash,)).fetchone()
+    with connect(root) as con:
+        code_hash = hashlib.sha256(str(code or "").encode()).hexdigest()
+        g = con.execute("SELECT * FROM grants WHERE code_hash=?", (code_hash,)).fetchone()
 
-    def deny(reason, label="<未知>"):
-        audit(root, "profile", label, tool,
-              f"denied:{reason};fields={','.join(req)};purpose={purpose}")
-        return None, reason
+        def deny(reason, label="<未知>"):
+            audit(root, "profile", label, tool,
+                  f"denied:{reason};fields={','.join(req)};purpose={purpose}")
+            return None, reason
 
-    if g is None:
-        return deny("授权码无效")
-    r = con.execute("SELECT * FROM files WHERE id=?", (g["file_id"],)).fetchone()
-    label = r["name"] if (r and r["vault_zone"] == VAULT_OUTER) else "<内区文件>"
-    if r is None or r["vault_zone"] != VAULT_OUTER or r["status"] == "丢失":
-        return deny("个人信息档案不在外区", label)
-    granted = parse_fields(g["fields"] or "")
-    if not granted:
-        return deny("授权未指定字段(整文件授权不能取个人信息字段,请用户字段级授权)", label)
-    if g["tool"] != tool:
-        return deny("授权工具不符", label)
-    if g["used_at"] is not None or g["status"] != "active":
-        return deny("授权码已使用/已失效", label)
-    if time.time() > g["expires"]:
-        con.execute("UPDATE grants SET status='expired' WHERE code_hash=?", (code_hash,))
+        if g is None:
+            return deny("授权码无效")
+        r = con.execute("SELECT * FROM files WHERE id=?", (g["file_id"],)).fetchone()
+        label = r["name"] if (r and r["vault_zone"] == VAULT_OUTER) else "<内区文件>"
+        if r is None or r["vault_zone"] != VAULT_OUTER or r["status"] == "丢失":
+            return deny("个人信息档案不在外区", label)
+        granted = parse_fields(g["fields"] or "")
+        if not granted:
+            return deny("授权未指定字段(整文件授权不能取个人信息字段,请用户字段级授权)", label)
+        if g["tool"] != tool:
+            return deny("授权工具不符", label)
+        if g["used_at"] is not None or g["status"] != "active":
+            return deny("授权码已使用/已失效", label)
+        if time.time() > g["expires"]:
+            con.execute("UPDATE grants SET status='expired' WHERE code_hash=?", (code_hash,))
+            con.commit()
+            return deny("授权码已过期", label)
+        if (g["purpose"] or "") != purpose:
+            return deny("用途不符(须与用户授权用途一致)", label)
+        src = safe_vault_source(root, r)
+        if src is None or not src.is_file() or src.suffix.lower() != ".json":
+            return deny("个人信息档案须为外区 JSON 文件(如 profile.json,符号链接不跟随)", label)
+        try:
+            data = json.loads(src.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return deny("个人信息档案无法解析(须为合法 JSON)", label)
+        if not isinstance(data, dict):
+            return deny("个人信息档案格式不对(须为 JSON 对象)", label)
+        # 请求字段只能是授权子集;未授权的不返回,只报字段名
+        wanted = req or granted
+        allowed = [f for f in wanted if f in granted]
+        denied_fields = [f for f in wanted if f not in granted]
+        values, missing = {}, []
+        for f in allowed:
+            found, v = _profile_lookup(data, f)
+            if found:
+                values[f] = sanitize_profile_value(f, v)
+            else:
+                missing.append(f)
+        if not values:
+            return deny("被授权字段在档案中不存在:" + ",".join(missing or allowed), label)
+        # 先原子标记已用再返回:失败也失效(fail-closed),杜绝二次取用
+        cur = con.execute(
+            "UPDATE grants SET used_at=?, status='used' WHERE code_hash=? AND used_at IS NULL AND status='active'",
+            (time.time(), code_hash))
         con.commit()
-        return deny("授权码已过期", label)
-    if (g["purpose"] or "") != purpose:
-        return deny("用途不符(须与用户授权用途一致)", label)
-    src = safe_vault_source(root, r)
-    if src is None or not src.is_file() or src.suffix.lower() != ".json":
-        return deny("个人信息档案须为外区 JSON 文件(如 profile.json,符号链接不跟随)", label)
-    try:
-        data = json.loads(src.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return deny("个人信息档案无法解析(须为合法 JSON)", label)
-    if not isinstance(data, dict):
-        return deny("个人信息档案格式不对(须为 JSON 对象)", label)
-    # 请求字段只能是授权子集;未授权的不返回,只报字段名
-    wanted = req or granted
-    allowed = [f for f in wanted if f in granted]
-    denied_fields = [f for f in wanted if f not in granted]
-    values, missing = {}, []
-    for f in allowed:
-        found, v = _profile_lookup(data, f)
-        if found:
-            values[f] = sanitize_profile_value(f, v)
-        else:
-            missing.append(f)
-    if not values:
-        return deny("被授权字段在档案中不存在:" + ",".join(missing or allowed), label)
-    # 先原子标记已用再返回:失败也失效(fail-closed),杜绝二次取用
-    cur = con.execute(
-        "UPDATE grants SET used_at=?, status='used' WHERE code_hash=? AND used_at IS NULL AND status='active'",
-        (time.time(), code_hash))
-    con.commit()
-    if cur.rowcount != 1:
-        return deny("授权码已使用/已失效", label)
-    audit(root, "profile", label, tool,
-          f"ok:fields={','.join(values)};purpose={purpose}")
-    out = {"fields": values, "purpose": purpose,
-           "note": "仅被授权字段;密码类字段只回代填占位,不回明文;一次性授权已失效"}
-    if denied_fields:
-        out["denied_fields"] = denied_fields
-    if missing:
-        out["missing_fields"] = missing
-    return out, ""
+        if cur.rowcount != 1:
+            return deny("授权码已使用/已失效", label)
+        audit(root, "profile", label, tool,
+              f"ok:fields={','.join(values)};purpose={purpose}")
+        out = {"fields": values, "purpose": purpose,
+               "note": "仅被授权字段;密码类字段只回代填占位,不回明文;一次性授权已失效"}
+        if denied_fields:
+            out["denied_fields"] = denied_fields
+        if missing:
+            out["missing_fields"] = missing
+        return out, ""
 
 
 def _profile_standing_data(root: Path, tool: str, purpose: str, req):
     """凭常用授权取普通字段:工具+用途完全一致、字段为授权子集、未过期未超次。
     每次取用记审计并扣次数;密码类字段在常用授权里不存在(创建时已拒绝)。"""
-    con = connect(root)
+    with connect(root) as con:
 
-    def deny(reason):
+        def deny(reason):
+            audit(root, "profile-standing", "profile.json", tool,
+                  f"denied:{reason};fields={','.join(req)};purpose={purpose}")
+            return None, reason
+
+        if not purpose:
+            return deny("常用授权取字段必须写明用途(须与用户预设用途一致)")
+        rows = con.execute(
+            "SELECT * FROM standing_grants WHERE tool=? AND purpose=? AND status='active'"
+            " ORDER BY created DESC", (tool, purpose)).fetchall()
+        chosen = None
+        for r in rows:
+            granted = parse_fields(r["fields"] or "")
+            wanted = req or granted
+            if time.time() > r["expires"]:
+                con.execute("UPDATE standing_grants SET status='expired' WHERE id=?",
+                            (r["id"],))
+                continue
+            if r["uses"] >= r["max_uses"]:
+                continue
+            if all(f in granted for f in wanted):
+                chosen = (r, granted, wanted)
+                break
+        con.commit()
+        if chosen is None:
+            return deny("没有匹配的常用授权(工具/用途/字段不符或已过期超次);"
+                        "请用户设常用授权或走本地确认授权请求")
+        r, granted, wanted = chosen
+        prof = _outer_profile_row(con)
+        if prof is None:
+            return deny("个人信息档案不在外区")
+        src = safe_vault_source(root, prof)
+        if src is None:
+            return deny("个人信息档案不在外区(符号链接不跟随)")
+        try:
+            data = json.loads(src.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return deny("个人信息档案无法解析(须为合法 JSON)")
+        if not isinstance(data, dict):
+            return deny("个人信息档案格式不对(须为 JSON 对象)")
+        values, missing = {}, []
+        for f in wanted:
+            found, v = _profile_lookup(data, f)
+            if found:
+                values[f] = sanitize_profile_value(f, v)
+            else:
+                missing.append(f)
+        if not values:
+            return deny("被授权字段在档案中不存在:" + ",".join(missing or wanted))
+        cur = con.execute(
+            "UPDATE standing_grants SET uses=uses+1 WHERE id=? AND status='active'"
+            " AND uses<max_uses AND expires>?", (r["id"], time.time()))
+        con.commit()
+        if cur.rowcount != 1:
+            return deny("常用授权已过期或超次")
         audit(root, "profile-standing", "profile.json", tool,
-              f"denied:{reason};fields={','.join(req)};purpose={purpose}")
-        return None, reason
-
-    if not purpose:
-        return deny("常用授权取字段必须写明用途(须与用户预设用途一致)")
-    rows = con.execute(
-        "SELECT * FROM standing_grants WHERE tool=? AND purpose=? AND status='active'"
-        " ORDER BY created DESC", (tool, purpose)).fetchall()
-    chosen = None
-    for r in rows:
-        granted = parse_fields(r["fields"] or "")
-        wanted = req or granted
-        if time.time() > r["expires"]:
-            con.execute("UPDATE standing_grants SET status='expired' WHERE id=?",
-                        (r["id"],))
-            continue
-        if r["uses"] >= r["max_uses"]:
-            continue
-        if all(f in granted for f in wanted):
-            chosen = (r, granted, wanted)
-            break
-    con.commit()
-    if chosen is None:
-        return deny("没有匹配的常用授权(工具/用途/字段不符或已过期超次);"
-                    "请用户设常用授权或走本地确认授权请求")
-    r, granted, wanted = chosen
-    prof = _outer_profile_row(con)
-    if prof is None:
-        return deny("个人信息档案不在外区")
-    src = safe_vault_source(root, prof)
-    if src is None:
-        return deny("个人信息档案不在外区(符号链接不跟随)")
-    try:
-        data = json.loads(src.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return deny("个人信息档案无法解析(须为合法 JSON)")
-    if not isinstance(data, dict):
-        return deny("个人信息档案格式不对(须为 JSON 对象)")
-    values, missing = {}, []
-    for f in wanted:
-        found, v = _profile_lookup(data, f)
-        if found:
-            values[f] = sanitize_profile_value(f, v)
-        else:
-            missing.append(f)
-    if not values:
-        return deny("被授权字段在档案中不存在:" + ",".join(missing or wanted))
-    cur = con.execute(
-        "UPDATE standing_grants SET uses=uses+1 WHERE id=? AND status='active'"
-        " AND uses<max_uses AND expires>?", (r["id"], time.time()))
-    con.commit()
-    if cur.rowcount != 1:
-        return deny("常用授权已过期或超次")
-    audit(root, "profile-standing", "profile.json", tool,
-          f"ok:id={r['id']};fields={','.join(values)};purpose={purpose}")
-    out = {"fields": values, "purpose": purpose, "via": "standing-grant",
-           "standing_grant_id": r["id"],
-           "note": "凭用户预设常用授权取普通字段;密码类字段不在常用授权内"}
-    if missing:
-        out["missing_fields"] = missing
-    return out, ""
+              f"ok:id={r['id']};fields={','.join(values)};purpose={purpose}")
+        out = {"fields": values, "purpose": purpose, "via": "standing-grant",
+               "standing_grant_id": r["id"],
+               "note": "凭用户预设常用授权取普通字段;密码类字段不在常用授权内"}
+        if missing:
+            out["missing_fields"] = missing
+        return out, ""
 
 
 def cmd_profile(args):
@@ -3418,54 +3559,54 @@ def create_fill_request(root: Path, site_raw, fields_raw, purpose, tool,
         return deny("必须写明用途(如 登录某平台)")
     if not tool:
         return deny("必须写明发起请求的 AI 工具名")
-    con = connect(root)
-    prof = _outer_profile_row(con)
-    if prof is None:
-        return deny("外区还没有个人信息档案 profile.json,请用户先 vault-put --zone outer")
-    now = time.time()
-    rid = "fr-" + uuid.uuid4().hex[:12]
-    con.execute(
-        "INSERT INTO fill_requests(id,site,fields,purpose,tool,status,created,"
-        "expires,file_id) VALUES(?,?,?,?,?,'pending',?,?,?)",
-        (rid, site, ",".join(fields), purpose, tool, now,
-         now + minutes * 60, prof["id"]))
-    con.commit()
-    audit(root, "fill-request", "profile.json", tool,
-          f"pending:request={rid};site={site};purpose={purpose};"
-          f"fields={','.join(fields)}")
-    r = con.execute("SELECT * FROM fill_requests WHERE id=?", (rid,)).fetchone()
-    out = _fill_request_public(r)
-    out["note"] = ("请求已生成,不含任何字段值。等用户在浏览器插件 popup 核对"
-                   "站点/字段/用途后点确认,或用 CLI approve 批准;AI 不能批准"
-                   "自己的请求。用 fill_request_status 查状态。")
-    return out, ""
+    with connect(root) as con:
+        prof = _outer_profile_row(con)
+        if prof is None:
+            return deny("外区还没有个人信息档案 profile.json,请用户先 vault-put --zone outer")
+        now = time.time()
+        rid = "fr-" + uuid.uuid4().hex[:12]
+        con.execute(
+            "INSERT INTO fill_requests(id,site,fields,purpose,tool,status,created,"
+            "expires,file_id) VALUES(?,?,?,?,?,'pending',?,?,?)",
+            (rid, site, ",".join(fields), purpose, tool, now,
+             now + minutes * 60, prof["id"]))
+        con.commit()
+        audit(root, "fill-request", "profile.json", tool,
+              f"pending:request={rid};site={site};purpose={purpose};"
+              f"fields={','.join(fields)}")
+        r = con.execute("SELECT * FROM fill_requests WHERE id=?", (rid,)).fetchone()
+        out = _fill_request_public(r)
+        out["note"] = ("请求已生成,不含任何字段值。等用户在浏览器插件 popup 核对"
+                       "站点/字段/用途后点确认,或用 CLI approve 批准;AI 不能批准"
+                       "自己的请求。用 fill_request_status 查状态。")
+        return out, ""
 
 
 def list_fill_requests(root: Path, status=""):
     """列代填请求(默认 pending+approved);只回元数据与字段名。"""
-    con = connect(root)
-    _expire_fill_requests(con)
-    if status:
-        rows = con.execute(
-            "SELECT * FROM fill_requests WHERE status=? ORDER BY created DESC LIMIT 20",
-            (status,)).fetchall()
-    else:
-        rows = con.execute(
-            "SELECT * FROM fill_requests WHERE status IN ('pending','approved') "
-            "ORDER BY created DESC LIMIT 20").fetchall()
-    return {"requests": [_fill_request_public(r) for r in rows],
-            "count": len(rows)}
+    with connect(root) as con:
+        _expire_fill_requests(con)
+        if status:
+            rows = con.execute(
+                "SELECT * FROM fill_requests WHERE status=? ORDER BY created DESC LIMIT 20",
+                (status,)).fetchall()
+        else:
+            rows = con.execute(
+                "SELECT * FROM fill_requests WHERE status IN ('pending','approved') "
+                "ORDER BY created DESC LIMIT 20").fetchall()
+        return {"requests": [_fill_request_public(r) for r in rows],
+                "count": len(rows)}
 
 
 def fill_request_status(root: Path, request_id):
     """AI 查请求状态:只回状态/站点/字段名/已填字段名,不回值。"""
-    con = connect(root)
-    _expire_fill_requests(con)
-    r = con.execute("SELECT * FROM fill_requests WHERE id=?",
-                    (str(request_id or ""),)).fetchone()
-    if r is None:
-        return None, "请求不存在"
-    return _fill_request_public(r), ""
+    with connect(root) as con:
+        _expire_fill_requests(con)
+        r = con.execute("SELECT * FROM fill_requests WHERE id=?",
+                        (str(request_id or ""),)).fetchone()
+        if r is None:
+            return None, "请求不存在"
+        return _fill_request_public(r), ""
 
 
 def decide_fill_request(root: Path, request_id, approve: bool, via="cli"):
@@ -3474,26 +3615,26 @@ def decide_fill_request(root: Path, request_id, approve: bool, via="cli"):
     via 只记录批准来源(popup/cli),供审计;调用方必须是用户操作路径
     (插件 popup 点击经 native host,或用户本人 CLI),MCP 不暴露本函数。
     """
-    con = connect(root)
-    _expire_fill_requests(con)
-    rid = str(request_id or "")
-    r = con.execute("SELECT * FROM fill_requests WHERE id=?", (rid,)).fetchone()
-    if r is None:
-        return None, "请求不存在"
-    if r["status"] != "pending":
-        return None, f"请求状态为 {r['status']},不能再批准/拒绝"
-    new_status = "approved" if approve else "rejected"
-    cur = con.execute(
-        "UPDATE fill_requests SET status=?, decided_at=? WHERE id=? AND status='pending'",
-        (new_status, time.time(), rid))
-    con.commit()
-    if cur.rowcount != 1:
-        return None, "请求已被处理"
-    audit(root, "fill-request", "profile.json", r["tool"],
-          f"{new_status}:request={rid};via={via};site={r['site']};"
-          f"purpose={r['purpose'] or ''};fields={r['fields'] or ''}")
-    r = con.execute("SELECT * FROM fill_requests WHERE id=?", (rid,)).fetchone()
-    return _fill_request_public(r), ""
+    with connect(root) as con:
+        _expire_fill_requests(con)
+        rid = str(request_id or "")
+        r = con.execute("SELECT * FROM fill_requests WHERE id=?", (rid,)).fetchone()
+        if r is None:
+            return None, "请求不存在"
+        if r["status"] != "pending":
+            return None, f"请求状态为 {r['status']},不能再批准/拒绝"
+        new_status = "approved" if approve else "rejected"
+        cur = con.execute(
+            "UPDATE fill_requests SET status=?, decided_at=? WHERE id=? AND status='pending'",
+            (new_status, time.time(), rid))
+        con.commit()
+        if cur.rowcount != 1:
+            return None, "请求已被处理"
+        audit(root, "fill-request", "profile.json", r["tool"],
+              f"{new_status}:request={rid};via={via};site={r['site']};"
+              f"purpose={r['purpose'] or ''};fields={r['fields'] or ''}")
+        r = con.execute("SELECT * FROM fill_requests WHERE id=?", (rid,)).fetchone()
+        return _fill_request_public(r), ""
 
 
 def consume_fill_request(root: Path, request_id, site_raw):
@@ -3504,66 +3645,66 @@ def consume_fill_request(root: Path, request_id, site_raw):
     审计只记字段名/站点/用途。AI 没有调用本函数的入口。
     """
     site = normalize_site(site_raw)
-    con = connect(root)
-    _expire_fill_requests(con)
-    rid = str(request_id or "")
-    r = con.execute("SELECT * FROM fill_requests WHERE id=?", (rid,)).fetchone()
+    with connect(root) as con:
+        _expire_fill_requests(con)
+        rid = str(request_id or "")
+        r = con.execute("SELECT * FROM fill_requests WHERE id=?", (rid,)).fetchone()
 
-    def deny(reason, tool="<未知工具>", fields=()):
-        audit(root, "browser-fill-request", "profile.json", tool,
-              f"denied:{reason};request={rid};site={site or 'invalid'};"
-              f"fields={','.join(fields)}")
-        return None, reason
+        def deny(reason, tool="<未知工具>", fields=()):
+            audit(root, "browser-fill-request", "profile.json", tool,
+                  f"denied:{reason};request={rid};site={site or 'invalid'};"
+                  f"fields={','.join(fields)}")
+            return None, reason
 
-    if r is None:
-        return deny("请求不存在")
-    fields = parse_fields(r["fields"] or "")
-    if r["status"] == "pending":
-        return deny("请求尚未批准:等用户在插件 popup 点确认,或 CLI approve",
-                    r["tool"], fields)
-    if r["status"] != "approved":
-        return deny(f"请求状态为 {r['status']},不能填充", r["tool"], fields)
-    if not site or site != r["site"]:
-        return deny("当前站点与请求绑定站点不符,拒绝填充", r["tool"], fields)
-    prof = con.execute("SELECT * FROM files WHERE id=?",
-                       (r["file_id"],)).fetchone()
-    if prof is None or prof["vault_zone"] != VAULT_OUTER or prof["status"] == "丢失":
-        prof = _outer_profile_row(con)
-    if prof is None:
-        return deny("个人信息档案不在外区", r["tool"], fields)
-    src = safe_vault_source(root, prof)
-    if src is None or not src.is_file() or src.suffix.lower() != ".json":
-        return deny("个人信息档案须为外区 JSON 文件(如 profile.json,符号链接不跟随)",
-                    r["tool"], fields)
-    try:
-        data = json.loads(src.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return deny("个人信息档案无法解析(须为合法 JSON)", r["tool"], fields)
-    if not isinstance(data, dict):
-        return deny("个人信息档案格式不对(须为 JSON 对象)", r["tool"], fields)
-    values, missing = [], []
-    for f in fields:
-        found, v = _profile_lookup(data, f)
-        if found and isinstance(v, (str, int, float, bool)) and str(v) != "":
-            values.append({"field": f, "value": str(v)})
-        else:
-            missing.append(f)
-    if not values:
-        return deny("被请求字段在档案中不存在:" + ",".join(missing or fields),
-                    r["tool"], fields)
-    cur = con.execute(
-        "UPDATE fill_requests SET status='used', used_at=?, filled_fields=? "
-        "WHERE id=? AND status='approved'",
-        (time.time(), ",".join(v["field"] for v in values), rid))
-    con.commit()
-    if cur.rowcount != 1:
-        return deny("请求已使用/已失效", r["tool"], fields)
-    audit(root, "browser-fill-request", "profile.json", r["tool"],
-          f"ok:request={rid};site={site};purpose={r['purpose'] or ''};"
-          f"fields={','.join(v['field'] for v in values)}")
-    return {"request_id": rid, "site": site, "purpose": r["purpose"] or "",
-            "tool": r["tool"], "values": values, "missing_fields": missing,
-            "note": "请求已使用,一次性失效;值只用于填当前页面表单,勿保存勿回传"}, ""
+        if r is None:
+            return deny("请求不存在")
+        fields = parse_fields(r["fields"] or "")
+        if r["status"] == "pending":
+            return deny("请求尚未批准:等用户在插件 popup 点确认,或 CLI approve",
+                        r["tool"], fields)
+        if r["status"] != "approved":
+            return deny(f"请求状态为 {r['status']},不能填充", r["tool"], fields)
+        if not site or site != r["site"]:
+            return deny("当前站点与请求绑定站点不符,拒绝填充", r["tool"], fields)
+        prof = con.execute("SELECT * FROM files WHERE id=?",
+                           (r["file_id"],)).fetchone()
+        if prof is None or prof["vault_zone"] != VAULT_OUTER or prof["status"] == "丢失":
+            prof = _outer_profile_row(con)
+        if prof is None:
+            return deny("个人信息档案不在外区", r["tool"], fields)
+        src = safe_vault_source(root, prof)
+        if src is None or not src.is_file() or src.suffix.lower() != ".json":
+            return deny("个人信息档案须为外区 JSON 文件(如 profile.json,符号链接不跟随)",
+                        r["tool"], fields)
+        try:
+            data = json.loads(src.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return deny("个人信息档案无法解析(须为合法 JSON)", r["tool"], fields)
+        if not isinstance(data, dict):
+            return deny("个人信息档案格式不对(须为 JSON 对象)", r["tool"], fields)
+        values, missing = [], []
+        for f in fields:
+            found, v = _profile_lookup(data, f)
+            if found and isinstance(v, (str, int, float, bool)) and str(v) != "":
+                values.append({"field": f, "value": str(v)})
+            else:
+                missing.append(f)
+        if not values:
+            return deny("被请求字段在档案中不存在:" + ",".join(missing or fields),
+                        r["tool"], fields)
+        cur = con.execute(
+            "UPDATE fill_requests SET status='used', used_at=?, filled_fields=? "
+            "WHERE id=? AND status='approved'",
+            (time.time(), ",".join(v["field"] for v in values), rid))
+        con.commit()
+        if cur.rowcount != 1:
+            return deny("请求已使用/已失效", r["tool"], fields)
+        audit(root, "browser-fill-request", "profile.json", r["tool"],
+              f"ok:request={rid};site={site};purpose={r['purpose'] or ''};"
+              f"fields={','.join(v['field'] for v in values)}")
+        return {"request_id": rid, "site": site, "purpose": r["purpose"] or "",
+                "tool": r["tool"], "values": values, "missing_fields": missing,
+                "note": "请求已使用,一次性失效;值只用于填当前页面表单,勿保存勿回传"}, ""
 
 
 def cmd_requests(args):
@@ -3732,109 +3873,109 @@ def deliver_data(root: Path, code: str, tool: str, purpose: str, site: str,
     fail-closed),再按通道优先级逐个适配器尝试;输出与审计只含站点/通道/
     结果/字段名,永不含账号值与密码。
     """
-    con = connect(root)
-    code_hash = hashlib.sha256(str(code or "").encode()).hexdigest()
-    g = con.execute("SELECT * FROM grants WHERE code_hash=?", (code_hash,)).fetchone()
-    purpose = str(purpose or "").strip()
-    site_norm = normalize_site(site)
-    username_field = str(username_field or "email").strip()
-    password_field = str(password_field or "password").strip()
-    chans = [c for c in (channels or DELIVER_CHANNELS) if c in DELIVER_ADAPTERS]
-    if "user-fill" not in chans:  # 兜底通道永远在最后:停下让用户填,不给 AI
-        chans.append("user-fill")
+    with connect(root) as con:
+        code_hash = hashlib.sha256(str(code or "").encode()).hexdigest()
+        g = con.execute("SELECT * FROM grants WHERE code_hash=?", (code_hash,)).fetchone()
+        purpose = str(purpose or "").strip()
+        site_norm = normalize_site(site)
+        username_field = str(username_field or "email").strip()
+        password_field = str(password_field or "password").strip()
+        chans = [c for c in (channels or DELIVER_CHANNELS) if c in DELIVER_ADAPTERS]
+        if "user-fill" not in chans:  # 兜底通道永远在最后:停下让用户填,不给 AI
+            chans.append("user-fill")
 
-    def deny(reason, label="<未知>"):
-        audit(root, "deliver", label, tool,
-              f"denied:{reason};site={site_norm or 'invalid'};purpose={purpose}")
-        return None, reason
+        def deny(reason, label="<未知>"):
+            audit(root, "deliver", label, tool,
+                  f"denied:{reason};site={site_norm or 'invalid'};purpose={purpose}")
+            return None, reason
 
-    if not site_norm:
-        return deny("目标站点不合法(写域名,如 example.com)")
-    if g is None:
-        return deny("授权码无效")
-    r = con.execute("SELECT * FROM files WHERE id=?", (g["file_id"],)).fetchone()
-    label = r["name"] if (r and r["vault_zone"] == VAULT_OUTER) else "<内区文件>"
-    if r is None or r["vault_zone"] != VAULT_OUTER or r["status"] == "丢失":
-        return deny("个人信息档案不在外区", label)
-    granted = parse_fields(g["fields"] or "")
-    if not granted:
-        return deny("授权未指定字段(密码交付须字段级授权:账号字段+密码字段)", label)
-    if g["tool"] != tool:
-        return deny("授权工具不符", label)
-    if g["used_at"] is not None or g["status"] != "active":
-        return deny("授权码已使用/已失效", label)
-    if time.time() > g["expires"]:
-        con.execute("UPDATE grants SET status='expired' WHERE code_hash=?", (code_hash,))
+        if not site_norm:
+            return deny("目标站点不合法(写域名,如 example.com)")
+        if g is None:
+            return deny("授权码无效")
+        r = con.execute("SELECT * FROM files WHERE id=?", (g["file_id"],)).fetchone()
+        label = r["name"] if (r and r["vault_zone"] == VAULT_OUTER) else "<内区文件>"
+        if r is None or r["vault_zone"] != VAULT_OUTER or r["status"] == "丢失":
+            return deny("个人信息档案不在外区", label)
+        granted = parse_fields(g["fields"] or "")
+        if not granted:
+            return deny("授权未指定字段(密码交付须字段级授权:账号字段+密码字段)", label)
+        if g["tool"] != tool:
+            return deny("授权工具不符", label)
+        if g["used_at"] is not None or g["status"] != "active":
+            return deny("授权码已使用/已失效", label)
+        if time.time() > g["expires"]:
+            con.execute("UPDATE grants SET status='expired' WHERE code_hash=?", (code_hash,))
+            con.commit()
+            return deny("授权码已过期", label)
+        if (g["purpose"] or "") != purpose:
+            return deny("用途不符(须与用户授权用途一致)", label)
+        if not (g["site"] or ""):
+            return deny("授权未绑定目标站点(请用户重新 grant 并加 --site <目标站点域名>)", label)
+        if g["site"] != site_norm:
+            return deny("目标站点与授权绑定站点不符,凭据不能转投其他站点", label)
+        if not is_password_field(password_field):
+            return deny(f"密码字段名不像密码字段:{password_field}", label)
+        if is_password_field(username_field):
+            return deny(f"账号字段不能是密码类字段:{username_field}", label)
+        for f in (username_field, password_field):
+            if f not in granted:
+                return deny(f"字段未被授权:{f}(授权只含 {','.join(granted)})", label)
+        src = safe_vault_source(root, r)
+        if src is None or not src.is_file() or src.suffix.lower() != ".json":
+            return deny("个人信息档案须为外区 JSON 文件(如 profile.json,符号链接不跟随)", label)
+        try:
+            data = json.loads(src.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return deny("个人信息档案无法解析(须为合法 JSON)", label)
+        if not isinstance(data, dict):
+            return deny("个人信息档案格式不对(须为 JSON 对象)", label)
+        found_u, username = _profile_lookup(data, username_field)
+        found_p, password = _profile_lookup(data, password_field)
+        if not found_u or not isinstance(username, (str, int)) or str(username) == "":
+            return deny(f"账号字段在档案中不存在或为空:{username_field}", label)
+        if not found_p or not isinstance(password, str) or password == "":
+            return deny(f"密码字段在档案中不存在或为空:{password_field}", label)
+        # 校验全过:先原子标记已用再交付,失败也失效(fail-closed),杜绝二次交付
+        cur = con.execute(
+            "UPDATE grants SET used_at=?, status='used' WHERE code_hash=? AND used_at IS NULL AND status='active'",
+            (time.time(), code_hash))
         con.commit()
-        return deny("授权码已过期", label)
-    if (g["purpose"] or "") != purpose:
-        return deny("用途不符(须与用户授权用途一致)", label)
-    if not (g["site"] or ""):
-        return deny("授权未绑定目标站点(请用户重新 grant 并加 --site <目标站点域名>)", label)
-    if g["site"] != site_norm:
-        return deny("目标站点与授权绑定站点不符,凭据不能转投其他站点", label)
-    if not is_password_field(password_field):
-        return deny(f"密码字段名不像密码字段:{password_field}", label)
-    if is_password_field(username_field):
-        return deny(f"账号字段不能是密码类字段:{username_field}", label)
-    for f in (username_field, password_field):
-        if f not in granted:
-            return deny(f"字段未被授权:{f}(授权只含 {','.join(granted)})", label)
-    src = safe_vault_source(root, r)
-    if src is None or not src.is_file() or src.suffix.lower() != ".json":
-        return deny("个人信息档案须为外区 JSON 文件(如 profile.json,符号链接不跟随)", label)
-    try:
-        data = json.loads(src.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return deny("个人信息档案无法解析(须为合法 JSON)", label)
-    if not isinstance(data, dict):
-        return deny("个人信息档案格式不对(须为 JSON 对象)", label)
-    found_u, username = _profile_lookup(data, username_field)
-    found_p, password = _profile_lookup(data, password_field)
-    if not found_u or not isinstance(username, (str, int)) or str(username) == "":
-        return deny(f"账号字段在档案中不存在或为空:{username_field}", label)
-    if not found_p or not isinstance(password, str) or password == "":
-        return deny(f"密码字段在档案中不存在或为空:{password_field}", label)
-    # 校验全过:先原子标记已用再交付,失败也失效(fail-closed),杜绝二次交付
-    cur = con.execute(
-        "UPDATE grants SET used_at=?, status='used' WHERE code_hash=? AND used_at IS NULL AND status='active'",
-        (time.time(), code_hash))
-    con.commit()
-    if cur.rowcount != 1:
-        return deny("授权码已使用/已失效", label)
-    ctx = {"root": root, "tool": tool, "purpose": purpose, "site": site_norm,
-           "username": str(username), "password": password, "dest": dest,
-           "keychain_write": keychain_write, "keychain_runner": keychain_runner,
-           "platform_name": platform_name, "keychain_which": keychain_which}
-    attempts, delivered, detail = [], "", {}
-    for name in chans:
-        ok, det, reason = DELIVER_ADAPTERS[name].try_deliver(ctx)
-        attempts.append({"channel": name, "ok": bool(ok),
-                         **({"reason": reason} if reason else {})})
-        if ok:
-            delivered, detail = name, det
-            break
-    ctx["password"] = ""  # 用完即清引用,不留在上下文对象里
-    status = "user_action_required" if delivered == "user-fill" else "delivered"
-    audit(root, "deliver", label, tool,
-          f"{'ok' if delivered != 'user-fill' else 'degraded'}:site={site_norm};"
-          f"channel={delivered};purpose={purpose};"
-          f"fields={username_field},{password_field}")
-    out = {"status": status, "site": site_norm, "tool": tool, "purpose": purpose,
-           "channel": delivered, "attempts": attempts,
-           "fields": [username_field, password_field],
-           "note": "密码未输出给 AI;一次性授权已失效;审计只记站点/通道/结果"}
-    out.update(detail)
-    if delivered == "tool-vault":
-        out["next_step"] = ("把导入包经目标工具官方导入/安全卡片收进其密码保险箱,"
-                            "导入后立即删除导入包文件")
-    elif delivered == "keychain":
-        out["next_step"] = ("凭据已写入系统钥匙串(服务名 awm:<站点>);"
-                            "登录时用系统自动填充,不要让 AI 读回密码")
-    elif delivered == "user-fill":
-        out["next_step"] = ("所有自动交付通道不可用,已停下:请用户本人在目标站点或"
-                            "AI 工具的密码保险箱安全卡片里填写密码;不要让用户把密码贴进聊天")
-    return out, ""
+        if cur.rowcount != 1:
+            return deny("授权码已使用/已失效", label)
+        ctx = {"root": root, "tool": tool, "purpose": purpose, "site": site_norm,
+               "username": str(username), "password": password, "dest": dest,
+               "keychain_write": keychain_write, "keychain_runner": keychain_runner,
+               "platform_name": platform_name, "keychain_which": keychain_which}
+        attempts, delivered, detail = [], "", {}
+        for name in chans:
+            ok, det, reason = DELIVER_ADAPTERS[name].try_deliver(ctx)
+            attempts.append({"channel": name, "ok": bool(ok),
+                             **({"reason": reason} if reason else {})})
+            if ok:
+                delivered, detail = name, det
+                break
+        ctx["password"] = ""  # 用完即清引用,不留在上下文对象里
+        status = "user_action_required" if delivered == "user-fill" else "delivered"
+        audit(root, "deliver", label, tool,
+              f"{'ok' if delivered != 'user-fill' else 'degraded'}:site={site_norm};"
+              f"channel={delivered};purpose={purpose};"
+              f"fields={username_field},{password_field}")
+        out = {"status": status, "site": site_norm, "tool": tool, "purpose": purpose,
+               "channel": delivered, "attempts": attempts,
+               "fields": [username_field, password_field],
+               "note": "密码未输出给 AI;一次性授权已失效;审计只记站点/通道/结果"}
+        out.update(detail)
+        if delivered == "tool-vault":
+            out["next_step"] = ("把导入包经目标工具官方导入/安全卡片收进其密码保险箱,"
+                                "导入后立即删除导入包文件")
+        elif delivered == "keychain":
+            out["next_step"] = ("凭据已写入系统钥匙串(服务名 awm:<站点>);"
+                                "登录时用系统自动填充,不要让 AI 读回密码")
+        elif delivered == "user-fill":
+            out["next_step"] = ("所有自动交付通道不可用,已停下:请用户本人在目标站点或"
+                                "AI 工具的密码保险箱安全卡片里填写密码;不要让用户把密码贴进聊天")
+        return out, ""
 
 
 def cmd_deliver(args):
@@ -4003,9 +4144,9 @@ def is_blocked_read_path(root: Path, path) -> bool:
     if is_blocked_read_name(p.name):
         return True
     try:
-        con = connect(root)
-        row = con.execute("SELECT path FROM injected_configs WHERE path=?",
-                          (str(p if p.is_absolute() else (root / p).resolve()),)).fetchone()
+        with connect(root) as con:
+            row = con.execute("SELECT path FROM injected_configs WHERE path=?",
+                              (str(p if p.is_absolute() else (root / p).resolve()),)).fetchone()
         return row is not None
     except Exception:
         return False
@@ -4030,9 +4171,9 @@ def blocked_file_row(root: Path, row) -> bool:
         now = time.time()
         cached = _INJECTED_CACHE.get(str(root))
         if not cached or now - cached[0] > 10:
-            con = connect(root)
-            paths = {r[0] for r in con.execute(
-                "SELECT path FROM injected_configs")}
+            with connect(root) as con:
+                paths = {r[0] for r in con.execute(
+                    "SELECT path FROM injected_configs")}
             _INJECTED_CACHE[str(root)] = (now, paths)
         else:
             paths = cached[1]
@@ -4045,13 +4186,13 @@ def blocked_file_row(root: Path, row) -> bool:
 
 def register_injected_config(root: Path, path: Path, provider="", tool="",
                              kind="configure"):
-    con = connect(root)
-    con.execute(
-        "INSERT OR REPLACE INTO injected_configs(path,provider,tool,kind,created)"
-        " VALUES(?,?,?,?,?)",
-        (str(Path(path).resolve()), provider, tool, kind, time.time()))
-    con.commit()
-    _INJECTED_CACHE.pop(str(root), None)
+    with connect(root) as con:
+        con.execute(
+            "INSERT OR REPLACE INTO injected_configs(path,provider,tool,kind,created)"
+            " VALUES(?,?,?,?,?)",
+            (str(Path(path).resolve()), provider, tool, kind, time.time()))
+        con.commit()
+        _INJECTED_CACHE.pop(str(root), None)
 
 
 # ---- 内容密钥形态扫描(本地正则,只标记不记值不外发) --------------------------
@@ -4494,39 +4635,39 @@ def cmd_vault_encrypt(args):
     except (CryptoUnavailable, ValueError, OSError) as e:
         return fail(f"加密失败:{e}", "原文件未动。", code=2)
     password = ""
-    con = connect(root)
-    row = _vault_row_for_path(con, root, src) if in_vault else None
-    rel = rel_posix(dest, root)
-    if row is not None:
-        con.execute("UPDATE files SET name=?, path=?, size=?, updated=?, vault_zone=?"
-                    " WHERE id=?", (dest.name, rel, dest.stat().st_size, time.time(),
-                                    zone, row["id"]))
-        fid = row["id"]
-    else:
-        fid = uuid.uuid4().hex[:12]
-        con.execute(
-            "INSERT INTO files(id,name,path,project,source,type,version,status,hash,"
-            "size,updated,sensitive,vault_zone) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (fid, dest.name, rel, "", "用户加密放入", "加密档案", "", "敏感", "",
-             dest.stat().st_size, time.time(), 1, zone))
-    con.commit()
-    audit(root, "vault-encrypt",
-          dest.name if zone == VAULT_OUTER else "<内区加密档案>", "user", f"ok:{zone}")
-    keep = bool(getattr(args, "keep_original", False))
-    if keep:
-        print(f"已加密到{zone}:{dest.name}(文件ID={fid});警告:原明文仍保留在 {src},"
-              "确认无误后请自行删除。")
-    else:
-        _secure_unlink(src)
-        print(f"已加密到{zone}:{dest.name}(文件ID={fid});原明文已覆盖删除"
-              "(SSD 上覆盖不保证物理擦除)。")
-    if warn:
-        print(f"提醒:{warn}。")
-    print("重要:忘记密码将无法恢复,没有找回/后门;密码请记在密码管理器里,不要贴进聊天。"
-          "解密:awm vault-decrypt <工作区> " + dest.name)
-    if zone == VAULT_OUTER:
-        print("外区加密档案不能直接 grant/configure,先 vault-decrypt 解密再授权。")
-    return 0
+    with connect(root) as con:
+        row = _vault_row_for_path(con, root, src) if in_vault else None
+        rel = rel_posix(dest, root)
+        if row is not None:
+            con.execute("UPDATE files SET name=?, path=?, size=?, updated=?, vault_zone=?"
+                        " WHERE id=?", (dest.name, rel, dest.stat().st_size, time.time(),
+                                        zone, row["id"]))
+            fid = row["id"]
+        else:
+            fid = uuid.uuid4().hex[:12]
+            con.execute(
+                "INSERT INTO files(id,name,path,project,source,type,version,status,hash,"
+                "size,updated,sensitive,vault_zone) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (fid, dest.name, rel, "", "用户加密放入", "加密档案", "", "敏感", "",
+                 dest.stat().st_size, time.time(), 1, zone))
+        con.commit()
+        audit(root, "vault-encrypt",
+              dest.name if zone == VAULT_OUTER else "<内区加密档案>", "user", f"ok:{zone}")
+        keep = bool(getattr(args, "keep_original", False))
+        if keep:
+            print(f"已加密到{zone}:{dest.name}(文件ID={fid});警告:原明文仍保留在 {src},"
+                  "确认无误后请自行删除。")
+        else:
+            _secure_unlink(src)
+            print(f"已加密到{zone}:{dest.name}(文件ID={fid});原明文已覆盖删除"
+                  "(SSD 上覆盖不保证物理擦除)。")
+        if warn:
+            print(f"提醒:{warn}。")
+        print("重要:忘记密码将无法恢复,没有找回/后门;密码请记在密码管理器里,不要贴进聊天。"
+              "解密:awm vault-decrypt <工作区> " + dest.name)
+        if zone == VAULT_OUTER:
+            print("外区加密档案不能直接 grant/configure,先 vault-decrypt 解密再授权。")
+        return 0
 
 
 def cmd_vault_decrypt(args):
@@ -4536,79 +4677,79 @@ def cmd_vault_decrypt(args):
     if root is None:
         return 1
     vault = ensure_vault(root).resolve()
-    con = connect(root)
-    ref = str(args.file)
-    src = Path(ref).expanduser()
-    row = None
-    if src.is_file():
-        src = src.resolve()
-        row = _vault_row_for_path(con, root, src)
-    else:
-        row = con.execute(
-            "SELECT * FROM files WHERE sensitive=1 AND status!='丢失' AND (id=? OR name=?)",
-            (ref, ref)).fetchone()
-        if row is None:
-            return fail("未找到要解密的加密档案",
-                        "写加密件文件名(如 enc-xxxx.awmenc / profile.json.awmenc)、"
-                        "文件ID或完整路径。", code=2)
-        src = (root / row["path"]).resolve()
-    if not src.is_file() or not src.name.lower().endswith(ENCRYPT_SUFFIX):
-        return fail("目标不是加密档案(.awmenc)", "vault-decrypt 只解 awm 加密件。", code=2)
-    zone = VAULT_INNER
-    if row is not None and row["vault_zone"] == VAULT_OUTER:
-        zone = VAULT_OUTER
-    elif src.parent.name == VAULT_OUTER:
-        zone = VAULT_OUTER
-    dest_raw = str(getattr(args, "dest", "") or "")
-    dest_dir = Path(dest_raw).expanduser().resolve() if dest_raw else vault / zone
-    try:
-        _load_crypto()
-        password = get_vault_password(confirm=False)
-    except (CryptoUnavailable, ValueError) as e:
-        return fail(str(e), "解密未执行,加密件未动。", code=2)
-    try:
-        result = vault_decrypt_file(src, dest_dir, password)
-    except (CryptoUnavailable, ValueError, OSError) as e:
+    with connect(root) as con:
+        ref = str(args.file)
+        src = Path(ref).expanduser()
+        row = None
+        if src.is_file():
+            src = src.resolve()
+            row = _vault_row_for_path(con, root, src)
+        else:
+            row = con.execute(
+                "SELECT * FROM files WHERE sensitive=1 AND status!='丢失' AND (id=? OR name=?)",
+                (ref, ref)).fetchone()
+            if row is None:
+                return fail("未找到要解密的加密档案",
+                            "写加密件文件名(如 enc-xxxx.awmenc / profile.json.awmenc)、"
+                            "文件ID或完整路径。", code=2)
+            src = (root / row["path"]).resolve()
+        if not src.is_file() or not src.name.lower().endswith(ENCRYPT_SUFFIX):
+            return fail("目标不是加密档案(.awmenc)", "vault-decrypt 只解 awm 加密件。", code=2)
+        zone = VAULT_INNER
+        if row is not None and row["vault_zone"] == VAULT_OUTER:
+            zone = VAULT_OUTER
+        elif src.parent.name == VAULT_OUTER:
+            zone = VAULT_OUTER
+        dest_raw = str(getattr(args, "dest", "") or "")
+        dest_dir = Path(dest_raw).expanduser().resolve() if dest_raw else vault / zone
+        try:
+            _load_crypto()
+            password = get_vault_password(confirm=False)
+        except (CryptoUnavailable, ValueError) as e:
+            return fail(str(e), "解密未执行,加密件未动。", code=2)
+        try:
+            result = vault_decrypt_file(src, dest_dir, password)
+        except (CryptoUnavailable, ValueError, OSError) as e:
+            audit(root, "vault-decrypt",
+                  src.name if zone == VAULT_OUTER else "<内区加密档案>", "user", "denied")
+            return fail(str(e), "加密件未动;确认密码无误后重试。", code=2)
+        password = ""
+        dest = Path(result["path"])
+        try:
+            restrict_path(dest)
+        except OSError:
+            pass
+        keep = bool(getattr(args, "keep_encrypted", False))
+        in_vault_dest = vault in dest.parents
+        if row is not None and in_vault_dest and not keep:
+            con.execute("UPDATE files SET name=?, path=?, size=?, updated=?, type=?"
+                        " WHERE id=?", (dest.name, rel_posix(dest, root),
+                                        dest.stat().st_size, time.time(),
+                                        detect_type(dest), row["id"]))
+        elif row is not None and not in_vault_dest and not keep:
+            con.execute("DELETE FROM files WHERE id=?", (row["id"],))
+        elif in_vault_dest and keep:
+            con.execute(
+                "INSERT INTO files(id,name,path,project,source,type,version,status,hash,"
+                "size,updated,sensitive,vault_zone) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (uuid.uuid4().hex[:12], dest.name, rel_posix(dest, root), "",
+                 "用户解密", detect_type(dest), "", "敏感", "", dest.stat().st_size,
+                 time.time(), 1, zone))
+        con.commit()
+        if not keep:
+            _secure_unlink(src)
         audit(root, "vault-decrypt",
-              src.name if zone == VAULT_OUTER else "<内区加密档案>", "user", "denied")
-        return fail(str(e), "加密件未动;确认密码无误后重试。", code=2)
-    password = ""
-    dest = Path(result["path"])
-    try:
-        restrict_path(dest)
-    except OSError:
-        pass
-    keep = bool(getattr(args, "keep_encrypted", False))
-    in_vault_dest = vault in dest.parents
-    if row is not None and in_vault_dest and not keep:
-        con.execute("UPDATE files SET name=?, path=?, size=?, updated=?, type=?"
-                    " WHERE id=?", (dest.name, rel_posix(dest, root),
-                                    dest.stat().st_size, time.time(),
-                                    detect_type(dest), row["id"]))
-    elif row is not None and not in_vault_dest and not keep:
-        con.execute("DELETE FROM files WHERE id=?", (row["id"],))
-    elif in_vault_dest and keep:
-        con.execute(
-            "INSERT INTO files(id,name,path,project,source,type,version,status,hash,"
-            "size,updated,sensitive,vault_zone) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (uuid.uuid4().hex[:12], dest.name, rel_posix(dest, root), "",
-             "用户解密", detect_type(dest), "", "敏感", "", dest.stat().st_size,
-             time.time(), 1, zone))
-    con.commit()
-    if not keep:
-        _secure_unlink(src)
-    audit(root, "vault-decrypt",
-          dest.name if zone == VAULT_OUTER else "<内区文件>", "user", f"ok:{zone}")
-    if in_vault_dest:
-        print(f"已解密回{zone}(权限600,AI 仍禁止直接访问)"
-              + (";加密件已保留。" if keep else ";加密件已覆盖删除。"))
-        if zone == VAULT_OUTER:
-            print("现在可 grant 授权外区文件给 AI 本次任务使用。")
-    else:
-        print(f"已解密到保险箱外:{dest}(权限600)"
-              + (";加密件已保留。" if keep else ";加密件已覆盖删除。"))
-        print("警告:明文在保险箱外,用完请删除或 vault-put 移回内区;不要发给 AI。")
-    return 0
+              dest.name if zone == VAULT_OUTER else "<内区文件>", "user", f"ok:{zone}")
+        if in_vault_dest:
+            print(f"已解密回{zone}(权限600,AI 仍禁止直接访问)"
+                  + (";加密件已保留。" if keep else ";加密件已覆盖删除。"))
+            if zone == VAULT_OUTER:
+                print("现在可 grant 授权外区文件给 AI 本次任务使用。")
+        else:
+            print(f"已解密到保险箱外:{dest}(权限600)"
+                  + (";加密件已保留。" if keep else ";加密件已覆盖删除。"))
+            print("警告:明文在保险箱外,用完请删除或 vault-put 移回内区;不要发给 AI。")
+        return 0
 
 
 # ---- 系统钥匙串真写(密码只走 stdin,绝不进命令行参数) -----------------------
@@ -4865,117 +5006,117 @@ def create_grant_request(root: Path, kind: str, tool: str, purpose="",
     else:  # fetch
         if not file_ref:
             return deny("取文件请求必须写明外区文件名或文件ID")
-    con = connect(root)
-    row = _outer_file_row(con, file_ref)
-    if row is None:
-        # 不区分内区/不存在,防探测内区文件名
-        return deny("目标文件不在外区(内区绝密不能授权;请用户先放外区)")
-    if row["name"].lower().endswith(ENCRYPT_SUFFIX):
-        return deny("目标是加密档案,须用户先 vault-decrypt 解密再授权")
-    now = time.time()
-    rid = "gr-" + uuid.uuid4().hex[:24]
-    con.execute(
-        "INSERT INTO grant_requests(id,kind,file_id,tool,purpose,fields,site,"
-        "provider,minutes,status,created,expires) VALUES(?,?,?,?,?,?,?,?,?,"
-        "'pending',?,?)",
-        (rid, kind, row["id"], tool, purpose, ",".join(fields), site_norm,
-         provider, minutes, now, now + 30 * 60))
-    con.commit()
-    audit(root, "grant-request", row["name"], tool,
-          f"pending:request={rid};kind={kind};purpose={purpose};"
-          f"fields={','.join(fields)}" + (f";site={site_norm}" if site_norm else "")
-          + (f";provider={provider}" if provider else ""))
-    if notify:
-        notify_user("AI Workspace Manager",
-                    f"AI 工具 {tool} 请求授权,请打开本地界面确认",
-                    runner=notify_runner)
-    r = con.execute("SELECT * FROM grant_requests WHERE id=?", (rid,)).fetchone()
-    out = _grant_request_public(r)
-    out["note"] = ("请求已生成,不含任何字段值。等用户在本地界面(GUI)点批准或用 "
-                   "CLI grant-approve 批准;AI 不能批准自己的请求。用 "
-                   "grant_request_status 轮询,批准后一次性拿到授权码。")
-    return out, ""
+    with connect(root) as con:
+        row = _outer_file_row(con, file_ref)
+        if row is None:
+            # 不区分内区/不存在,防探测内区文件名
+            return deny("目标文件不在外区(内区绝密不能授权;请用户先放外区)")
+        if row["name"].lower().endswith(ENCRYPT_SUFFIX):
+            return deny("目标是加密档案,须用户先 vault-decrypt 解密再授权")
+        now = time.time()
+        rid = "gr-" + uuid.uuid4().hex[:24]
+        con.execute(
+            "INSERT INTO grant_requests(id,kind,file_id,tool,purpose,fields,site,"
+            "provider,minutes,status,created,expires) VALUES(?,?,?,?,?,?,?,?,?,"
+            "'pending',?,?)",
+            (rid, kind, row["id"], tool, purpose, ",".join(fields), site_norm,
+             provider, minutes, now, now + 30 * 60))
+        con.commit()
+        audit(root, "grant-request", row["name"], tool,
+              f"pending:request={rid};kind={kind};purpose={purpose};"
+              f"fields={','.join(fields)}" + (f";site={site_norm}" if site_norm else "")
+              + (f";provider={provider}" if provider else ""))
+        if notify:
+            notify_user("AI Workspace Manager",
+                        f"AI 工具 {tool} 请求授权,请打开本地界面确认",
+                        runner=notify_runner)
+        r = con.execute("SELECT * FROM grant_requests WHERE id=?", (rid,)).fetchone()
+        out = _grant_request_public(r)
+        out["note"] = ("请求已生成,不含任何字段值。等用户在本地界面(GUI)点批准或用 "
+                       "CLI grant-approve 批准;AI 不能批准自己的请求。用 "
+                       "grant_request_status 轮询,批准后一次性拿到授权码。")
+        return out, ""
 
 
 def list_grant_requests(root: Path, status=""):
-    con = connect(root)
-    _expire_grant_requests(con)
-    if status:
-        rows = con.execute("SELECT * FROM grant_requests WHERE status=?"
-                           " ORDER BY created DESC LIMIT 20", (status,)).fetchall()
-    else:
-        rows = con.execute("SELECT * FROM grant_requests WHERE status IN"
-                           " ('pending','approved') ORDER BY created DESC LIMIT 20").fetchall()
-    return {"requests": [_grant_request_public(r) for r in rows], "count": len(rows)}
+    with connect(root) as con:
+        _expire_grant_requests(con)
+        if status:
+            rows = con.execute("SELECT * FROM grant_requests WHERE status=?"
+                               " ORDER BY created DESC LIMIT 20", (status,)).fetchall()
+        else:
+            rows = con.execute("SELECT * FROM grant_requests WHERE status IN"
+                               " ('pending','approved') ORDER BY created DESC LIMIT 20").fetchall()
+        return {"requests": [_grant_request_public(r) for r in rows], "count": len(rows)}
 
 
 def decide_grant_request(root: Path, request_id, approve: bool, via="cli"):
     """用户批准/拒绝授权请求。只能 pending->approved/rejected;MCP 无此入口。"""
-    con = connect(root)
-    _expire_grant_requests(con)
-    rid = str(request_id or "")
-    r = con.execute("SELECT * FROM grant_requests WHERE id=?", (rid,)).fetchone()
-    if r is None:
-        return None, "请求不存在"
-    if r["status"] != "pending":
-        return None, f"请求状态为 {r['status']},不能再批准/拒绝"
-    new_status = "approved" if approve else "rejected"
-    # 批准后给 AI 10 分钟来领取授权码,过期作废
-    expires = time.time() + 10 * 60 if approve else r["expires"]
-    cur = con.execute(
-        "UPDATE grant_requests SET status=?, decided_at=?, expires=?"
-        " WHERE id=? AND status='pending'",
-        (new_status, time.time(), expires, rid))
-    con.commit()
-    if cur.rowcount != 1:
-        return None, "请求已被处理"
-    audit(root, "grant-request", "<请求>", r["tool"],
-          f"{new_status}:request={rid};via={via};kind={r['kind']};"
-          f"purpose={r['purpose'] or ''};fields={r['fields'] or ''}")
-    r = con.execute("SELECT * FROM grant_requests WHERE id=?", (rid,)).fetchone()
-    return _grant_request_public(r), ""
+    with connect(root) as con:
+        _expire_grant_requests(con)
+        rid = str(request_id or "")
+        r = con.execute("SELECT * FROM grant_requests WHERE id=?", (rid,)).fetchone()
+        if r is None:
+            return None, "请求不存在"
+        if r["status"] != "pending":
+            return None, f"请求状态为 {r['status']},不能再批准/拒绝"
+        new_status = "approved" if approve else "rejected"
+        # 批准后给 AI 10 分钟来领取授权码,过期作废
+        expires = time.time() + 10 * 60 if approve else r["expires"]
+        cur = con.execute(
+            "UPDATE grant_requests SET status=?, decided_at=?, expires=?"
+            " WHERE id=? AND status='pending'",
+            (new_status, time.time(), expires, rid))
+        con.commit()
+        if cur.rowcount != 1:
+            return None, "请求已被处理"
+        audit(root, "grant-request", "<请求>", r["tool"],
+              f"{new_status}:request={rid};via={via};kind={r['kind']};"
+              f"purpose={r['purpose'] or ''};fields={r['fields'] or ''}")
+        r = con.execute("SELECT * FROM grant_requests WHERE id=?", (rid,)).fetchone()
+        return _grant_request_public(r), ""
 
 
 def grant_request_status(root: Path, request_id, tool=""):
     """AI 轮询请求状态;approved 时一次性生成并返回授权码(之后不再返回)。"""
-    con = connect(root)
-    _expire_grant_requests(con)
-    rid = str(request_id or "")
-    r = con.execute("SELECT * FROM grant_requests WHERE id=?", (rid,)).fetchone()
-    if r is None:
-        return None, "请求不存在"
-    out = _grant_request_public(r)
-    if tool and str(tool).strip() != (r["tool"] or ""):
-        audit(root, "grant-request", "<请求>", str(tool),
-              f"denied:claim-tool-mismatch;request={rid}")
-        return None, "领取工具与发起工具不符,拒绝发放授权码"
-    if r["status"] != "approved":
-        return out, ""
-    # 原子领取:先标记 delivered 再生成授权码,防重复领取多发码
-    cur = con.execute(
-        "UPDATE grant_requests SET status='code_delivered', code_delivered_at=?"
-        " WHERE id=? AND status='approved'", (time.time(), rid))
-    con.commit()
-    if cur.rowcount != 1:
+    with connect(root) as con:
+        _expire_grant_requests(con)
+        rid = str(request_id or "")
         r = con.execute("SELECT * FROM grant_requests WHERE id=?", (rid,)).fetchone()
-        return _grant_request_public(r), ""
-    row = con.execute("SELECT * FROM files WHERE id=?", (r["file_id"],)).fetchone()
-    if row is None or row["vault_zone"] != VAULT_OUTER:
-        return None, "被授权文件已不在外区,授权作废,请重新请求"
-    code, expires = _create_grant(
-        con, root, row, r["tool"], r["minutes"],
-        fields=parse_fields(r["fields"] or ""), purpose=r["purpose"] or "",
-        site=r["site"] or "", via="local-confirm")
-    out["status"] = "code_delivered"
-    out["code"] = code
-    out["code_expires_at"] = expires
-    out["next_step"] = {
-        "profile": "用 get_profile 凭码取被授权字段(密码类只回占位)",
-        "deliver": "用 deliver 凭码交付凭据到绑定站点(密码不给 AI)",
-        "configure": "用 configure_tool 凭码注入 provider 配置(密钥不进上下文)",
-        "fetch": "用 fetch_file 凭码取被授权文件(一次性)",
-    }.get(r["kind"], "")
-    return out, ""
+        if r is None:
+            return None, "请求不存在"
+        out = _grant_request_public(r)
+        if tool and str(tool).strip() != (r["tool"] or ""):
+            audit(root, "grant-request", "<请求>", str(tool),
+                  f"denied:claim-tool-mismatch;request={rid}")
+            return None, "领取工具与发起工具不符,拒绝发放授权码"
+        if r["status"] != "approved":
+            return out, ""
+        # 原子领取:先标记 delivered 再生成授权码,防重复领取多发码
+        cur = con.execute(
+            "UPDATE grant_requests SET status='code_delivered', code_delivered_at=?"
+            " WHERE id=? AND status='approved'", (time.time(), rid))
+        con.commit()
+        if cur.rowcount != 1:
+            r = con.execute("SELECT * FROM grant_requests WHERE id=?", (rid,)).fetchone()
+            return _grant_request_public(r), ""
+        row = con.execute("SELECT * FROM files WHERE id=?", (r["file_id"],)).fetchone()
+        if row is None or row["vault_zone"] != VAULT_OUTER:
+            return None, "被授权文件已不在外区,授权作废,请重新请求"
+        code, expires = _create_grant(
+            con, root, row, r["tool"], r["minutes"],
+            fields=parse_fields(r["fields"] or ""), purpose=r["purpose"] or "",
+            site=r["site"] or "", via="local-confirm")
+        out["status"] = "code_delivered"
+        out["code"] = code
+        out["code_expires_at"] = expires
+        out["next_step"] = {
+            "profile": "用 get_profile 凭码取被授权字段(密码类只回占位)",
+            "deliver": "用 deliver 凭码交付凭据到绑定站点(密码不给 AI)",
+            "configure": "用 configure_tool 凭码注入 provider 配置(密钥不进上下文)",
+            "fetch": "用 fetch_file 凭码取被授权文件(一次性)",
+        }.get(r["kind"], "")
+        return out, ""
 
 
 def cmd_grant_requests(args):
@@ -5061,41 +5202,41 @@ def create_standing_grant(root: Path, tool: str, fields, purpose: str,
                       f"(本次上限 {max_days} 天)")
     if max_uses <= 0 or max_uses > 500:
         return None, "最大次数须在 1-500 之间"
-    con = connect(root)
-    if _outer_profile_row(con) is None:
-        return None, "外区还没有个人信息档案 profile.json,请先 vault-put --zone outer"
-    sid = "sg-" + uuid.uuid4().hex[:12]
-    now = time.time()
-    con.execute(
-        "INSERT INTO standing_grants(id,tool,fields,purpose,created,expires,"
-        "max_uses,uses,status) VALUES(?,?,?,?,?,?,?,0,'active')",
-        (sid, tool, ",".join(fields), purpose, now, now + days * 86400, max_uses))
-    con.commit()
-    audit(root, "standing-grant", "profile.json", tool,
-          f"ok:id={sid};fields={','.join(fields)};purpose={purpose};"
-          f"days={days:g};max_uses={max_uses}")
-    r = con.execute("SELECT * FROM standing_grants WHERE id=?", (sid,)).fetchone()
-    return _standing_public(r), ""
+    with connect(root) as con:
+        if _outer_profile_row(con) is None:
+            return None, "外区还没有个人信息档案 profile.json,请先 vault-put --zone outer"
+        sid = "sg-" + uuid.uuid4().hex[:12]
+        now = time.time()
+        con.execute(
+            "INSERT INTO standing_grants(id,tool,fields,purpose,created,expires,"
+            "max_uses,uses,status) VALUES(?,?,?,?,?,?,?,0,'active')",
+            (sid, tool, ",".join(fields), purpose, now, now + days * 86400, max_uses))
+        con.commit()
+        audit(root, "standing-grant", "profile.json", tool,
+              f"ok:id={sid};fields={','.join(fields)};purpose={purpose};"
+              f"days={days:g};max_uses={max_uses}")
+        r = con.execute("SELECT * FROM standing_grants WHERE id=?", (sid,)).fetchone()
+        return _standing_public(r), ""
 
 
 def list_standing_grants(root: Path):
-    con = connect(root)
-    con.execute("UPDATE standing_grants SET status='expired'"
-                " WHERE status='active' AND expires<?", (time.time(),))
-    con.commit()
-    rows = con.execute("SELECT * FROM standing_grants ORDER BY created DESC LIMIT 20").fetchall()
-    return {"standing_grants": [_standing_public(r) for r in rows], "count": len(rows)}
+    with connect(root) as con:
+        con.execute("UPDATE standing_grants SET status='expired'"
+                    " WHERE status='active' AND expires<?", (time.time(),))
+        con.commit()
+        rows = con.execute("SELECT * FROM standing_grants ORDER BY created DESC LIMIT 20").fetchall()
+        return {"standing_grants": [_standing_public(r) for r in rows], "count": len(rows)}
 
 
 def revoke_standing_grant(root: Path, grant_id: str):
-    con = connect(root)
-    cur = con.execute("UPDATE standing_grants SET status='revoked'"
-                      " WHERE id=? AND status='active'", (str(grant_id or ""),))
-    con.commit()
-    if cur.rowcount != 1:
-        return None, "常用授权不存在或已失效"
-    audit(root, "standing-grant", "profile.json", "user", f"revoked:id={grant_id}")
-    return {"id": grant_id, "status": "revoked"}, ""
+    with connect(root) as con:
+        cur = con.execute("UPDATE standing_grants SET status='revoked'"
+                          " WHERE id=? AND status='active'", (str(grant_id or ""),))
+        con.commit()
+        if cur.rowcount != 1:
+            return None, "常用授权不存在或已失效"
+        audit(root, "standing-grant", "profile.json", "user", f"revoked:id={grant_id}")
+        return {"id": grant_id, "status": "revoked"}, ""
 
 
 def cmd_standing_grant(args):
@@ -5176,58 +5317,58 @@ def cmd_undo(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
-    con = connect(root)
-    row = con.execute(
-        "SELECT batch FROM moves WHERE undone=0 ORDER BY id DESC LIMIT 1").fetchone()
-    if not row:
-        print("没有可撤销的归档批次")
+    with connect(root) as con:
+        row = con.execute(
+            "SELECT batch FROM moves WHERE undone=0 ORDER BY id DESC LIMIT 1").fetchone()
+        if not row:
+            print("没有可撤销的归档批次")
+            return 0
+        batch = row["batch"]
+        moves = con.execute("SELECT * FROM moves WHERE batch=? AND undone=0", (batch,)).fetchall()
+        actor = getattr(args, "tool", "") or "user"
+        for m in moves:  # 并发锁:批次里有文件被其他工具锁定时整批拒绝,不半撤销
+            blocker = lock_blocker(con, m["file_id"], actor)
+            if blocker:
+                return fail(f"批次 {batch} 里有文件被 {blocker['tool']} 锁定,撤销已拒绝",
+                            "等对方 unlock 或锁过期自动释放后再 undo;"
+                            "用户本人确认无风险可先 awm unlock --force 再撤销。")
+        for m in reversed(moves):
+            # 文件可能已被手动移动/改名并 sync,优先用索引里的当前路径
+            cur = con.execute("SELECT path, sensitive FROM files WHERE id=?", (m["file_id"],)).fetchone()
+            src = (root / cur["path"]) if cur else Path(m["to_path"])
+            dst = Path(m["from_path"])
+            if not is_within(src, root) or (is_link_path(src) and not is_bundle(src)):
+                print("[撤销] 跳过路径不安全的记录(不在工作区内或是符号链接)")
+                continue
+            mode = m["mode"] if "mode" in m.keys() else "move"
+            if src.exists() and mode == "copy":
+                # 复制导入的撤销=删工作区副本,原文件不动;应用包副本是目录
+                if src.is_dir() and not is_link_path(src):
+                    shutil.rmtree(src)
+                else:
+                    src.unlink()
+                if cur and cur["sensitive"]:
+                    print("[撤销] 1 个敏感文件副本已删除(原文件未动,不显示名称/路径)")
+                else:
+                    print(f"[撤销] 删除导入副本 {src.name}(原文件未动)")
+            elif src.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst = unique_dest(dst)
+                shutil.move(str(src), str(dst))
+                if cur and cur["sensitive"]:
+                    print("[撤销] 1 个敏感文件已回到原处(不显示名称/路径)")
+                else:
+                    print(f"[撤销] {src.name} -> {dst}")
+            con.execute("DELETE FROM locks WHERE file_id=?", (m["file_id"],))
+            con.execute("DELETE FROM archive_entries WHERE file_id=?", (m["file_id"],))
+            if not (cur and cur["sensitive"]):
+                record_change(con, root, "undo", m["file_id"], src.name, "", "",
+                              f"批次 {batch} 已撤销")
+            con.execute("DELETE FROM files WHERE id=?", (m["file_id"],))
+        con.execute("UPDATE moves SET undone=1 WHERE batch=?", (batch,))
+        con.commit()
+        print(f"已撤销批次 {batch},共 {len(moves)} 个文件回到原处")
         return 0
-    batch = row["batch"]
-    moves = con.execute("SELECT * FROM moves WHERE batch=? AND undone=0", (batch,)).fetchall()
-    actor = getattr(args, "tool", "") or "user"
-    for m in moves:  # 并发锁:批次里有文件被其他工具锁定时整批拒绝,不半撤销
-        blocker = lock_blocker(con, m["file_id"], actor)
-        if blocker:
-            return fail(f"批次 {batch} 里有文件被 {blocker['tool']} 锁定,撤销已拒绝",
-                        "等对方 unlock 或锁过期自动释放后再 undo;"
-                        "用户本人确认无风险可先 awm unlock --force 再撤销。")
-    for m in reversed(moves):
-        # 文件可能已被手动移动/改名并 sync,优先用索引里的当前路径
-        cur = con.execute("SELECT path, sensitive FROM files WHERE id=?", (m["file_id"],)).fetchone()
-        src = (root / cur["path"]) if cur else Path(m["to_path"])
-        dst = Path(m["from_path"])
-        if not is_within(src, root) or (src.is_symlink() and not is_bundle(src)):
-            print("[撤销] 跳过路径不安全的记录(不在工作区内或是符号链接)")
-            continue
-        mode = m["mode"] if "mode" in m.keys() else "move"
-        if src.exists() and mode == "copy":
-            # 复制导入的撤销=删工作区副本,原文件不动;应用包副本是目录
-            if src.is_dir() and not src.is_symlink():
-                shutil.rmtree(src)
-            else:
-                src.unlink()
-            if cur and cur["sensitive"]:
-                print("[撤销] 1 个敏感文件副本已删除(原文件未动,不显示名称/路径)")
-            else:
-                print(f"[撤销] 删除导入副本 {src.name}(原文件未动)")
-        elif src.exists():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst = unique_dest(dst)
-            shutil.move(str(src), str(dst))
-            if cur and cur["sensitive"]:
-                print("[撤销] 1 个敏感文件已回到原处(不显示名称/路径)")
-            else:
-                print(f"[撤销] {src.name} -> {dst}")
-        con.execute("DELETE FROM locks WHERE file_id=?", (m["file_id"],))
-        con.execute("DELETE FROM archive_entries WHERE file_id=?", (m["file_id"],))
-        if not (cur and cur["sensitive"]):
-            record_change(con, root, "undo", m["file_id"], src.name, "", "",
-                          f"批次 {batch} 已撤销")
-        con.execute("DELETE FROM files WHERE id=?", (m["file_id"],))
-    con.execute("UPDATE moves SET undone=1 WHERE batch=?", (batch,))
-    con.commit()
-    print(f"已撤销批次 {batch},共 {len(moves)} 个文件回到原处")
-    return 0
 
 
 def status_data(root: Path, con):
@@ -5262,7 +5403,9 @@ def cmd_status(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
-    data = status_data(root, connect(root))
+    with connect(root) as con:
+        data = status_data(root, con)
+
     if getattr(args, "json", False):
         return emit_json(data)
     print(f"工作区:{data['workspace']}")
@@ -5459,7 +5602,9 @@ def cmd_doctor(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
-    data = doctor_data(root, connect(root))
+    with connect(root) as con:
+        data = doctor_data(root, con)
+
     if getattr(args, "json", False):
         emit_json(data)
     else:
@@ -5538,7 +5683,8 @@ def feedback_diagnostics(root=None) -> dict:
         try:
             root = Path(root).expanduser()
             if db_path(root).is_file():
-                data = doctor_data(root.resolve(), connect(root.resolve()))
+                with connect(root.resolve()) as con:
+                    data = doctor_data(root.resolve(), con)
                 diag["doctor_summary"] = data["summary"]
                 # 只给检查名+状态,detail 含路径/文件名,一律不带
                 diag["doctor_checks"] = [
@@ -5727,65 +5873,65 @@ def cmd_version(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
-    con = connect(root)
-    parent = find_file(con, args.parent)
-    if parent is None:
-        return fail(f"父版本文件不存在或为敏感文件:{args.parent}",
-                    "用 search 查父版本的文件ID;敏感工作区文件不参与版本血缘。")
-    _pb = lock_blocker(con, parent["id"], args.tool or "user")
-    if _pb:
-        return fail(f"父版本文件被 {_pb['tool']} 锁定,登记版本已拒绝",
-                    "等对方 unlock 或锁过期后再登记。")
-    if args.path:
-        src = Path(args.path).expanduser().resolve()
-        if not src.is_file():
-            return fail(f"新版本文件不存在:{src}", "检查路径;或用 --file 登记已索引文件。")
-        if is_sensitive(src):
-            return fail("疑似敏感文件不登记版本", "敏感文件走 vault-put 进敏感工作区。")
-        dest_dir = (root / parent["path"]).parent
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest = unique_dest(dest_dir / src.name)
-        if args.move:
-            shutil.move(str(src), str(dest))
-        else:
-            shutil.copy2(str(src), str(dest))
-        fid = uuid.uuid4().hex[:12]
-        batch = uuid.uuid4().hex[:8]
-        con.execute(
-            "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,updated,sensitive)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,0)",
-            (fid, dest.name, rel_posix(dest, root), parent["project"],
-             f"版本登记:{args.tool or 'user'}", detect_type(dest), detect_version(dest.name),
-             "已归档", file_hash(dest), dest.stat().st_size, time.time()))
-        con.execute(
-            "INSERT INTO moves(batch,file_id,from_path,to_path,ts,mode) VALUES(?,?,?,?,?,?)",
-            (batch, fid, str(src), str(dest), time.time(), "move" if args.move else "copy"))
-        row = con.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone()
-    else:
-        row = find_file(con, args.file)
-        if row is None:
-            return fail(f"新版本文件不存在或为敏感文件:{args.file}",
-                        "用 search 查文件ID;外部文件用 --path 登记。")
-        if row["id"] == parent["id"]:
-            return fail("文件不能是自己的父版本", "父版本选上一个版本的文件ID。")
-        blocker = lock_blocker(con, row["id"], args.tool or "user")
-        if blocker:
-            return fail(f"文件被 {blocker['tool']} 锁定,登记版本已拒绝",
+    with connect(root) as con:
+        parent = find_file(con, args.parent)
+        if parent is None:
+            return fail(f"父版本文件不存在或为敏感文件:{args.parent}",
+                        "用 search 查父版本的文件ID;敏感工作区文件不参与版本血缘。")
+        _pb = lock_blocker(con, parent["id"], args.tool or "user")
+        if _pb:
+            return fail(f"父版本文件被 {_pb['tool']} 锁定,登记版本已拒绝",
                         "等对方 unlock 或锁过期后再登记。")
-    vno = link_as_version(con, row["id"], parent["id"], source_tool=args.tool or "",
-                          make_final=not args.no_final)
-    con.commit()
-    audit(root, "version", row["name"], args.tool or "user",
-          f"parent={parent['id']} version_no={vno} final={not args.no_final}")
-    data = {"id": row["id"], "name": row["name"], "parent_id": parent["id"],
-            "parent_name": parent["name"], "version_no": vno,
-            "is_final": not args.no_final, "source_tool": args.tool or "",
-            "project": parent["project"]}
-    if getattr(args, "json", False):
-        return emit_json(data)
-    print(f"[新版本] {row['name']}({row['id']}) 基于 {parent['name']}({parent['id']})"
-          f" 登记为 v{vno}" + ("，已标为当前最终版" if not args.no_final else "，未标最终版"))
-    return 0
+        if args.path:
+            src = Path(args.path).expanduser().resolve()
+            if not src.is_file():
+                return fail(f"新版本文件不存在:{src}", "检查路径;或用 --file 登记已索引文件。")
+            if is_sensitive(src):
+                return fail("疑似敏感文件不登记版本", "敏感文件走 vault-put 进敏感工作区。")
+            dest_dir = (root / parent["path"]).parent
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = unique_dest(dest_dir / src.name)
+            if args.move:
+                shutil.move(str(src), str(dest))
+            else:
+                shutil.copy2(str(src), str(dest))
+            fid = uuid.uuid4().hex[:12]
+            batch = uuid.uuid4().hex[:8]
+            con.execute(
+                "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,updated,sensitive)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,0)",
+                (fid, dest.name, rel_posix(dest, root), parent["project"],
+                 f"版本登记:{args.tool or 'user'}", detect_type(dest), detect_version(dest.name),
+                 "已归档", file_hash(dest), dest.stat().st_size, time.time()))
+            con.execute(
+                "INSERT INTO moves(batch,file_id,from_path,to_path,ts,mode) VALUES(?,?,?,?,?,?)",
+                (batch, fid, str(src), str(dest), time.time(), "move" if args.move else "copy"))
+            row = con.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone()
+        else:
+            row = find_file(con, args.file)
+            if row is None:
+                return fail(f"新版本文件不存在或为敏感文件:{args.file}",
+                            "用 search 查文件ID;外部文件用 --path 登记。")
+            if row["id"] == parent["id"]:
+                return fail("文件不能是自己的父版本", "父版本选上一个版本的文件ID。")
+            blocker = lock_blocker(con, row["id"], args.tool or "user")
+            if blocker:
+                return fail(f"文件被 {blocker['tool']} 锁定,登记版本已拒绝",
+                            "等对方 unlock 或锁过期后再登记。")
+        vno = link_as_version(con, row["id"], parent["id"], source_tool=args.tool or "",
+                              make_final=not args.no_final)
+        con.commit()
+        audit(root, "version", row["name"], args.tool or "user",
+              f"parent={parent['id']} version_no={vno} final={not args.no_final}")
+        data = {"id": row["id"], "name": row["name"], "parent_id": parent["id"],
+                "parent_name": parent["name"], "version_no": vno,
+                "is_final": not args.no_final, "source_tool": args.tool or "",
+                "project": parent["project"]}
+        if getattr(args, "json", False):
+            return emit_json(data)
+        print(f"[新版本] {row['name']}({row['id']}) 基于 {parent['name']}({parent['id']})"
+              f" 登记为 v{vno}" + ("，已标为当前最终版" if not args.no_final else "，未标最终版"))
+        return 0
 
 
 def history_data(con, ref: str):
@@ -5810,7 +5956,8 @@ def cmd_history(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
-    data = history_data(connect(root), args.file)
+    with connect(root) as con:
+        data = history_data(con, args.file)
     if data is None:
         return fail(f"文件不存在或为敏感文件:{args.file}", "用 search 查文件ID。")
     if getattr(args, "json", False):
@@ -5827,23 +5974,23 @@ def cmd_mark_final(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
-    con = connect(root)
-    row = find_file(con, args.file)
-    if row is None:
-        return fail(f"文件不存在或为敏感文件:{args.file}", "用 search/history 查文件ID。")
-    _mb = lock_blocker(con, row["id"], args.tool or "user")
-    if _mb:
-        return fail(f"文件被 {_mb['tool']} 锁定,标最终版已拒绝",
-                    "等对方 unlock 或锁过期后再标。")
-    set_final(con, row["id"])
-    con.commit()
-    audit(root, "mark-final", row["name"], args.tool or "user", f"version_no={row['version_no']}")
-    if getattr(args, "json", False):
-        return emit_json({"id": row["id"], "name": row["name"],
-                          "version_no": row["version_no"] or 1, "is_final": True})
-    print(f"[最终版] {row['name']}({row['id']}) v{row['version_no'] or 1} 已标为当前最终版,"
-          "同链其他版本取消最终标记")
-    return 0
+    with connect(root) as con:
+        row = find_file(con, args.file)
+        if row is None:
+            return fail(f"文件不存在或为敏感文件:{args.file}", "用 search/history 查文件ID。")
+        _mb = lock_blocker(con, row["id"], args.tool or "user")
+        if _mb:
+            return fail(f"文件被 {_mb['tool']} 锁定,标最终版已拒绝",
+                        "等对方 unlock 或锁过期后再标。")
+        set_final(con, row["id"])
+        con.commit()
+        audit(root, "mark-final", row["name"], args.tool or "user", f"version_no={row['version_no']}")
+        if getattr(args, "json", False):
+            return emit_json({"id": row["id"], "name": row["name"],
+                              "version_no": row["version_no"] or 1, "is_final": True})
+        print(f"[最终版] {row['name']}({row['id']}) v{row['version_no'] or 1} 已标为当前最终版,"
+              "同链其他版本取消最终标记")
+        return 0
 
 
 # ---------- 多 AI 并发锁命令 ----------
@@ -5851,43 +5998,43 @@ def cmd_lock(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
-    con = connect(root)
-    row = find_file(con, args.file)
-    if row is None:
-        return fail(f"文件不存在或为敏感文件:{args.file}",
-                    "用 search 查文件ID;敏感工作区文件不加锁也不暴露。")
-    ok, info = acquire_lock(con, row["id"], args.tool, args.minutes, args.note)
-    if not ok:
-        audit(root, "lock", row["name"], args.tool, "rejected-locked-by-other")
-        return fail(info, "换个文件干活,或等锁过期;不要强行覆盖其他工具正在改的文件。")
-    audit(root, "lock", row["name"], args.tool, f"minutes={args.minutes}")
-    data = {"id": row["id"], "name": row["name"], "tool": args.tool,
-            "expires": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(info["expires"])),
-            "renewed": info["renewed"]}
-    if getattr(args, "json", False):
-        return emit_json(data)
-    print(f"[已锁定] {row['name']}({row['id']}) 持有工具={args.tool},"
-          f"{data['expires']} 过期自动释放" + ("(续期)" if info["renewed"] else ""))
-    return 0
+    with connect(root) as con:
+        row = find_file(con, args.file)
+        if row is None:
+            return fail(f"文件不存在或为敏感文件:{args.file}",
+                        "用 search 查文件ID;敏感工作区文件不加锁也不暴露。")
+        ok, info = acquire_lock(con, row["id"], args.tool, args.minutes, args.note)
+        if not ok:
+            audit(root, "lock", row["name"], args.tool, "rejected-locked-by-other")
+            return fail(info, "换个文件干活,或等锁过期;不要强行覆盖其他工具正在改的文件。")
+        audit(root, "lock", row["name"], args.tool, f"minutes={args.minutes}")
+        data = {"id": row["id"], "name": row["name"], "tool": args.tool,
+                "expires": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(info["expires"])),
+                "renewed": info["renewed"]}
+        if getattr(args, "json", False):
+            return emit_json(data)
+        print(f"[已锁定] {row['name']}({row['id']}) 持有工具={args.tool},"
+              f"{data['expires']} 过期自动释放" + ("(续期)" if info["renewed"] else ""))
+        return 0
 
 
 def cmd_unlock(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
-    con = connect(root)
-    row = find_file(con, args.file)
-    if row is None:
-        return fail(f"文件不存在或为敏感文件:{args.file}", "用 search 查文件ID。")
-    ok, msg = release_lock(con, row["id"], args.tool, force=args.force)
-    if not ok:
-        return fail(msg, "只有锁的持有工具能解锁;用户本人确认后可 --force。")
-    audit(root, "unlock", row["name"], args.tool or "user",
-          "force" if args.force else "ok")
-    if getattr(args, "json", False):
-        return emit_json({"id": row["id"], "name": row["name"], "unlocked": True})
-    print(f"[解锁] {row['name']}({row['id']}):{msg}")
-    return 0
+    with connect(root) as con:
+        row = find_file(con, args.file)
+        if row is None:
+            return fail(f"文件不存在或为敏感文件:{args.file}", "用 search 查文件ID。")
+        ok, msg = release_lock(con, row["id"], args.tool, force=args.force)
+        if not ok:
+            return fail(msg, "只有锁的持有工具能解锁;用户本人确认后可 --force。")
+        audit(root, "unlock", row["name"], args.tool or "user",
+              "force" if args.force else "ok")
+        if getattr(args, "json", False):
+            return emit_json({"id": row["id"], "name": row["name"], "unlocked": True})
+        print(f"[解锁] {row['name']}({row['id']}):{msg}")
+        return 0
 
 
 def locks_data(con):
@@ -5912,7 +6059,9 @@ def cmd_locks(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
-    data = locks_data(connect(root))
+    with connect(root) as con:
+        data = locks_data(con)
+
     if getattr(args, "json", False):
         return emit_json(data)
     if not data["locks"]:
@@ -5930,7 +6079,7 @@ def _bundle_stats(p: Path):
     total, count = 0, 0
     for dirpath, dirnames, filenames in os.walk(p, followlinks=False):
         dirnames[:] = [d for d in dirnames
-                       if not (Path(dirpath) / d).is_symlink()]
+                       if not is_link_path(Path(dirpath) / d)]
         for name in filenames:
             count += 1
             try:
@@ -5952,7 +6101,7 @@ def _scan_import_tree(src_dir: Path):
         kept_dirs = []
         for name in sorted(dirnames):
             p = base / name
-            if name.startswith(".") or p.is_symlink() or name in (SENSITIVE_DIR, ".index"):
+            if name.startswith(".") or is_link_path(p) or name in (SENSITIVE_DIR, ".index"):
                 continue
             rel = p.relative_to(src_dir)
             if is_bundle(p):
@@ -5970,7 +6119,7 @@ def _scan_import_tree(src_dir: Path):
             if name.startswith("."):
                 continue
             p = base / name
-            if p.is_symlink() or not p.is_file():
+            if is_link_path(p) or not p.is_file():
                 continue
             rel = p.relative_to(src_dir)
             entries.append({"path": p, "rel": rel, "size": p.stat().st_size,
@@ -5989,76 +6138,76 @@ def import_scan_data(root: Path, src_dir: Path):
                 "source": str(src_dir), "total_files": 0, "total_bytes": 0,
                 "project_candidates": [], "sensitive_count": 0,
                 "installer_count": 0, "duplicate_count": 0, "duplicate_bytes": 0}
-    con = connect(root)
-    entries = _scan_import_tree(src_dir)
-    # 重复:扫描内同内容 + 与索引已有文件同内容(只对同大小候选算哈希,省 IO);
-    # 目录包不展开、不哈希内部文件,因此不参与重复判定。
-    by_size = {}
-    for e in entries:
-        if not e["sensitive"] and not e.get("bundle"):
-            by_size.setdefault(e["size"], []).append(e)
-    index_hashes = {r["hash"] for r in con.execute(
-        "SELECT hash FROM files WHERE hash!='' AND sensitive=0 AND status!='丢失'")}
-    index_sizes = {r["size"] for r in con.execute(
-        "SELECT DISTINCT size FROM files WHERE sensitive=0 AND status!='丢失'")}
-    seen_hash, dup_count, dup_bytes = set(), 0, 0
-    for size, group in by_size.items():
-        if len(group) < 2 and size not in index_sizes:
-            continue
-        for e in group:
-            h = file_hash(e["path"])
-            e["hash"] = h
-            if h in seen_hash or h in index_hashes:
-                e["duplicate"] = True
-                dup_count += 1
-                dup_bytes += e["size"]
+    with connect(root) as con:
+        entries = _scan_import_tree(src_dir)
+        # 重复:扫描内同内容 + 与索引已有文件同内容(只对同大小候选算哈希,省 IO);
+        # 目录包不展开、不哈希内部文件,因此不参与重复判定。
+        by_size = {}
+        for e in entries:
+            if not e["sensitive"] and not e.get("bundle"):
+                by_size.setdefault(e["size"], []).append(e)
+        index_hashes = {r["hash"] for r in con.execute(
+            "SELECT hash FROM files WHERE hash!='' AND sensitive=0 AND status!='丢失'")}
+        index_sizes = {r["size"] for r in con.execute(
+            "SELECT DISTINCT size FROM files WHERE sensitive=0 AND status!='丢失'")}
+        seen_hash, dup_count, dup_bytes = set(), 0, 0
+        for size, group in by_size.items():
+            if len(group) < 2 and size not in index_sizes:
+                continue
+            for e in group:
+                h = file_hash(e["path"])
+                e["hash"] = h
+                if h in seen_hash or h in index_hashes:
+                    e["duplicate"] = True
+                    dup_count += 1
+                    dup_bytes += e["size"]
+                else:
+                    seen_hash.add(h)
+        candidates = {}
+        for e in entries:
+            if e.get("bundle") and not e["top"]:
+                key = "(软件安装包/备份)"
             else:
-                seen_hash.add(h)
-    candidates = {}
-    for e in entries:
-        if e.get("bundle") and not e["top"]:
-            key = "(软件安装包/备份)"
-        else:
-            key = e["top"] or "(散文件)"
-        c = candidates.setdefault(key, {"name": key, "files": 0, "bytes": 0,
-                                        "sensitive": 0, "duplicates": 0,
-                                        "bundles": 0, "bundle_internal_files": 0,
-                                        "sample_files": []})
-        # 给用户看的示例文件名(敏感永不列名,最多 5 个)
-        if not e["sensitive"] and len(c["sample_files"]) < 5:
-            c["sample_files"].append(str(e["rel"]))
-        c["files"] += 1
-        c["bytes"] += e["size"]
-        c["sensitive"] += 1 if e["sensitive"] else 0
-        c["duplicates"] += 1 if e.get("duplicate") else 0
-        c["bundles"] += 1 if e.get("bundle") else 0
-        c["bundle_internal_files"] += e.get("internal_files", 0)
-    existing = {p["name"] for p in load_projects(con)}
-    cand_list = sorted(candidates.values(), key=lambda c: -c["files"])
-    for c in cand_list:
-        c["exists_in_workspace"] = c["name"] in existing
-        if c["name"] == "(软件安装包/备份)" or (
-                c["bundles"] and c["bundles"] == c["files"]):
-            c["suggested_action"] = "进软件安装包/备份区(应用包整包)"
-        elif c["exists_in_workspace"]:
-            c["suggested_action"] = "并入已有项目"
-        elif c["name"] == "(散文件)":
-            c["suggested_action"] = "按归属判断/待归类"
-        else:
-            c["suggested_action"] = "新建项目导入"
-    return {
-        "source": str(src_dir), "total_files": len(entries),
-        "total_entries": len(entries),
-        "total_bytes": sum(e["size"] for e in entries),
-        "project_candidates": cand_list,
-        "sensitive_count": sum(1 for e in entries if e["sensitive"]),
-        "installer_count": sum(1 for e in entries if e["installer"]),
-        "bundle_count": sum(1 for e in entries if e.get("bundle")),
-        "bundle_internal_files": sum(e.get("internal_files", 0) for e in entries),
-        "duplicate_count": dup_count, "duplicate_bytes": dup_bytes,
-        "note": "只扫描未移动;应用包按单个条目统计不展开,包内不计敏感;"
-                "敏感文件只计数不读内容,导入时进敏感工作区内区",
-    }
+                key = e["top"] or "(散文件)"
+            c = candidates.setdefault(key, {"name": key, "files": 0, "bytes": 0,
+                                            "sensitive": 0, "duplicates": 0,
+                                            "bundles": 0, "bundle_internal_files": 0,
+                                            "sample_files": []})
+            # 给用户看的示例文件名(敏感永不列名,最多 5 个)
+            if not e["sensitive"] and len(c["sample_files"]) < 5:
+                c["sample_files"].append(str(e["rel"]))
+            c["files"] += 1
+            c["bytes"] += e["size"]
+            c["sensitive"] += 1 if e["sensitive"] else 0
+            c["duplicates"] += 1 if e.get("duplicate") else 0
+            c["bundles"] += 1 if e.get("bundle") else 0
+            c["bundle_internal_files"] += e.get("internal_files", 0)
+        existing = {p["name"] for p in load_projects(con)}
+        cand_list = sorted(candidates.values(), key=lambda c: -c["files"])
+        for c in cand_list:
+            c["exists_in_workspace"] = c["name"] in existing
+            if c["name"] == "(软件安装包/备份)" or (
+                    c["bundles"] and c["bundles"] == c["files"]):
+                c["suggested_action"] = "进软件安装包/备份区(应用包整包)"
+            elif c["exists_in_workspace"]:
+                c["suggested_action"] = "并入已有项目"
+            elif c["name"] == "(散文件)":
+                c["suggested_action"] = "按归属判断/待归类"
+            else:
+                c["suggested_action"] = "新建项目导入"
+        return {
+            "source": str(src_dir), "total_files": len(entries),
+            "total_entries": len(entries),
+            "total_bytes": sum(e["size"] for e in entries),
+            "project_candidates": cand_list,
+            "sensitive_count": sum(1 for e in entries if e["sensitive"]),
+            "installer_count": sum(1 for e in entries if e["installer"]),
+            "bundle_count": sum(1 for e in entries if e.get("bundle")),
+            "bundle_internal_files": sum(e.get("internal_files", 0) for e in entries),
+            "duplicate_count": dup_count, "duplicate_bytes": dup_bytes,
+            "note": "只扫描未移动;应用包按单个条目统计不展开,包内不计敏感;"
+                    "敏感文件只计数不读内容,导入时进敏感工作区内区",
+        }
 
 def cmd_import_scan(args):
     root = require_workspace(args.root)
@@ -6104,116 +6253,116 @@ def cmd_import_apply(args):
         return fail("导入源与统一工作区重叠,拒绝",
                     "不能把工作区、保险箱或工作区的上级目录当导入源;"
                     "选工作区之外的旧文件目录。", code=2)
-    con = connect(root)
-    entries = _scan_import_tree(src_dir)
-    # 顶层目录自动建项目(已存在则并入)
-    existing = {p["name"] for p in load_projects(con)}
-    project_tops = {e["top"] for e in entries if e["top"]
-                    and not e.get("bundle") and not e["installer"]
-                    and not e["sensitive"]}
-    for top in sorted(project_tops):
-        if top not in existing:
-            _pd = safe_project_dir(root, top)
-            if _pd is None:
+    with connect(root) as con:
+        entries = _scan_import_tree(src_dir)
+        # 顶层目录自动建项目(已存在则并入)
+        existing = {p["name"] for p in load_projects(con)}
+        project_tops = {e["top"] for e in entries if e["top"]
+                        and not e.get("bundle") and not e["installer"]
+                        and not e["sensitive"]}
+        for top in sorted(project_tops):
+            if top not in existing:
+                _pd = safe_project_dir(root, top)
+                if _pd is None:
+                    continue
+                for sub in PROJECT_SUBDIRS:
+                    (_pd / sub).mkdir(parents=True, exist_ok=True)
+                con.execute(
+                    "INSERT OR REPLACE INTO projects(id,name,aliases,keywords,created)"
+                    " VALUES(?,?,?,?,?)",
+                    (uuid.uuid4().hex[:12], top, "[]", "[]", time.time()))
+                if not getattr(args, "json", False):
+                    print(f"[新建项目] {top}(导入顶层目录)")
+        projects = load_projects(con)
+        batch = uuid.uuid4().hex[:8]
+        counts = {}
+        for e in entries:
+            p, rel = e["path"], e["rel"]
+            size = e["size"]
+            h = "" if e["sensitive"] or e.get("bundle") else file_hash(p)
+            canonical = None
+            if h:
+                canonical = con.execute(
+                    "SELECT * FROM files WHERE hash=? AND status NOT IN ('丢失','重复')"
+                    " ORDER BY updated LIMIT 1", (h,)).fetchone()
+            if canonical is not None and lock_blocker(con, canonical["id"], "user"):
+                counts["跳过-锁定"] = counts.get("跳过-锁定", 0) + 1
                 continue
-            for sub in PROJECT_SUBDIRS:
-                (_pd / sub).mkdir(parents=True, exist_ok=True)
-            con.execute(
-                "INSERT OR REPLACE INTO projects(id,name,aliases,keywords,created)"
-                " VALUES(?,?,?,?,?)",
-                (uuid.uuid4().hex[:12], top, "[]", "[]", time.time()))
-            if not getattr(args, "json", False):
-                print(f"[新建项目] {top}(导入顶层目录)")
-    projects = load_projects(con)
-    batch = uuid.uuid4().hex[:8]
-    counts = {}
-    for e in entries:
-        p, rel = e["path"], e["rel"]
-        size = e["size"]
-        h = "" if e["sensitive"] or e.get("bundle") else file_hash(p)
-        canonical = None
-        if h:
-            canonical = con.execute(
-                "SELECT * FROM files WHERE hash=? AND status NOT IN ('丢失','重复')"
-                " ORDER BY updated LIMIT 1", (h,)).fetchone()
-        if canonical is not None and lock_blocker(con, canonical["id"], "user"):
-            counts["跳过-锁定"] = counts.get("跳过-锁定", 0) + 1
-            continue
-        vault_zone = ""
-        if e["sensitive"]:
-            dest_dir = ensure_vault(root) / VAULT_INNER
-            dest = unique_dest(dest_dir / p.name)
-            project, status, category, vault_zone = "", "敏感", "敏感", VAULT_INNER
-        elif canonical is not None:
-            dest = unique_dest(root / "重复文件" / p.name)
-            project, status, category = canonical["project"], "重复", "重复"
-        elif e["installer"]:
-            dest = unique_dest(root / "软件安装包" / p.name)
-            project, status, category = ("软件安装包", "已归类",
-                                         "应用包" if e.get("bundle") else "安装包")
-        elif e["top"]:
-            project = e["top"]
-            _pd = safe_project_dir(root, project)
-            dest = unique_dest((_pd / "下载归档" / Path(*rel.parts[1:]))
-                               if _pd else (root / "待归类" / p.name))
-            status, category = "已归档", "归档"
-        else:
-            scores = sorted(((score_project(p, proj), proj["name"]) for proj in projects),
-                            reverse=True)
-            top_score, top_name = scores[0] if scores else (0, "")
-            second = scores[1][0] if len(scores) > 1 else 0
-            if top_score > 0 and top_score > second:
-                project = top_name
+            vault_zone = ""
+            if e["sensitive"]:
+                dest_dir = ensure_vault(root) / VAULT_INNER
+                dest = unique_dest(dest_dir / p.name)
+                project, status, category, vault_zone = "", "敏感", "敏感", VAULT_INNER
+            elif canonical is not None:
+                dest = unique_dest(root / "重复文件" / p.name)
+                project, status, category = canonical["project"], "重复", "重复"
+            elif e["installer"]:
+                dest = unique_dest(root / "软件安装包" / p.name)
+                project, status, category = ("软件安装包", "已归类",
+                                             "应用包" if e.get("bundle") else "安装包")
+            elif e["top"]:
+                project = e["top"]
                 _pd = safe_project_dir(root, project)
-                dest = unique_dest((_pd / "下载归档" / p.name)
+                dest = unique_dest((_pd / "下载归档" / Path(*rel.parts[1:]))
                                    if _pd else (root / "待归类" / p.name))
                 status, category = "已归档", "归档"
             else:
-                dest = unique_dest(root / "待归类" / p.name)
-                project, status, category = "", "待归类", "待归类"
-        if not is_within(dest.parent, root) or dest_is_protected(root, dest.parent) \
-                and not e["sensitive"]:
-            counts["跳过-不安全路径"] = counts.get("跳过-不安全路径", 0) + 1
-            continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if args.mode == "move":
-            shutil.move(str(p), str(dest))
-        elif e.get("bundle"):
-            shutil.copytree(str(p), str(dest), symlinks=True)
-        else:
-            shutil.copy2(str(p), str(dest))
-        if e["sensitive"]:
-            try:
-                restrict_path(dest)
-            except OSError:
-                pass
-        fid = uuid.uuid4().hex[:12]
-        con.execute(
-            "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,"
-            "updated,sensitive,vault_zone) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (fid, dest.name, rel_posix(dest, root), project,
-             f"首次导入:{src_dir}", detect_type(dest), detect_version(dest.name),
-             status, h, size, time.time(), 1 if e["sensitive"] else 0, vault_zone))
-        con.execute(
-            "INSERT INTO moves(batch,file_id,from_path,to_path,ts,mode) VALUES(?,?,?,?,?,?)",
-            (batch, fid, str(p), str(dest), time.time(), args.mode))
-        if category == "归档" and project:
-            linked = auto_link_version(con, fid, dest.name, project, "import")
-            if linked:
-                category = "新版本"
-        counts[category] = counts.get(category, 0) + 1
-    con.commit()
-    audit(root, "import-apply", str(src_dir), "user",
-          f"mode={args.mode} files={len(entries)} batch={batch}")
-    data = {"batch": batch, "mode": args.mode, "total": len(entries), "counts": counts}
-    if getattr(args, "json", False):
-        return emit_json(data)
-    summary = ", ".join(f"{k} {v} 个" for k, v in counts.items())
-    print(f"导入完成({'复制,原文件未动' if args.mode == 'copy' else '移动'}):{summary}。"
-          f"批次={batch}(可用 undo 撤销)")
-    if counts.get("敏感"):
-        print(f"[敏感] {counts['敏感']} 个敏感文件已进敏感工作区内区(不显示名称/路径)")
-    return 0
+                scores = sorted(((score_project(p, proj), proj["name"]) for proj in projects),
+                                reverse=True)
+                top_score, top_name = scores[0] if scores else (0, "")
+                second = scores[1][0] if len(scores) > 1 else 0
+                if top_score > 0 and top_score > second:
+                    project = top_name
+                    _pd = safe_project_dir(root, project)
+                    dest = unique_dest((_pd / "下载归档" / p.name)
+                                       if _pd else (root / "待归类" / p.name))
+                    status, category = "已归档", "归档"
+                else:
+                    dest = unique_dest(root / "待归类" / p.name)
+                    project, status, category = "", "待归类", "待归类"
+            if not is_within(dest.parent, root) or dest_is_protected(root, dest.parent) \
+                    and not e["sensitive"]:
+                counts["跳过-不安全路径"] = counts.get("跳过-不安全路径", 0) + 1
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if args.mode == "move":
+                shutil.move(str(p), str(dest))
+            elif e.get("bundle"):
+                shutil.copytree(str(p), str(dest), symlinks=True)
+            else:
+                shutil.copy2(str(p), str(dest))
+            if e["sensitive"]:
+                try:
+                    restrict_path(dest)
+                except OSError:
+                    pass
+            fid = uuid.uuid4().hex[:12]
+            con.execute(
+                "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,"
+                "updated,sensitive,vault_zone) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (fid, dest.name, rel_posix(dest, root), project,
+                 f"首次导入:{src_dir}", detect_type(dest), detect_version(dest.name),
+                 status, h, size, time.time(), 1 if e["sensitive"] else 0, vault_zone))
+            con.execute(
+                "INSERT INTO moves(batch,file_id,from_path,to_path,ts,mode) VALUES(?,?,?,?,?,?)",
+                (batch, fid, str(p), str(dest), time.time(), args.mode))
+            if category == "归档" and project:
+                linked = auto_link_version(con, fid, dest.name, project, "import")
+                if linked:
+                    category = "新版本"
+            counts[category] = counts.get(category, 0) + 1
+        con.commit()
+        audit(root, "import-apply", str(src_dir), "user",
+              f"mode={args.mode} files={len(entries)} batch={batch}")
+        data = {"batch": batch, "mode": args.mode, "total": len(entries), "counts": counts}
+        if getattr(args, "json", False):
+            return emit_json(data)
+        summary = ", ".join(f"{k} {v} 个" for k, v in counts.items())
+        print(f"导入完成({'复制,原文件未动' if args.mode == 'copy' else '移动'}):{summary}。"
+              f"批次={batch}(可用 undo 撤销)")
+        if counts.get("敏感"):
+            print(f"[敏感] {counts['敏感']} 个敏感文件已进敏感工作区内区(不显示名称/路径)")
+        return 0
 
 
 HELP_GROUPS = """命令分组:

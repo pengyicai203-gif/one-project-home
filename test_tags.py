@@ -122,7 +122,7 @@ class TagsTest(unittest.TestCase):
                 f"http://127.0.0.1:{port}/?token=t", timeout=5).read().decode()
             self.assertIn("标签与收藏", page)
         finally:
-            server.shutdown()
+            server.shutdown(); server.server_close()
 
 
 if __name__ == "__main__":

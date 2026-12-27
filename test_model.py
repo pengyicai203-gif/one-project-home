@@ -182,7 +182,7 @@ def main():
         assert out["moved"] == [] and "不可用" in out["degraded"], out
         out = json.loads(run("search", root, "--keyword", "unknown", "--semantic", "--json"))
         assert out["semantic"] is False and out["count"] >= 1, out  # 降级关键词仍有结果
-    server.shutdown()
+    server.shutdown(); server.server_close()
     print("test_model.py 全部通过:默认关降级/分类移动/低置信不移/不可用降级/摘要存索引/语义搜索/转写摘要标签可搜/敏感不送模型")
 
 

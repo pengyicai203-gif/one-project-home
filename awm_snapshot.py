@@ -37,16 +37,16 @@ def _store(root) -> Path:
 
 
 def _project(root, project):
-    con = awm.connect(Path(root))
-    proj = next((p for p in awm.load_projects(con)
-                 if p["name"] == project or project in p["aliases"]), None)
-    if proj is None:
-        raise ValueError(f"项目不存在: {project}(先 list_projects 看清单)")
-    name = proj["name"]
-    proj_dir = awm.safe_project_dir(Path(root), name)
-    if proj_dir is None or not proj_dir.is_dir():
-        proj_dir = Path(root) / "projects" / name
-    return name, proj_dir
+    with awm.connect(Path(root)) as con:
+        proj = next((p for p in awm.load_projects(con)
+                     if p["name"] == project or project in p["aliases"]), None)
+        if proj is None:
+            raise ValueError(f"项目不存在: {project}(先 list_projects 看清单)")
+        name = proj["name"]
+        proj_dir = awm.safe_project_dir(Path(root), name)
+        if proj_dir is None or not proj_dir.is_dir():
+            proj_dir = Path(root) / "projects" / name
+        return name, proj_dir
 
 
 def _scan(proj_dir: Path):
@@ -59,7 +59,7 @@ def _scan(proj_dir: Path):
             if fn == ".DS_Store":
                 continue
             p = Path(dirpath) / fn
-            if p.is_symlink():
+            if awm.is_link_path(p):
                 skipped_links += 1
                 continue
             if awm.is_sensitive(p):
@@ -240,14 +240,14 @@ def snapshot_rollback_data(root, project, snap_id, confirm=False):
     moved_extra = restored = 0
     for rel in diff["added_since_snapshot"]:
         src = proj_dir / rel
-        if src.is_file() and not src.is_symlink():
+        if src.is_file() and not awm.is_link_path(src):
             dest = trash_dir / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), str(dest))
             moved_extra += 1
     for rel, meta in m["files"].items():
         dest = proj_dir / rel
-        if dest.is_file() and not dest.is_symlink() \
+        if dest.is_file() and not awm.is_link_path(dest) \
                 and awm.file_hash(dest) == meta["hash"]:
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -308,8 +308,8 @@ def snapshot_auto_run_data(root, force=False):
                 "note": "自动快照未启用,先 snapshot-auto-config --enable。"}
     names = cfg["projects"]
     if not names:
-        con = awm.connect(root)
-        names = [p["name"] for p in awm.load_projects(con)]
+        with awm.connect(root) as con:
+            names = [p["name"] for p in awm.load_projects(con)]
     results = []
     for name in names:
         mans = _manifests(root, name)

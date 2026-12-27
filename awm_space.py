@@ -64,13 +64,13 @@ def _dir_size(path: Path, max_files=DEFAULT_MAX_FILES):
     truncated = False
     for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
         dirnames[:] = [d for d in dirnames
-                       if not (Path(dirpath) / d).is_symlink()]
+                       if not awm.is_link_path(Path(dirpath) / d)]
         for name in filenames:
             if count >= max_files:
                 truncated = True
                 return total, count, truncated
             p = Path(dirpath) / name
-            if p.is_symlink():
+            if awm.is_link_path(p):
                 continue
             try:
                 total += p.stat().st_size
@@ -90,7 +90,7 @@ def _scan_files(roots, root, max_files, max_depth):
     index_dir = root / ".index"
     for base in roots:
         base = Path(base).expanduser()
-        if not base.is_dir() or base.is_symlink():
+        if not base.is_dir() or awm.is_link_path(base):
             continue
         base_depth = len(base.parts)
         for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
@@ -98,7 +98,7 @@ def _scan_files(roots, root, max_files, max_depth):
             keep = []
             for d in dirnames:
                 p = Path(dirpath) / d
-                if p.is_symlink():
+                if awm.is_link_path(p):
                     continue
                 if p.resolve() in (vault.resolve(), index_dir.resolve()):
                     continue
@@ -113,7 +113,7 @@ def _scan_files(roots, root, max_files, max_depth):
                     truncated = True
                     break
                 p = Path(dirpath) / name
-                if p.is_symlink():
+                if awm.is_link_path(p):
                     continue
                 if awm.is_sensitive(p):
                     skipped_sensitive += 1
@@ -138,7 +138,7 @@ def _project_usage(root):
     projects_dir = root / "projects"
     if projects_dir.is_dir():
         for p in sorted(projects_dir.iterdir(), key=lambda x: x.name.lower()):
-            if not p.is_dir() or p.is_symlink():
+            if not p.is_dir() or awm.is_link_path(p):
                 continue
             size, count, trunc = _dir_size(p)
             rows.append({"name": p.name, "path": str(p), "size": size,
@@ -148,7 +148,7 @@ def _project_usage(root):
     for name in ("待归类", "shared", "软件安装包", "重复文件", "个人文件",
                  "Personal Files"):
         p = root / name
-        if p.is_dir() and not p.is_symlink():
+        if p.is_dir() and not awm.is_link_path(p):
             size, count, trunc = _dir_size(p)
             if count:
                 rows.append({"name": name, "path": str(p), "size": size,
@@ -241,7 +241,7 @@ def space_analyze_data(root, extra_paths=None, min_mb=DEFAULT_MIN_MB,
     home_dir = Path(home).expanduser() if home else Path.home()
     for rel, desc, risk in MAC_CACHE_PATHS:
         p = home_dir / rel
-        if not p.is_dir() or p.is_symlink():
+        if not p.is_dir() or awm.is_link_path(p):
             continue
         if str(p.resolve()) in seen:
             continue
@@ -284,7 +284,7 @@ def space_analyze_data(root, extra_paths=None, min_mb=DEFAULT_MIN_MB,
 
 def _trash_block_reason(root: Path, p: Path):
     """移到废纸篓前校验。不合格返回原因,合格返回空串。"""
-    if p.is_symlink():
+    if awm.is_link_path(p):
         return "符号链接不处理"
     if not p.exists():
         return "不存在"

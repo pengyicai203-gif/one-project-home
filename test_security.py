@@ -216,6 +216,7 @@ def main():
         con = awm.connect(root)
         row = con.execute("SELECT * FROM files WHERE name='tool-config.toml'").fetchone()
         assert row is None  # sync 未登记注入配置
+        con.close()
         assert awm.is_blocked_read_path(root, proj / ".env")
         assert not awm.is_blocked_read_name(".env.example")
         print("4 配置模板库 + 5 读取拦截 通过")
