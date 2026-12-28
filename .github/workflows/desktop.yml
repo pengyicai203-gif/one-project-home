@@ -34,6 +34,7 @@ jobs:
         shell: bash
         run: python build-desktop.py
       - name: Package smoke (run packaged app --smoke)
+        timeout-minutes: 5
         shell: bash
         run: |
           WS="$RUNNER_TEMP/oph-smoke-ws"
@@ -43,7 +44,7 @@ jobs:
             BIN="dist-desktop/One Project Home/One Project Home.exe"
           fi
           test -f "$BIN"
-          "$BIN" --workspace "$WS" --smoke
+          timeout 120 "$BIN" --workspace "$WS" --smoke
       - name: Make download package
         shell: bash
         run: |
