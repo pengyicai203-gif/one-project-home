@@ -33,7 +33,8 @@
 
 - [ ] Windows、Edge/Firefox、Orca 实机验证;4B 模型档与 Claude 真实 MCP 调用验证(Cursor 接力已实机验证)
 - [ ] 托盘图标、授权确认弹窗(基础 Web 界面与待归类点选、代填确认已做;grant 授权弹窗未做)
-- [ ] 开机自启/后台服务(监听下载与工具目录),watch 换系统级文件事件
+- [x] 开机自启/后台守护服务(service-* 命令:macOS LaunchAgent/Windows 计划任务/Linux systemd 用户单元,崩溃退避重启/心跳/日志轮转;真一键安装+卸载入口;未发布)
+- [ ] watch 换系统级文件事件、托盘图标
 - [ ] 打包分发:Mac/Windows 安装包、浏览器插件上架、VSIX 发布
 
 ## 社区贡献优先项(最容易上手)

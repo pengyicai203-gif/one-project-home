@@ -13,6 +13,7 @@
 from __future__ import annotations
 import argparse
 import json
+import os
 import secrets
 import signal
 import sys
@@ -1243,16 +1244,24 @@ def serve(root_arg, port=8765, open_browser=True) -> int:
     root = awm.require_workspace(root_arg)
     if root is None:
         return 1
+    # 守护模式:令牌经环境变量传入(AWM_GUI_TOKEN),日志不打印完整令牌,
+    # 可打开地址由 awm service-status 在人类终端输出。
+    env_token = os.environ.get("AWM_GUI_TOKEN", "").strip()
     try:
-        server, token = create_server(root, port)
+        server, token = create_server(root, port, token=env_token or None)
     except OSError as e:
         print(f"图形界面启动失败:端口 {port} 可能被占用({e})")
         print(f"下一步:换端口重试,如 awm gui {root} --port 8766")
         return 1
     url = f"http://127.0.0.1:{server.server_address[1]}/?token={token}"
-    print(f"图形界面已启动(只绑本机 127.0.0.1):{url}", flush=True)
-    print("在浏览器打开上面地址即可;Ctrl-C 停止。不要把带令牌的地址发给别人。",
-          flush=True)
+    if env_token:
+        print(f"图形界面已启动(只绑本机 127.0.0.1,端口 "
+              f"{server.server_address[1]};令牌由守护管理,不打印到日志,"
+              f"运行 awm service-status 看可打开地址)", flush=True)
+    else:
+        print(f"图形界面已启动(只绑本机 127.0.0.1):{url}", flush=True)
+        print("在浏览器打开上面地址即可;Ctrl-C 停止。不要把带令牌的地址发给别人。",
+              flush=True)
     if open_browser:
         webbrowser.open(url)
 

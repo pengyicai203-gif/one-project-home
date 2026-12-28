@@ -67,6 +67,7 @@ I18N_EN = {
     "vault-put/grant/fetch": "Sensitive vault: put files in, grant one file once, fetch with code",
     "audit": "Audit log (no contents, no secret values)",
     "autostart": "Generate login-autostart files (does not install them)",
+    "service-install/status": "Install/inspect the background service (login autostart, auto-filing, optional GUI)",
     "register-source/sources": "Register where a download came from (URL/platform)",
     "correct/correction-rules": "Correct a file's project; the rule is learned for next time",
     "vision/transcribe": "Local vision model / whisper transcription (optional, degrades gracefully)",

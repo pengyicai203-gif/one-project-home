@@ -8,7 +8,7 @@
   python3 build-installer.py --platform all
 
 排除:测试、内部文档、旧 zip、缓存、商店上架素材、付费/评审材料。
-Mac 包只带 .command/install.sh 入口,Windows 包只带 .bat/.ps1 入口,
+Mac 包只带 .command/install.sh/uninstall.sh 入口,Windows 包只带 .bat/.ps1 入口(含卸载),
 各自带平台安装说明;核心 .py 与插件/技能/文档两包一致。
 """
 from __future__ import annotations
@@ -22,7 +22,7 @@ def version() -> str:
     return m.group(1) if m else "0.0.0"
 
 CORE = ["awm", "awm.py", "awm_ext.py", "awm_mcp.py", "awm_tools.py",
-        "awm_personal.py", "awm_macos.py", "awm_space.py", "awm_context.py", "awm_snapshot.py", "awm_tags.py", "gui.py", "README.md", "README.en.md", "LICENSE",
+        "awm_personal.py", "awm_macos.py", "awm_space.py", "awm_context.py", "awm_snapshot.py", "awm_tags.py", "awm_service.py", "gui.py", "README.md", "README.en.md", "LICENSE",
         "CHANGELOG.md", "ROADMAP.md", "SECURITY.md", "PRIVACY.md", "pyproject.toml"]
 DIRS = ["plugins", "skills", "docs", "brand"]
 EXCLUDE_DIRS = {"__pycache__", "dist", "store-assets"}
@@ -30,8 +30,10 @@ EXCLUDE_FILES = {"BUILD.txt", "docs/roadmap-proposal-2026-12-27.md"}
 # 平台专属:安装入口 + 平台说明;对方平台的文件不进包,避免用户点错
 PLATFORM_FILES = {
     "mac": ["installer/双击安装.command", "installer/install.sh",
+            "installer/双击卸载.command", "installer/uninstall.sh",
             "installer/安装说明-macOS.md", "docs/platform-macos.md"],
     "windows": ["installer/install.bat", "installer/install.ps1",
+                "installer/uninstall.bat", "installer/uninstall.ps1",
                 "installer/安装说明-Windows.md", "docs/platform-windows.md"],
 }
 PLATFORM_LABEL = {"mac": "macos", "windows": "windows"}
@@ -53,8 +55,9 @@ def build(platform: str) -> Path:
     out.parent.mkdir(exist_ok=True)
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         for n in CORE:
-            if (root / n).exists():
-                z.write(root / n, f"{top}/{n}")
+            if not (root / n).exists():
+                raise SystemExit(f"缺核心文件:{n}(拒绝打出不完整的包)")
+            z.write(root / n, f"{top}/{n}")
         for d in DIRS:
             for p in sorted((root / d).rglob("*")):
                 if p.is_file() and not skip(p):

@@ -7,6 +7,19 @@
 
 ## 未发布
 
+- 后台守护服务与真一键安装(易用版,未发布):新增 `awm_service.py` 与
+  `service-install/status/start/stop/restart/logs/uninstall` 命令——
+  macOS LaunchAgent(launchctl bootstrap/bootout)、Windows 计划任务
+  (schtasks XML/UTF-16、当前用户免管理员、优先 pythonw 无黑窗)、Linux
+  systemd --user 单元,全部当前用户级;守护本体跑 watch 自动归档+可选
+  图形界面,子进程崩溃指数退避重启,心跳 `.index/service-status.json`、
+  配置 `.index/service.json`、日志 `.index/logs/` 轮转;GUI 令牌持久化
+  `.index/gui-token`(0600)经环境变量传递,不进 JSON/日志。安装脚本
+  真一键:暂存校验切换、升级备份回滚、PATH 配置、桌面快捷入口、询问
+  开启守护(默认是);新增卸载入口,默认保留工作区数据。原 `autostart`
+  生成器保留不变。新增 `test_service.py`。Windows 真机、Mac 真机
+  LaunchAgent 真加载未验证。
+
 - 修 CI#43 Windows test_edge 本体 28/28 全过、仅退出清理临时
   目录 WinError 32 占用:根因之一是测试 with sqlite3.connect()
   只提交不关闭,连接占用 index.db;改 closing 显式关连接,

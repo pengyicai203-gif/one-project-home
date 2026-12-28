@@ -707,9 +707,17 @@ files also teaches correction rules. No tray icon yet.
 
 Provided by `awm_ext.py`:
 
-- **Autostart generators** (`autostart`): produce a macOS LaunchAgent plist
-  (watch/optional gui) and Windows startup bat / scheduled-task XML plus
-  manual install notes. Generation only — nothing is installed for you.
+- **Background service** (`service-install/status/start/stop/restart/logs/
+  uninstall`): really installs login autostart (macOS LaunchAgent /
+  Windows scheduled task / Linux systemd user unit, current user only, no
+  admin). The daemon runs `watch` auto-filing plus an optional GUI,
+  restarts crashed children with exponential backoff, and keeps heartbeat
+  and rotating logs under the workspace `.index/`. The GUI token is stored
+  persistently and passed via environment — never in JSON output or logs.
+  See `docs/service.md`.
+- **Autostart generators** (`autostart`, kept): produce a macOS LaunchAgent
+  plist and Windows startup files plus manual install notes. Generation
+  only — use the service commands above to actually install.
 - **Download source registration** (`register-source`/`sources`): the index
   gains `source_url/source_platform/source_task/source_page_title/source_page_url`;
   a pending-match table lets random-named files carry their source at ingest
@@ -829,8 +837,10 @@ batches to the downloads folder. Samples live in `demo-workspace/` and
 ## Known limits and roadmap
 
 - watch is standard-library polling (watchdog/fsnotify would save power);
-  autostart is a generator (manual install); no tray icon or OS-level file
-  events yet.
+  the background service installs real login autostart (macOS LaunchAgent /
+  Windows scheduled task / Linux systemd user unit); no tray icon or
+  OS-level file events yet. Windows hardware and real Mac LaunchAgent
+  loading still await on-device validation.
 - Random-named media ownership: source registration + correction learning +
   vision/transcription are wired in (above); real model quality varies.
 - Local models validated on real hardware (Qwen3-1.7B classify/summarize,

@@ -63,7 +63,7 @@ python3 plugins/vscode/package-vsix.py               # 打包 VS Code/Cursor 扩
 
 ## 一键安装
 
-双版本发布:Mac 下载 `one-project-home-<版本>-macos.zip` 解压双击 `installer/双击安装.command`;Windows 下载 `one-project-home-<版本>-windows.zip` 解压双击 `installer/install.bat`(或 PowerShell `install.ps1`)。同一核心代码,只装当前用户目录,不需要管理员密码。详见 `docs/platform-macos.md` / `docs/platform-windows.md`(含测试矩阵与 Windows 真机未验证说明)。
+双版本发布:Mac 下载 `one-project-home-<版本>-macos.zip` 解压双击 `installer/双击安装.command`;Windows 下载 `one-project-home-<版本>-windows.zip` 解压双击 `installer/install.bat`(或 PowerShell `install.ps1`)。同一核心代码,只装当前用户目录,不需要管理员密码。安装会配置 PATH、建工作区、跑自检、放桌面快捷入口,并询问是否开启开机自启守护(默认是:登录后自动监听下载目录归档,带图形界面);升级保留上一版备份,失败回滚。卸载用包内 `installer/双击卸载.command` / `uninstall.sh` / `uninstall.bat` / `uninstall.ps1`,默认保留工作区数据。详见 `docs/platform-macos.md` / `docs/platform-windows.md`(含测试矩阵与 Windows 真机未验证说明)与 `docs/service.md`(后台守护)。
 
 ## 让 AI 一次性帮你配置
 
@@ -583,8 +583,13 @@ launchd 定时任务)、**个人文件分类**(桌面/下载/文稿/用户目录
 
 以下功能由 `awm_ext.py` 提供:
 
-- **开机自启生成器** `autostart`:生成 macOS LaunchAgent plist(watch/可选 gui)
-  与 Windows 启动项 bat/计划任务 XML + 手动安装说明,只生成不安装。
+- **后台守护服务** `service-install/status/start/stop/restart/logs/uninstall`:
+  真正安装开机自启(macOS LaunchAgent / Windows 计划任务 / Linux systemd
+  用户单元,全部当前用户级免管理员),守护本体跑 watch 自动归档、可选带
+  图形界面,子进程崩溃指数退避重启,心跳/日志在工作区 `.index/`;图形
+  界面令牌持久保存、经环境变量传递,不进 JSON 与日志。详见 `docs/service.md`。
+- **开机自启生成器** `autostart`(保留):只生成 macOS LaunchAgent plist
+  与 Windows 启动项文件 + 手动安装说明,不安装;想真装用上面的守护命令。
 - **下载来源登记** `register-source`/`sources`:索引加
   `source_url/source_platform/source_task/source_page_title/source_page_url`,
   待匹配表让随机名文件 ingest 时自动带来源并按项目提示归对;浏览器插件
@@ -675,7 +680,7 @@ python3 test_security.py # 安全测试(加密往返/错密码/篡改/本地确�
 
 ## 已知限制与后续计划
 
-- watch 是标准库轮询(后续可换 watchdog/fsnotify 省电);开机自启已做生成器(手动安装),托盘图标/系统级文件事件未做
+- watch 是标准库轮询(后续可换 watchdog/fsnotify 省电);后台守护已真安装开机自启(macOS LaunchAgent/Windows 计划任务/Linux systemd 用户单元),托盘图标/系统级文件事件未做;Windows 真机与 Mac 真机 LaunchAgent 真加载尚待实机验证
 - 随机名媒体文件归属判断:来源登记+纠正学习+视觉/转写已接(见上文),真实模型质量因模型而异
 - 本地小模型已实机验证（Qwen3-1.7B 分类/摘要、Embedding 语义搜索、Qwen3-VL-2B 视觉、faster-whisper 转写）；4B 档未测，效果因机器与模型而异
 - 档案加密已接(cryptography 可选依赖,缺库明确报错);未加密档案仍只是隔离。读取拦截是索引/MCP 层+规则文件,AI 裸文件系统权限可绕过,后续配合工具沙箱强制

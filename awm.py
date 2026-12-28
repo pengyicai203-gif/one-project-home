@@ -7044,6 +7044,13 @@ HELP_GROUPS = """命令分组:
     reject          用户本人拒绝一条代填请求
     audit           查看授权/取用/配置/个人信息/密码交付审计日志(不含内容与字段值)
 
+后台守护(开机自启,当前用户级,不需要管理员密码)
+    service-install 安装守护:登录后自动监听下载目录归档(--with-gui 带图形界面)
+    service-status  看守护状态:装没装/跑没跑/监听哪/界面地址/日志在哪
+    service-start/stop/restart 启动/停止/重启守护
+    service-logs    看守护日志(自动脱敏,不显示令牌)
+    service-uninstall 卸载守护(只删注册与配置,不删工作区数据)
+
 扩展命令(awm_ext)
     autostart       生成开机自启文件(macOS plist/Windows 启动项,只生成不安装)
     register-source/sources 登记/查看下载来源(URL/平台/任务,随机名靠它归对)
@@ -7651,6 +7658,8 @@ def main(argv=None):
 
     import awm_ext
     awm_ext.register(sub)  # 扩展命令(见 awm_ext.py)
+    import awm_service
+    awm_service.register(sub)  # 后台守护命令(见 awm_service.py)
 
     args = ap.parse_args(argv)
     try:
