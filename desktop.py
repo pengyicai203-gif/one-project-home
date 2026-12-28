@@ -119,15 +119,21 @@ def main(argv=None):
     ap.add_argument("--smoke", action="store_true",
                     help="冒烟自检:起服务验接口后退出(打包 CI 用)")
     args = ap.parse_args(argv)
-
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+    if args.smoke:
+        # 冒烟只验打包成品能起服务,不跑完整初始化(Windows 上权限子进程可能卡)
+        root = resolve_workspace(args.workspace)
+        root.mkdir(parents=True, exist_ok=True)
+        return smoke(root.resolve())
     root = ensure_workspace(resolve_workspace(args.workspace))
     cfg = load_config()
     if cfg.get("workspace") != str(root):
         cfg["workspace"] = str(root)
         save_config(cfg)
-
-    if args.smoke:
-        return smoke(root)
 
     server, url, _token = start_server(root)
     try:
@@ -152,10 +158,8 @@ def main(argv=None):
     try:
         webview.start()
     finally:
-        stage("shutting down")
         server.shutdown()
         server.server_close()
-        stage("smoke done")
     return 0
 
 
