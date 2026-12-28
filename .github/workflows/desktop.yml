@@ -44,7 +44,7 @@ jobs:
             BIN="dist-desktop/One Project Home/One Project Home.exe"
           fi
           test -f "$BIN"
-          timeout 120 "$BIN" --workspace "$WS" --smoke
+          timeout 120 "$BIN" --workspace "$WS" --smoke || { echo "--- smoke.log ---"; cat "$WS/smoke.log" 2>/dev/null || echo "no smoke.log"; exit 1; }
       - name: Make download package
         shell: bash
         run: |
