@@ -915,7 +915,7 @@ _REQUEST_LOCK = threading.Lock()
 
 def make_handler(root: Path, token: str):
     class Handler(BaseHTTPRequestHandler):
-        server_version = "AWM-GUI/0.1.5"
+        server_version = "AWM-GUI/0.1.6"
 
         def log_message(self, *args):  # 不刷屏,不记录令牌
             pass

@@ -5,9 +5,9 @@
 每个版本在 GitHub Releases 打标签（如 `v0.1.0`）并附源码包；
 用户可随时下载旧版 Release 回退，工作区文件与索引不被软件绑死。
 
-## 未发布
+## 0.1.6 — 2026-12-28
 
-- 后台守护服务与真一键安装(易用版,未发布):新增 `awm_service.py` 与
+- 后台守护服务与真一键安装(易用版):新增 `awm_service.py` 与
   `service-install/status/start/stop/restart/logs/uninstall` 命令——
   macOS LaunchAgent(launchctl bootstrap/bootout)、Windows 计划任务
   (schtasks XML/UTF-16、当前用户免管理员、优先 pythonw 无黑窗)、Linux
@@ -17,8 +17,9 @@
   `.index/gui-token`(0600)经环境变量传递,不进 JSON/日志。安装脚本
   真一键:暂存校验切换、升级备份回滚、PATH 配置、桌面快捷入口、询问
   开启守护(默认是);新增卸载入口,默认保留工作区数据。原 `autostart`
-  生成器保留不变。新增 `test_service.py`。Windows 真机、Mac 真机
-  LaunchAgent 真加载未验证。
+  生成器保留不变。新增 `test_service.py`。三系统 CI 全绿;Mac 真机验证 27/27(真装 LaunchAgent、自动归档、
+  崩溃重启、停启、卸载保留数据、shell 配置还原)。Windows 物理
+  真机未验证(CI 成品与计划任务逻辑 mock 已验)。
 
 - 修 CI#43 Windows test_edge 本体 28/28 全过、仅退出清理临时
   目录 WinError 32 占用:根因之一是测试 with sqlite3.connect()

@@ -893,29 +893,24 @@ link, never submits** — you open it, check it over, and hit submit yourself.
 
 ## Versions and rollback
 
-Current version: v0.1.5. See `CHANGELOG.md` for the history. Every release is
+Current version: v0.1.6. See `CHANGELOG.md` for the history. Every release is
 tagged on GitHub Releases with a source archive; if a new version misbehaves,
 download an older release and roll back — workspace files are plain files and
 never locked in. Rollback steps are in the CHANGELOG.
 
 ## FAQ
 
-### I use several AI tools and my files are scattered everywhere. What helps?
+**How do I stop Cursor, Codex and Claude Code from scattering project files everywhere?**
+Give each project one workspace folder and point every AI tool at it. One Project Home creates that unified workspace, auto-files downloads and cloud artifacts into the right project, and keeps an index so tools look files up instead of re-scanning your disk.
 
-One project, one home: whichever tool created a project — Cursor, Codex, Claude Code or Muse — every other AI tool works inside the same workspace. Downloads and cloud outputs are auto-filed to their project; uncertain ones go to an inbox, and every move is undoable.
+**How can I save AI tokens / model quota on file management?**
+Filing, indexing, deduplication and search run as deterministic local code with zero model calls. AI tools query the index through the bundled MCP server (22 read-only tools) and get a handful of compact results instead of dumping directory trees into context.
 
-### How does it save tokens?
+**Is it safe to let AI tools access my files?**
+Sensitive files go into a layered vault. The outer zone is shared only with explicit, single-file, time-limited user grants; the inner zone is never exposed to AI — no file names or paths are returned. Passwords never enter model context.
 
-Watching, filing, indexing, deduplication and path bookkeeping run as deterministic local code, never calling a model. Lookups hit the index first and return only a few compact results, so the full index never enters the model context. Your model quota is spent on real work.
+**Does it work on Mac and Windows?**
+Yes. v0.1.6 ships separate macOS and Windows packages, Python 3.9+ standard library only. Physical Windows hardware and Mac external-drive unplug/replug are not yet verified; see release notes.
 
-### Are sensitive files safe?
-
-Sensitive files live in a layered vault; passwords and keys are referenced and shown masked, and real passwords never enter the model context.
-
-### Does it run on Mac and Windows?
-
-Yes — macOS and Windows, Python 3.9+, zero third-party dependencies.
-
-### Is it free and open source?
-
-Yes. One Project Home is free and open source under Apache-2.0.
+**Is One Project Home free and open source?**
+Yes, Apache-2.0. Plain folders and plain file names — your files stay readable in Finder/Explorer without the software.
