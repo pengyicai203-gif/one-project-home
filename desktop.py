@@ -94,7 +94,8 @@ def smoke(root):
         stage("requesting status")
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        assert str(root) in json.dumps(data, ensure_ascii=False), data
+        got = data.get("workspace") or data.get("root") or ""
+        assert Path(got).resolve() == Path(root).resolve(), data
         try:
             print("desktop smoke ok: workspace=%s port=%d" % (root, port),
                   flush=True)
@@ -128,7 +129,16 @@ def main(argv=None):
         # 冒烟只验打包成品能起服务,不跑完整初始化(Windows 上权限子进程可能卡)
         root = resolve_workspace(args.workspace)
         root.mkdir(parents=True, exist_ok=True)
-        return smoke(root.resolve())
+        try:
+            return smoke(root.resolve())
+        except BaseException:
+            import traceback
+            try:
+                with open(root / "smoke.log", "a", encoding="utf-8") as fh:
+                    traceback.print_exc(file=fh)
+            except OSError:
+                pass
+            os._exit(1)
     root = ensure_workspace(resolve_workspace(args.workspace))
     cfg = load_config()
     if cfg.get("workspace") != str(root):

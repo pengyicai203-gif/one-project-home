@@ -18,7 +18,7 @@ HIDDEN = ["awm", "gui", "awm_ext", "awm_service", "awm_mcp", "awm_tools",
 
 def main():
     cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
-           "--windowed", "--onedir", "--name", APP,
+           "--windowed", "--disable-windowed-traceback", "--onedir", "--name", APP,
            "--distpath", str(HERE / "dist-desktop"),
            "--workpath", str(HERE / "build-desktop"),
            "--specpath", str(HERE / "build-desktop"),
