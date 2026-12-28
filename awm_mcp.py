@@ -30,7 +30,7 @@ import awm  # 复用索引/保险箱/授权逻辑,不复制粘贴
 import awm_ext  # F01 接力记录(免费层)
 
 DEFAULT_PROTOCOL = "2024-11-05"
-SERVER_INFO = {"name": "ai-workspace-manager", "version": "0.1.6"}
+SERVER_INFO = {"name": "ai-workspace-manager", "version": "0.2.0"}
 
 
 def clamp_limit(v, default=5, maximum=20):

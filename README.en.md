@@ -893,7 +893,7 @@ link, never submits** — you open it, check it over, and hit submit yourself.
 
 ## Versions and rollback
 
-Current version: v0.1.6. See `CHANGELOG.md` for the history. Every release is
+Current version: v0.2.0. See `CHANGELOG.md` for the history. Every release is
 tagged on GitHub Releases with a source archive; if a new version misbehaves,
 download an older release and roll back — workspace files are plain files and
 never locked in. Rollback steps are in the CHANGELOG.
@@ -910,7 +910,7 @@ Filing, indexing, deduplication and search run as deterministic local code with 
 Sensitive files go into a layered vault. The outer zone is shared only with explicit, single-file, time-limited user grants; the inner zone is never exposed to AI — no file names or paths are returned. Passwords never enter model context.
 
 **Does it work on Mac and Windows?**
-Yes. v0.1.6 ships separate macOS and Windows packages, Python 3.9+ standard library only. Physical Windows hardware and Mac external-drive unplug/replug are not yet verified; see release notes.
+Yes. v0.2.0 ships separate macOS and Windows packages, Python 3.9+ standard library only. Physical Windows hardware and Mac external-drive unplug/replug are not yet verified; see release notes.
 
 **Is One Project Home free and open source?**
 Yes, Apache-2.0. Plain folders and plain file names — your files stay readable in Finder/Explorer without the software.

@@ -5,6 +5,16 @@
 每个版本在 GitHub Releases 打标签（如 `v0.1.0`）并附源码包；
 用户可随时下载旧版 Release 回退，工作区文件与索引不被软件绑死。
 
+## 0.2.0 — 2026-12-29
+
+- 桌面版:新增 `desktop.py`(pywebview 原生窗口,系统 WebView)+
+  `build-desktop.py`(PyInstaller 打包)+ `requirements-desktop.txt` +
+  `docs/desktop.md` + GitHub Actions `desktop.yml`(Mac/Windows 双系统
+  构建,成品跑 `--smoke` 自检)。Mac `.app` 已在真机验证(窗口/界面/
+  工作区自动创建);Windows 包 CI 构建冒烟通过,物理真机未验证。
+  网页端与命令行保留不变;核心仍零第三方依赖,桌面依赖只在打包时用。
+  未签名包首次打开:Mac 右键打开,Windows 更多信息→仍要运行。
+
 ## 0.1.6 — 2026-12-28
 
 - 后台守护服务与真一键安装(易用版):新增 `awm_service.py` 与

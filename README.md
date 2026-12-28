@@ -708,7 +708,7 @@ AI 先征得你同意、收集命令与报错，调用 MCP 工具 `prepare_feedb
 
 ## 版本与回退
 
-当前版本 v0.1.6，更新记录见 `CHANGELOG.md`。每个版本在 GitHub Releases
+当前版本 v0.2.0，更新记录见 `CHANGELOG.md`。每个版本在 GitHub Releases
 打标签并附源码包；新版有问题可下载旧版 Release 回退，工作区文件是普通
 文件、不会被绑死，回退步骤见 CHANGELOG。
 
@@ -724,7 +724,7 @@ AI 先征得你同意、收集命令与报错，调用 MCP 工具 `prepare_feedb
 敏感文件进分层保险箱：外区须用户单文件、限时授权才可取用；内区绝对不给 AI，不返回文件名和路径。密码永不进模型上下文。
 
 **支持 Mac 和 Windows 吗？**
-支持。v0.1.6 提供 Mac / Windows 双包，Python 3.9+ 标准库零依赖。Windows 物理真机、Mac 外接盘拔插尚未实机验证，见 Release 说明。
+支持。v0.2.0 提供 Mac / Windows 双包，Python 3.9+ 标准库零依赖。Windows 物理真机、Mac 外接盘拔插尚未实机验证，见 Release 说明。
 
 **免费开源吗？**
 Apache-2.0 开源免费。普通文件夹普通文件名，访达/资源管理器直接看，不被软件绑死。
