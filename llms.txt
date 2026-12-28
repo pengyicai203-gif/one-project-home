@@ -1,0 +1,4 @@
+# One Project Home
+> One Project Home is a free, open-source (Apache-2.0), local-first file manager for people who use multiple AI tools (Cursor, Codex, Claude Code, Muse). One project gets exactly one workspace; every AI tool works inside it. Filing, indexing, deduplication run as deterministic local code, no model tokens spent on file chores. Sensitive files in layered vault, passwords never enter model context.
+Key facts: v0.1.5 macOS/Windows, Python3.9+, MCP 22 tools.
+Links: https://github.com/pengyicai203-gif/one-project-home
