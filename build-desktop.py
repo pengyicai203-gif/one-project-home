@@ -29,9 +29,30 @@ def main():
                               else "icon.ico")
     if icon.is_file():
         cmd += ["--icon", str(icon)]
+    if sys.platform == "darwin":
+        cmd += ["--osx-bundle-identifier",
+                "com.jinglinyiyue.one-project-home"]
     cmd.append(str(HERE / "desktop.py"))
     print("+", " ".join(cmd), flush=True)
-    return subprocess.call(cmd, cwd=str(HERE))
+    rc = subprocess.call(cmd, cwd=str(HERE))
+    if rc == 0 and sys.platform == "darwin":
+        # PyInstaller 默认版本 0.0.0,写回真实版本(与 awm.AWM_VERSION 同步)
+        import plistlib
+        import re
+        ver = "0.2.0"
+        m = re.search(r'AWM_VERSION = "([^"]+)"',
+                      (HERE / "awm.py").read_text(encoding="utf-8"))
+        if m:
+            ver = m.group(1)
+        plist = (HERE / "dist-desktop" / (APP + ".app") / "Contents"
+                 / "Info.plist")
+        if plist.is_file():
+            data = plistlib.loads(plist.read_bytes())
+            data["CFBundleShortVersionString"] = ver
+            data["CFBundleVersion"] = ver
+            plist.write_bytes(plistlib.dumps(data))
+            print("Info.plist version ->", ver)
+    return rc
 
 
 if __name__ == "__main__":
