@@ -8,7 +8,9 @@
    `powershell -ExecutionPolicy Bypass -File installer\install.ps1`。
 3. 只装到当前用户目录 `%LOCALAPPDATA%\OneProjectHome`,命令 `awm.bat`,
    不需要管理员权限,不联网,不上传文件。
-4. 默认工作区 `%USERPROFILE%\AI-Workspace`,安装时可带参数改路径,
+4. 安装会配置用户 PATH、放桌面快捷方式,并询问是否开启开机自启守护
+   (默认是:登录后自动监听下载目录归档带图形界面,计划任务当前用户级、
+   免管理员、无黑窗)。默认工作区 `%USERPROFILE%\AI-Workspace`,安装时可带参数改路径,
    建议放非系统盘时用盘符全路径,如 `D:\AI-Workspace`。
 
 ## Windows 路径与磁盘注意
@@ -26,4 +28,6 @@ Windows 版包结构与路径逻辑已在 Linux 云端模拟测试(盘符、保�
 欢迎 Windows 用户试装后反馈;真机验证通过前不宣称 Windows 全流程过关。
 
 ## 卸载
-删 `%LOCALAPPDATA%\OneProjectHome` 即可,工作区是普通文件夹不会被删。
+双击 `installer\uninstall.bat`(或 PowerShell `uninstall.ps1`):先停守护
+删计划任务,再删程序、用户 PATH 项与桌面快捷方式;默认保留工作区数据
+并明说位置,删工作区须显式参数加二次确认。
