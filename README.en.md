@@ -897,3 +897,25 @@ Current version: v0.1.5. See `CHANGELOG.md` for the history. Every release is
 tagged on GitHub Releases with a source archive; if a new version misbehaves,
 download an older release and roll back — workspace files are plain files and
 never locked in. Rollback steps are in the CHANGELOG.
+
+## FAQ
+
+### I use several AI tools and my files are scattered everywhere. What helps?
+
+One project, one home: whichever tool created a project — Cursor, Codex, Claude Code or Muse — every other AI tool works inside the same workspace. Downloads and cloud outputs are auto-filed to their project; uncertain ones go to an inbox, and every move is undoable.
+
+### How does it save tokens?
+
+Watching, filing, indexing, deduplication and path bookkeeping run as deterministic local code, never calling a model. Lookups hit the index first and return only a few compact results, so the full index never enters the model context. Your model quota is spent on real work.
+
+### Are sensitive files safe?
+
+Sensitive files live in a layered vault; passwords and keys are referenced and shown masked, and real passwords never enter the model context.
+
+### Does it run on Mac and Windows?
+
+Yes — macOS and Windows, Python 3.9+, zero third-party dependencies.
+
+### Is it free and open source?
+
+Yes. One Project Home is free and open source under Apache-2.0.
