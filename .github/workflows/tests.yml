@@ -63,11 +63,25 @@ jobs:
           for t in files:
               print(f"== {t}", flush=True)
               try:
-                  r = subprocess.run([sys.executable, t], timeout=900)
-              except subprocess.TimeoutExpired:
-                  print(f"TIMEOUT {t}", flush=True); failed.append(t); continue
+                  r = subprocess.run([sys.executable, t], timeout=900,
+                                     capture_output=True, text=True,
+                                     errors="replace")
+                  sys.stdout.write(r.stdout or ""); sys.stderr.write(r.stderr or "")
+              except subprocess.TimeoutExpired as e:
+                  print(f"TIMEOUT {t}", flush=True); failed.append(t)
+                  tail = ((e.stdout or b"").decode("utf-8", "replace")
+                          if isinstance(e.stdout, bytes) else (e.stdout or ""))
+                  print("::error title=" + t + " timeout::"
+                        + tail[-1500:].replace("%", "%25").replace("\n", "%0A"))
+                  continue
               if r.returncode != 0:
                   failed.append(t)
+                  # 失败尾巴进公开 annotation,未登录也能定位哪个测试挂
+                  tail = "\n".join(((r.stdout or "") + (r.stderr or ""))
+                                    .splitlines()[-40:])
+                  print("::error title=" + t + " failed::"
+                        + tail.replace("%", "%25").replace("\r", "")
+                              .replace("\n", "%0A"))
           print(f"{len(files) - len(failed)}/{len(files)} test files passed")
           if failed:
               print("FAILED:", ", ".join(failed))
