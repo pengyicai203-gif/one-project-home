@@ -100,7 +100,9 @@ def smoke(root):
                   flush=True)
         except (AttributeError, OSError, ValueError):
             pass  # windowed 打包无控制台时 stdout 可能不可用
-        return 0
+        stage("smoke ok, exiting")
+        log_fh.flush()
+        os._exit(0)  # 冒烟通过直接退出,不等服务关停(防 Windows 关停卡死)
     finally:
         stage("shutting down")
         server.shutdown()
