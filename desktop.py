@@ -71,7 +71,12 @@ def start_server(root):
 
 
 def smoke(root):
-    """打包冒烟:起服务、带令牌请求状态接口、校验工作区、退出。"""
+    """打包冒烟:起服务、带令牌请求状态接口、校验工作区、退出。
+
+    90 秒未完成自动打印堆栈并退出,避免 CI 无限卡住拿不到证据。
+    """
+    import faulthandler
+    faulthandler.dump_traceback_later(90, exit=True)
     server, url, token = start_server(root)
     try:
         port = server.server_address[1]
@@ -81,7 +86,11 @@ def smoke(root):
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         assert str(root) in json.dumps(data, ensure_ascii=False), data
-        print("desktop smoke ok: workspace=%s port=%d" % (root, port))
+        try:
+            print("desktop smoke ok: workspace=%s port=%d" % (root, port),
+                  flush=True)
+        except (AttributeError, OSError, ValueError):
+            pass  # windowed 打包无控制台时 stdout 可能不可用
         return 0
     finally:
         server.shutdown()
