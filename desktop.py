@@ -76,13 +76,22 @@ def smoke(root):
     90 秒未完成自动打印堆栈并退出,避免 CI 无限卡住拿不到证据。
     """
     import faulthandler
-    faulthandler.dump_traceback_later(90, exit=True)
+    # windowed 打包无控制台,堆栈与阶段日志写文件供 CI 查看
+    log_path = Path(root) / "smoke.log"
+    log_fh = open(log_path, "w", encoding="utf-8")
+    faulthandler.dump_traceback_later(90, exit=True, file=log_fh)
+    def stage(msg):
+        log_fh.write(msg + "\n"); log_fh.flush()
+    stage("smoke start")
+    stage("starting server")
     server, url, token = start_server(root)
+    stage("server started")
     try:
         port = server.server_address[1]
         req = urllib.request.Request(
             "http://127.0.0.1:%d/api/status" % port,
             headers={"X-AWM-Token": token})
+        stage("requesting status")
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         assert str(root) in json.dumps(data, ensure_ascii=False), data
@@ -93,8 +102,10 @@ def smoke(root):
             pass  # windowed 打包无控制台时 stdout 可能不可用
         return 0
     finally:
+        stage("shutting down")
         server.shutdown()
         server.server_close()
+        stage("smoke done")
 
 
 def main(argv=None):
@@ -139,8 +150,10 @@ def main(argv=None):
     try:
         webview.start()
     finally:
+        stage("shutting down")
         server.shutdown()
         server.server_close()
+        stage("smoke done")
     return 0
 
 
