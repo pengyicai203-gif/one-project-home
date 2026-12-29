@@ -7661,7 +7661,7 @@ def main(argv=None):
     import awm_service
     awm_service.register(sub)  # 后台守护命令(见 awm_service.py)
     import awm_p0
-    awm_p0.register(sub); awm_p0.register_knowledge(sub); awm_p0.register_capability(sub); awm_p0.register_audit(sub); awm_p0.register_reliability(sub); awm_p0.register_policy(sub); awm_p0.register_v03(sub); awm_p0.register_v04(sub); awm_p0.register_v05(sub)
+    awm_p0.register(sub); awm_p0.register_knowledge(sub); awm_p0.register_capability(sub); awm_p0.register_audit(sub); awm_p0.register_reliability(sub); awm_p0.register_policy(sub); awm_p0.register_v03(sub); awm_p0.register_v04(sub); awm_p0.register_v05(sub); awm_p0.register_v06(sub); awm_p0.register_planner(sub); awm_p0.register_relay_loop(sub); awm_p0.register_scheduler(sub)
 
     args = ap.parse_args(argv)
     try:

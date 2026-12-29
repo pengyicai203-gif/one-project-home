@@ -52,8 +52,10 @@ def resource_inspect():
 def resource_plan(task="整理素材"):
     """028:资源计划建议,低内存明确降级。"""
     info = resource_inspect()
-    mem = info["memory_gb"] or 0
-    if mem and mem < 8:
+    mem = info["memory_gb"]
+    if not mem:
+        plan = "内存未知:先确认硬件,不推荐模型档位"
+    elif mem < 8:
         plan = "内存不足:用云端模型或小模型,本地只做确定性程序"
     elif mem and mem < 16:
         plan = "可跑 3-4B 量化小模型做整理,大任务交云端"

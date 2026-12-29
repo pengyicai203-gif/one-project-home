@@ -2,8 +2,17 @@
 
 **中文** · [English](README.en.md)
 
-给普通电脑用户的本地文件管家:**文件杂活由本地程序干,不烧模型 token/额度;
-一个项目只有一个工作区,所有 AI 工具进来干活;人和 AI 都找得到文件。**
+**换 AI,接着做。别让新工具拿错了你已经验收的版本。**
+
+Switch AI tools. Keep the right files, decisions and next step.
+
+五分钟体验:`awm quickstart` 建示例项目并批准一版,`awm handoff-verify` 交接前校验批准版有没有被改。
+
+One Project Home 是 AI 工具的本地中立基础设施:在你的电脑上连通不同生态的
+AI 助手、知识库、MCP 与 skill,让它们共用一个工作区、一份记忆和一套由你
+控制的边界。工具是租客,你的项目才是家。
+
+由杭州静霖易悦有限责任公司开发,Apache-2.0 开源。
 
 ## 30 秒真实演示
 

@@ -164,3 +164,52 @@ def register_v05(sub):
     p.set_defaults(fn=lambda a: _emit(v.resource_plan(a.task)))
     p = sub.add_parser("runtime-check", help="本地模型运行时探测")
     p.set_defaults(fn=lambda a: _emit(v.runtime_check()))
+
+
+def register_v06(sub):
+    import awm_v06 as v
+    p = sub.add_parser("replica-add", help="多副本登记")
+    p.add_argument("asset"); p.add_argument("location"); p.add_argument("--root", default=".")
+    p.set_defaults(fn=lambda a: _emit(v.replica_add(Path(a.root), a.asset, a.location)))
+    p = sub.add_parser("replica-sync", help="可恢复复制(冲突不覆盖)")
+    p.add_argument("asset"); p.add_argument("source"); p.add_argument("dest")
+    p.add_argument("--root", default=".")
+    p.set_defaults(fn=lambda a: _emit(v.replica_sync(Path(a.root), a.asset, a.source, a.dest)))
+    p = sub.add_parser("adapter-sdk", help="适配器 SDK 契约")
+    p.set_defaults(fn=lambda a: _emit(v.adapter_sdk_info()))
+
+
+def register_planner(sub):
+    def _plan(a):
+        import awm_planner
+        data = awm_planner.parse(Path(a.file).read_bytes())
+        _emit(awm_planner.plan(data))
+    p = sub.add_parser("capacity-plan", help="本地模型容量预算(离线估算)")
+    p.add_argument("file")
+    p.set_defaults(fn=_plan)
+
+
+def register_relay_loop(sub):
+    import awm_relay_loop as rl
+    p = sub.add_parser("approve-version", help="批准文件版本(哈希绑定)")
+    p.add_argument("project"); p.add_argument("file")
+    p.add_argument("--root", default="."); p.add_argument("--decision", default="批准")
+    p.set_defaults(fn=lambda a: _emit(rl.approve(Path(a.root), a.project, a.file, a.decision)))
+    p = sub.add_parser("handoff-verify", help="交接前校验批准版")
+    p.add_argument("project"); p.add_argument("--root", default=".")
+    p.set_defaults(fn=lambda a: _emit(rl.handoff_verify(Path(a.root), a.project)))
+    p = sub.add_parser("quickstart", help="五分钟体验示例")
+    p.add_argument("--root", default=".")
+    p.set_defaults(fn=lambda a: _emit(rl.quickstart(Path(a.root))))
+
+
+def register_scheduler(sub):
+    import awm_scheduler as sc
+    p = sub.add_parser("engine-detect", help="探测本地推理引擎")
+    p.set_defaults(fn=lambda a: _emit(sc.detect_engines()))
+    p = sub.add_parser("schedule", help="跨引擎调度决策")
+    p.add_argument("--task", default="chat")
+    p.add_argument("--hardware-gb", type=float, default=0)
+    p.add_argument("--model-gb", type=float, default=0)
+    p.set_defaults(fn=lambda a: _emit(sc.schedule(
+        a.task, a.hardware_gb or None, model_gb=a.model_gb or None)))
