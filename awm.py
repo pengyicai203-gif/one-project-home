@@ -3178,12 +3178,19 @@ def cmd_watch(args):
 def dupes_data(con):
     groups = []
     total_save = 0
-    for g in con.execute(
+    _gs = con.execute(
             "SELECT hash, COUNT(*) c FROM files WHERE hash!='' AND sensitive=0 AND status!='丢失'"
-            " GROUP BY hash HAVING c>1 ORDER BY c DESC").fetchall():
-        rows = con.execute(
-            "SELECT * FROM files WHERE hash=? AND sensitive=0 AND status!='丢失' ORDER BY (status='重复'), updated",
-            (g["hash"],)).fetchall()
+            " GROUP BY hash HAVING c>1 ORDER BY c DESC").fetchall()
+    _by_hash = {}
+    if _gs:
+        _ph = ",".join("?" * len(_gs))
+        for r in con.execute(
+                f"SELECT hash,path,size,status,updated FROM files WHERE hash IN ({_ph})"
+                " AND sensitive=0 AND status!='丢失' ORDER BY (status='重复'), updated",
+                [g["hash"] for g in _gs]):
+            _by_hash.setdefault(r["hash"], []).append(r)
+    for g in _gs:
+        rows = _by_hash.get(g["hash"], [])
         save = sum(r["size"] for r in rows[1:])
         total_save += save
         groups.append({
