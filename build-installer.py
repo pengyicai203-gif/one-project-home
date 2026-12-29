@@ -22,7 +22,7 @@ def version() -> str:
     return m.group(1) if m else "0.0.0"
 
 CORE = ["awm", "awm.py", "awm_ext.py", "awm_mcp.py", "awm_tools.py",
-        "awm_personal.py", "awm_macos.py", "awm_space.py", "awm_context.py", "awm_snapshot.py", "awm_tags.py", "awm_service.py", "awm_checkpoint.py", "awm_trash.py", "awm_p0.py", "awm_knowledge.py", "awm_capability.py", "awm_audit_light.py", "awm_reliability.py", "awm_policy.py", "gui.py", "README.md", "README.en.md", "LICENSE",
+        "awm_personal.py", "awm_macos.py", "awm_space.py", "awm_context.py", "awm_snapshot.py", "awm_tags.py", "awm_service.py", "awm_checkpoint.py", "awm_trash.py", "awm_p0.py", "awm_knowledge.py", "awm_capability.py", "awm_audit_light.py", "awm_reliability.py", "awm_policy.py", "awm_v03.py", "gui.py", "README.md", "README.en.md", "LICENSE",
         "CHANGELOG.md", "ROADMAP.md", "SECURITY.md", "PRIVACY.md", "pyproject.toml"]
 DIRS = ["plugins", "skills", "docs", "brand"]
 EXCLUDE_DIRS = {"__pycache__", "dist", "store-assets"}

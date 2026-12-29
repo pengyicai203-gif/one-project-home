@@ -116,3 +116,23 @@ def register_policy(sub):
     p = sub.add_parser("revision-scan", help="文件修订扫描(改稿/改名/删除)")
     p.add_argument("project"); p.add_argument("--root", default=".")
     p.set_defaults(fn=lambda a: _emit(pol.revision_scan(Path(a.root), a.project)))
+
+
+def register_v03(sub):
+    import awm_v03 as v
+    p = sub.add_parser("checkpoint-freshness", help="检查点新鲜度")
+    p.add_argument("project"); p.add_argument("--root", default=".")
+    p.set_defaults(fn=lambda a: _emit(v.checkpoint_freshness(Path(a.root), a.project)))
+    p = sub.add_parser("relay-state", help="接力状态(旧修订拒绝)")
+    p.add_argument("project"); p.add_argument("task"); p.add_argument("revision", type=int)
+    p.add_argument("--root", default="."); p.add_argument("--status", default="open")
+    p.set_defaults(fn=lambda a: _emit(v.relay_state(Path(a.root), a.project, a.task, a.revision, a.status)))
+    p = sub.add_parser("query", help="统一查询(敏感过滤)")
+    p.add_argument("query"); p.add_argument("--root", default=".")
+    p.set_defaults(fn=lambda a: _emit(v.unified_query(Path(a.root), a.query)))
+    p = sub.add_parser("transparency-report", help="AI 行为透明报告")
+    p.add_argument("--root", default=".")
+    p.set_defaults(fn=lambda a: _emit(v.transparency_report(Path(a.root))))
+    p = sub.add_parser("release-check", help="发布前核对")
+    p.add_argument("--root", default=".")
+    p.set_defaults(fn=lambda a: _emit(v.release_check(Path(a.root))))
