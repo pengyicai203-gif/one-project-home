@@ -8,7 +8,7 @@ import hashlib
 import json
 import time
 from pathlib import Path
-from awm_store import file_sha256
+from awm_store import file_sha256, emit
 
 
 def _store(root):
@@ -33,6 +33,7 @@ def approve(root, project, file_rel, decision="批准"):
         "approved": time.strftime("%Y-%m-%d %H:%M:%S")}
     sp.write_text(json.dumps(data, ensure_ascii=False, indent=1),
                   encoding="utf-8")
+    emit(root, "memory", "version_approved", project, file_rel)
     return {"ok": True, "project": project, "file": file_rel,
             "sha256": digest[:16], "decision": decision}
 
