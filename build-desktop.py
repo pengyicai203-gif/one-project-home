@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 APP = "One Project Home"
 HIDDEN = ["awm", "gui", "awm_ext", "awm_service", "awm_mcp", "awm_tools",
           "awm_context", "awm_snapshot", "awm_space", "awm_tags",
-          "awm_personal", "awm_macos", "awm_checkpoint", "awm_trash", "awm_p0", "awm_knowledge", "awm_capability", "awm_audit_light", "awm_reliability", "awm_policy", "awm_v03", "awm_v04", "awm_v05", "awm_v06", "awm_planner", "planner_scenarios", "awm_relay_loop", "awm_scheduler"]
+          "awm_personal", "awm_macos", "awm_checkpoint", "awm_trash", "awm_p0", "awm_knowledge", "awm_capability", "awm_audit_light", "awm_reliability", "awm_policy", "awm_v03", "awm_v04", "awm_v05", "awm_v06", "awm_planner", "planner_scenarios", "awm_relay_loop", "awm_scheduler", "awm_optimize", "awm_eval"]
 
 
 def main():

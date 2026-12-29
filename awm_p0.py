@@ -213,3 +213,15 @@ def register_scheduler(sub):
     p.add_argument("--model-gb", type=float, default=0)
     p.set_defaults(fn=lambda a: _emit(sc.schedule(
         a.task, a.hardware_gb or None, model_gb=a.model_gb or None)))
+
+
+def register_optimize(sub):
+    import awm_optimize as op
+    p = sub.add_parser("offload-plan", help="分层卸载计划(突破档位)")
+    p.add_argument("--model-gb", type=float, required=True)
+    p.add_argument("--gpu-gb", type=float, required=True)
+    p.add_argument("--ram-gb", type=float, required=True)
+    p.set_defaults(fn=lambda a: _emit(op.offload_plan(a.model_gb, a.gpu_gb, a.ram_gb)))
+    p = sub.add_parser("kv-plan", help="KV 量化计划")
+    p.add_argument("--context-k", type=int, default=8)
+    p.set_defaults(fn=lambda a: _emit(op.kv_plan(a.context_k)))

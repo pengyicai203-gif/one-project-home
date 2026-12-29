@@ -1,0 +1,21 @@
+from awm_optimize import pack_context, prefix_cache_key, validate_output, offload_plan, kv_plan
+chunks=["发票报销流程说明 "*20, "发票报销流程说明 "*20, "天气很好 "*20, "报销需要发票和审批 "*20]
+r=pack_context(chunks, "发票报销", token_budget=200)
+assert r["deduped"]==1 and r["saved_ratio"]>0.3 and "发票" in r["kept"][0]
+assert prefix_cache_key("s","c")==prefix_cache_key("s","c")
+assert not validate_output("not json", ["a"])["ok"]
+assert validate_output('{"a":1}', ["a"])["ok"]
+assert offload_plan(2.5, 16, 16)["mode"]=="全 GPU"
+big=offload_plan(20, 8, 16); assert big["gpu_layers"]+big["cpu_layers"]+big["ssd_layers"]==32
+assert kv_plan(32)["kv_q8_gb"]==kv_plan(32)["kv_f16_gb"]/2
+print("optimize ok", r["saved_ratio"])
+from awm_optimize import engine_flags
+f=engine_flags("llama.cpp","m.gguf",draft_path="d.gguf")
+assert "-md" in f["cmd"] and "--cache-type-k" in f["cmd"]
+assert engine_flags("vllm","m",json_schema={})["cmd"]
+print("flags ok")
+from awm_optimize import quality_gate
+assert not quality_gate(["KV 量化"])["ok"]
+assert quality_gate(["推测解码"])["ok"]
+assert quality_gate(["KV 量化"], allow_lossy=True)["ok"]
+print("quality gate ok")

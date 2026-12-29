@@ -293,6 +293,10 @@ def parse(raw):
 
 
 def main(args):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
     as_json = "--json" in args
     files = [x for x in args if x != "--json"]
     if files in (["--help"], ["-h"]):
