@@ -17,9 +17,10 @@ import re
 
 
 def pack_context(chunks, query, token_budget=4000):
+    chunks = [c for c in (chunks or []) if c]
     """去重+相关性排序+预算裁剪。返回打包结果与节省率。"""
     seen, uniq = set(), []
-    for c in chunks:
+    for c in [c for c in chunks if c]:
         h = hashlib.sha256(c.strip().encode()).hexdigest()
         if h not in seen:
             seen.add(h)

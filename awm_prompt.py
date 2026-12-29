@@ -20,9 +20,9 @@ TASK_HINTS = [
 ]
 
 TEMPLATES = {
-    "classify": ("你是严谨的分类专家", "只输出JSON,字段category,值从给定类别选",
+    "classify": ("你是严谨的分类专家", "只输出JSON {\"category\": \"类别\"},category只能从给定类别选",
                  ["类别是否在给定范围", "是否只输出JSON"]),
-    "extract": ("你是信息抽取专家", "只输出JSON,完整列出全部目标信息不遗漏",
+    "extract": ("你是信息抽取专家", "只输出JSON {\"need\": [...]},完整列出不遗漏",
                 ["上下文关键实体是否齐全", "JSON字段完整"]),
     "summarize": ("你是摘要专家", "先列要点清单,再给一段总结",
                   ["要点是否覆盖原文关键信息", "无编造内容"]),
@@ -74,7 +74,7 @@ DOMAIN_TERMS = {
     "界面": ["optimistic UI 乐观更新", "progressive disclosure 渐进披露",
              "perceived latency 感知延迟"],
     "报销": ["审批单", "发票", "报销材料清单"],
-    "分类": ["类别体系", "边界案例", "置信度"],
+    
     "总结": ["要点", "证据引用", "遗漏检查"],
 }
 
@@ -93,9 +93,12 @@ def translate_v2(user_text, context=""):
     for key, words in DOMAIN_TERMS.items():
         if key in user_text:
             terms += words
+    if task in ("calculate", "translate"):
+        return {"ok": True, "task": task,
+                "prompt": user_text.strip() + "\n直接给结果,不解释过程。",
+                "terms": []}
     lines = [f"目标:{user_text.strip()}",
-             "复杂任务先用一句话复述目标,简单任务直接做。",
-             "基于实际证据回答,不编造。"]
+             "基于实际证据回答,不编造,不要复述目标。"]
     if terms:
         lines.append("专业词参考:" + "、".join(terms))
     if needs_clarify(user_text):

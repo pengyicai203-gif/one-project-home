@@ -62,7 +62,8 @@ def unified_query(root, query):
                 hits.append(str(f.relative_to(root)))
             if len(hits) >= 50:
                 return {"ok": True, "hits": hits}
-        break
+        if hits:
+            break  # projects 有命中不再扫全根(H8)
     return {"ok": True, "hits": hits}
 
 
