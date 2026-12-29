@@ -150,3 +150,17 @@ def register_v04(sub):
     p.set_defaults(fn=lambda a: _emit(v.context_pack(Path(a.root), a.project, a.goal, a.progress, a.next)))
     p = sub.add_parser("relay-eval", help="合成接力评测")
     p.set_defaults(fn=lambda a: _emit(v.relay_eval()))
+
+
+def register_v05(sub):
+    import awm_v05 as v
+    p = sub.add_parser("kb-index", help="知识库持久索引+反链")
+    p.add_argument("vault"); p.add_argument("--root", default=".")
+    p.set_defaults(fn=lambda a: _emit(v.kb_index(Path(a.root), a.vault)))
+    p = sub.add_parser("resource-inspect", help="硬件发现只读")
+    p.set_defaults(fn=lambda a: _emit(v.resource_inspect()))
+    p = sub.add_parser("resource-plan", help="本地计算资源计划")
+    p.add_argument("--task", default="整理素材")
+    p.set_defaults(fn=lambda a: _emit(v.resource_plan(a.task)))
+    p = sub.add_parser("runtime-check", help="本地模型运行时探测")
+    p.set_defaults(fn=lambda a: _emit(v.runtime_check()))
