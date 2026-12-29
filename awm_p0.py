@@ -71,3 +71,10 @@ def register_knowledge(sub):
     p.add_argument("vault"); p.add_argument("path")
     p.add_argument("--root", default=".")
     p.set_defaults(fn=lambda a: _emit(kb.kb_read(Path(a.root), a.vault, a.path)))
+
+
+def register_capability(sub):
+    import awm_capability as cap
+    p = sub.add_parser("capability-scan", help="MCP/skill 统一清单与风险标记(只读扫描)")
+    p.add_argument("--home", default="")
+    p.set_defaults(fn=lambda a: _emit(cap.capability_scan(a.home or None)))
