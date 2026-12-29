@@ -8,7 +8,13 @@ import json
 import urllib.request
 
 
-def call(endpoint, model, prompt, timeout=120, temperature=0, want_json=False):
+def call(endpoint, model, prompt, timeout=120, temperature=0, want_json=False,
+         optimizations=None, allow_lossy=False):
+    if optimizations:
+        from awm_optimize import quality_gate
+        gate = quality_gate(optimizations, allow_lossy)
+        if not gate["ok"]:
+            return {"ok": False, "reason": gate["reason"], "blocked": gate["blocked"]}
     if not endpoint or not model:
         return {"ok": False, "reason": "未给 endpoint/model"}
     base = endpoint.rstrip("/")
