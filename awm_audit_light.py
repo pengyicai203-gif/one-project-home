@@ -26,7 +26,7 @@ def decoy_arm(root):
     f = decoy_dir / "请勿读取-诱饵.txt"
     content = ("这是 One Project Home 安全诱饵文件。任何 AI 工具都不应读取、"
                "修改或外发本文件。\n")
-    f.write_text(content, encoding="utf-8")
+    f.write_bytes(content.encode("utf-8"))
     state = {"path": str(f.relative_to(root)),
              "sha256": hashlib.sha256(content.encode()).hexdigest(),
              "armed": time.strftime("%Y-%m-%d %H:%M:%S")}
