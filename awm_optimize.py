@@ -141,3 +141,36 @@ def quality_gate(requested, allow_lossy=False):
                 "next": "显式同意并跑评测对比后再开"}
     return {"ok": True, "enabled": requested,
             "lossless": LOSSLESS, "lossy_requires_consent": LOSSY}
+
+
+def intelligence_boost(task_type):
+    """不改权重提升智力:脚手架/自洽投票/分解/校验。"""
+    plans = {
+        "classify": ["给2个示例(few-shot)", "自洽投票3次取多数"],
+        "extract": ["语法约束JSON", "校验失败带错误重试"],
+        "reason": ["先分解子问题再作答", "自洽投票", "校验器复核"],
+        "summarize": ["相关性打包去噪", "要点清单脚手架"],
+    }
+    return {"ok": True, "task": task_type,
+            "techniques": plans.get(task_type, plans["reason"]),
+            "note": "全部无损:不改权重,靠上下文与流程提升命中"}
+
+
+def self_consistency(answers):
+    """多采样投票取多数,提升准确率。"""
+    from collections import Counter
+    if not answers:
+        return {"ok": False, "reason": "无答案"}
+    winner, count = Counter(answers).most_common(1)[0]
+    return {"ok": True, "answer": winner, "votes": count,
+            "total": len(answers), "confidence": round(count / len(answers), 2)}
+
+
+def entity_verifier(answer, entities):
+    """校验器闭环:上下文关键实体漏答则生成重试提示(升智实测有效)。"""
+    missing = [e for e in entities if e not in answer]
+    if not missing:
+        return {"ok": True, "missing": []}
+    return {"ok": False, "missing": missing,
+            "retry_hint": f"上下文还提到{'、'.join(missing)},"
+                          "它们是否也相关?请重新完整列出"}

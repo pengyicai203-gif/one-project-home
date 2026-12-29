@@ -19,3 +19,11 @@ assert not quality_gate(["KV 量化"])["ok"]
 assert quality_gate(["推测解码"])["ok"]
 assert quality_gate(["KV 量化"], allow_lossy=True)["ok"]
 print("quality gate ok")
+from awm_optimize import intelligence_boost, self_consistency
+assert intelligence_boost("reason")["techniques"]
+assert self_consistency(["a","b","a"])["answer"]=="a"
+print("boost ok")
+from awm_optimize import entity_verifier
+assert not entity_verifier('{"need":["发票"]}', ["发票","审批单"])["ok"]
+assert entity_verifier('{"need":["发票","审批单"]}', ["发票","审批单"])["ok"]
+print("verifier ok")

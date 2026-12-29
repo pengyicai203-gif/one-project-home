@@ -22,7 +22,7 @@ def version() -> str:
     return m.group(1) if m else "0.0.0"
 
 CORE = ["awm", "awm.py", "awm_ext.py", "awm_mcp.py", "awm_tools.py",
-        "awm_personal.py", "awm_macos.py", "awm_space.py", "awm_context.py", "awm_snapshot.py", "awm_tags.py", "awm_service.py", "awm_checkpoint.py", "awm_trash.py", "awm_p0.py", "awm_knowledge.py", "awm_capability.py", "awm_audit_light.py", "awm_reliability.py", "awm_policy.py", "awm_v03.py", "awm_v04.py", "awm_v05.py", "awm_v06.py", "awm_planner.py", "planner_scenarios.py", "awm_relay_loop.py", "awm_scheduler.py", "awm_optimize.py", "awm_eval.py", "gui.py", "README.md", "README.en.md", "LICENSE",
+        "awm_personal.py", "awm_macos.py", "awm_space.py", "awm_context.py", "awm_snapshot.py", "awm_tags.py", "awm_service.py", "awm_checkpoint.py", "awm_trash.py", "awm_p0.py", "awm_knowledge.py", "awm_capability.py", "awm_audit_light.py", "awm_reliability.py", "awm_policy.py", "awm_v03.py", "awm_v04.py", "awm_v05.py", "awm_v06.py", "awm_planner.py", "planner_scenarios.py", "awm_relay_loop.py", "awm_scheduler.py", "awm_optimize.py", "awm_eval.py", "awm_prompt.py", "gui.py", "README.md", "README.en.md", "LICENSE",
         "CHANGELOG.md", "ROADMAP.md", "SECURITY.md", "PRIVACY.md", "pyproject.toml"]
 DIRS = ["plugins", "skills", "docs", "brand"]
 EXCLUDE_DIRS = {"__pycache__", "dist", "store-assets"}

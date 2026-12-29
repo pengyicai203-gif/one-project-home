@@ -18,6 +18,9 @@ TASKS = [
     {"q": "总结要点,只输出JSON {\"points\": [...]}",
      "context": ["项目下周交付,预算五万,负责人小王", "无关广告内容"] * 5,
      "keys": ["points"]},
+    {"q": "把这条反馈分类,只输出JSON {\"category\": \"bug/功能/咨询\"}",
+     "context": ["用户反馈:点击保存没反应,数据丢了", "无关内容"] * 5,
+     "keys": ["category"]},
 ]
 
 
@@ -62,3 +65,25 @@ def run(endpoint=None, model=None):
     return {"ok": True, "results": results,
             "prompt_saved_ratio": round(1 - opt_chars / base_chars, 3),
             "verdict": verdict}
+
+
+# 具体任务评测:有标准答案,测优化后能否很好执行
+GRADED_TASKS = [
+    {"q": "报销需要哪两样?只输出JSON {\"need\": [...]}",
+     "context": ["报销流程:提交发票和审批单", "食堂菜单"] * 5,
+     "keys": ["need"], "expect_contains": ["发票", "审批"]},
+    {"q": "项目预算多少?只输出JSON {\"budget\": \"...\"}",
+     "context": ["项目下周交付,预算五万,负责人小王", "广告"] * 5,
+     "keys": ["budget"], "expect_contains": ["五万"]},
+    {"q": "反馈分类,只输出JSON {\"category\": \"...\"}",
+     "context": ["用户反馈:点击保存没反应数据丢了", "无关"] * 5,
+     "keys": ["category"], "expect_contains": ["bug"]},
+]
+
+
+def grade(text, task):
+    from awm_optimize import validate_output
+    if not validate_output(text, task["keys"])["ok"]:
+        return {"ok": False, "reason": "JSON/字段不合格"}
+    hit = all(e.lower() in text.lower() for e in task["expect_contains"])
+    return {"ok": hit, "reason": "命中标准答案" if hit else "答案内容不对"}

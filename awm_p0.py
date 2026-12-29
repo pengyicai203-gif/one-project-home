@@ -225,3 +225,10 @@ def register_optimize(sub):
     p = sub.add_parser("kv-plan", help="KV 量化计划")
     p.add_argument("--context-k", type=int, default=8)
     p.set_defaults(fn=lambda a: _emit(op.kv_plan(a.context_k)))
+
+
+def register_prompt(sub):
+    import awm_prompt as pr
+    p = sub.add_parser("prompt-translate", help="自然语言转专业提示词")
+    p.add_argument("text")
+    p.set_defaults(fn=lambda a: _emit(pr.translate(a.text)))
