@@ -9,7 +9,7 @@
 #   AWM_GUI_PORT 图形界面端口(默认 8765,被占用时换一个,如 18765)
 set -u
 
-CORE_FILES="awm.py awm_ext.py awm_mcp.py awm_tools.py awm_personal.py awm_macos.py awm_space.py awm_context.py awm_snapshot.py awm_tags.py awm_service.py awm_checkpoint.py awm_trash.py awm_p0.py awm_knowledge.py awm_capability.py awm_audit_light.py awm_reliability.py awm_policy.py awm_v03.py awm_v04.py awm_v05.py awm_v06.py awm_planner.py planner_scenarios.py awm_relay_loop.py awm_scheduler.py awm_optimize.py awm_eval.py awm_prompt.py gui.py"
+CORE_FILES="awm.py awm_ext.py awm_mcp.py awm_tools.py awm_personal.py awm_macos.py awm_space.py awm_context.py awm_snapshot.py awm_tags.py awm_service.py awm_checkpoint.py awm_trash.py awm_p0.py awm_knowledge.py awm_capability.py awm_audit_light.py awm_reliability.py awm_policy.py awm_v03.py awm_v04.py awm_v05.py awm_v06.py awm_planner.py planner_scenarios.py awm_relay_loop.py awm_scheduler.py awm_optimize.py awm_eval.py awm_prompt.py awm_pipeline.py awm_model.py awm_store.py awm_contract.py gui.py"
 
 say() { printf '%s\n' "$*"; }
 warn() { printf '警告:%s\n' "$*" >&2; }
