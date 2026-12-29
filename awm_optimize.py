@@ -24,11 +24,18 @@ def pack_context(chunks, query, token_budget=4000):
         if h not in seen:
             seen.add(h)
             uniq.append(c)
-    terms = set(re.findall(r"\w+", query.lower()))
+    def terms_of(text):
+        t = text.lower()
+        words = set(re.findall(r"[a-z0-9_]+", t))
+        han = re.findall(r"[\u4e00-\u9fff]", t)
+        words |= {"".join(han[i:i+2]) for i in range(len(han)-1)}
+        words |= set(han)
+        return words
+
+    terms = terms_of(query)
 
     def score(c):
-        words = set(re.findall(r"\w+", c.lower()))
-        return len(terms & words)
+        return len(terms & terms_of(c))
 
     ranked = sorted(uniq, key=score, reverse=True)
     kept, used = [], 0

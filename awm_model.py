@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""统一模型调用(架构v2病灶3:四处重复收敛到一处)。
+
+Ollama/OpenAI兼容双协议,统一超时/错误键/出口检查钩子。
+敏感内容永不送模型由调用方保证;绝不自动转云。
+"""
+import json
+import urllib.request
+
+
+def call(endpoint, model, prompt, timeout=120, temperature=0):
+    if not endpoint or not model:
+        return {"ok": False, "reason": "未给 endpoint/model"}
+    base = endpoint.rstrip("/")
+    if base.endswith("/v1"):
+        url = base + "/chat/completions"
+        body = {"model": model, "temperature": temperature,
+                "messages": [{"role": "user", "content": prompt}]}
+    else:
+        url = base + "/api/generate"
+        body = {"model": model, "prompt": prompt, "stream": False,
+                "options": {"temperature": temperature}}
+    req = urllib.request.Request(
+        url, data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode())
+    except Exception as e:
+        return {"ok": False, "reason": f"模型调用失败:{e}"}
+    text = data.get("response") or ""
+    if not text and data.get("choices"):
+        text = data["choices"][0]["message"]["content"]
+    return {"ok": True, "text": text,
+            "eval_count": data.get("eval_count"),
+            "eval_duration": data.get("eval_duration")}

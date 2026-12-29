@@ -231,4 +231,18 @@ def register_prompt(sub):
     import awm_prompt as pr
     p = sub.add_parser("prompt-translate", help="自然语言转专业提示词")
     p.add_argument("text")
-    p.set_defaults(fn=lambda a: _emit(pr.translate(a.text)))
+    p.set_defaults(fn=lambda a: _emit(pr.translate_v2(a.text)))
+
+
+def register_pipeline(sub):
+    import awm_pipeline as pl
+    p = sub.add_parser("run-task", help="默认任务管线(翻译+打包+校验)")
+    p.add_argument("text")
+    p.add_argument("--endpoint", default=None)
+    p.add_argument("--model", default=None)
+    p.add_argument("--context", default="")
+    p.add_argument("--entities", default="")
+    p.set_defaults(fn=lambda a: _emit(pl.run_task(
+        a.text, [a.context] if a.context else [],
+        [e for e in a.entities.split(",") if e],
+        endpoint=a.endpoint, model=a.model)))
