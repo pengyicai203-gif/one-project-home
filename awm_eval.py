@@ -25,17 +25,13 @@ TASKS = [
 
 
 def call_model(endpoint, model, prompt):
-    body = json.dumps({"model": model, "prompt": prompt,
-                       "stream": False}).encode()
-    req = urllib.request.Request(endpoint + "/api/generate", data=body,
-                                 headers={"Content-Type": "application/json"})
+    """走统一网关。"""
+    from awm_model import call
     t0 = time.time()
-    with urllib.request.urlopen(req, timeout=300) as r:
-        data = json.loads(r.read())
+    r = call(endpoint, model, prompt, timeout=300)
     dt = time.time() - t0
-    tokens = data.get("eval_count", 0)
-    return {"text": data.get("response", ""), "seconds": round(dt, 2),
-            "tok_s": round(tokens / dt, 1) if dt and tokens else None}
+    return {"text": r.get("text", ""), "seconds": round(dt, 2),
+            "tok_s": None}
 
 
 def run(endpoint=None, model=None):

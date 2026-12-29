@@ -93,6 +93,9 @@ def run_task(user_text, context_chunks=None, entities=None, endpoint=None,
 
     keys = (list(schema_keys) if schema_keys is not None
             else _DEFAULT_SCHEMA.get(translated["task"], []))
+    if keys:
+        prompt += "\n只输出JSON,字段必须 exactly: " + ",".join(keys)
+        base["prompt"] = prompt
     call = caller or (lambda ep, m, p: _call_ollama(
         ep, m, p, timeout=timeout, want_json=bool(keys)))
 

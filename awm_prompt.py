@@ -20,7 +20,7 @@ TASK_HINTS = [
 ]
 
 TEMPLATES = {
-    "classify": ("你是严谨的分类专家", "只输出JSON {\"category\": \"类别\"},category只能从给定类别选",
+    "classify": ("你是严谨的分类专家", "只输出JSON {\"category\": \"类别\"},category只能选:bug/功能/咨询/数据丢失",
                  ["类别是否在给定范围", "是否只输出JSON"]),
     "extract": ("你是信息抽取专家", "只输出JSON {\"need\": [...]},完整列出不遗漏",
                 ["上下文关键实体是否齐全", "JSON字段完整"]),
