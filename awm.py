@@ -7660,6 +7660,8 @@ def main(argv=None):
     awm_ext.register(sub)  # 扩展命令(见 awm_ext.py)
     import awm_service
     awm_service.register(sub)  # 后台守护命令(见 awm_service.py)
+    import awm_p0
+    awm_p0.register(sub)  # P0:checkpoint/接力包/删除保险
 
     args = ap.parse_args(argv)
     try:
