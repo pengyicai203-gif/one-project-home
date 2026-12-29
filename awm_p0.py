@@ -88,3 +88,18 @@ def register_audit(sub):
     p = sub.add_parser("security-report", help="安全审计轻量报告(配置体检+诱饵+风险)")
     p.add_argument("--root", default="."); p.add_argument("--home", default="")
     p.set_defaults(fn=lambda a: _emit(au.security_report(Path(a.root), a.home or None)))
+
+
+def register_reliability(sub):
+    import awm_reliability as rel
+    p = sub.add_parser("version-info", help="统一版本与构建来源")
+    p.set_defaults(fn=lambda a: _emit(rel.version_info()))
+    p = sub.add_parser("db-backup", help="SQLite 一致性备份+完整性校验")
+    p.add_argument("db"); p.add_argument("dest")
+    p.set_defaults(fn=lambda a: _emit(rel.sqlite_backup(a.db, a.dest)))
+    p = sub.add_parser("db-migrate", help="数据库迁移(失败恢复原库)")
+    p.add_argument("db")
+    p.set_defaults(fn=lambda a: _emit(rel.migrate(a.db)))
+    p = sub.add_parser("project-id", help="项目稳定身份(重复登记不变)")
+    p.add_argument("dir"); p.add_argument("--copy", action="store_true")
+    p.set_defaults(fn=lambda a: _emit(rel.project_identity(a.dir, a.copy)))
