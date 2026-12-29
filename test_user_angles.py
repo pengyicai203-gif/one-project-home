@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """用户使用角度补测(测试工程师新增):国际化/大文件/内存/冷启动/
 离线/重复初始化(升级幂等)/新手错误恢复。本地可跑部分。"""
-import resource
+try:
+    import resource
+except ImportError:
+    resource = None
 import subprocess
 import sys
 import tempfile
@@ -13,7 +16,7 @@ HERE = Path(__file__).parent
 
 def cli(*args, timeout=180):
     return subprocess.run([sys.executable, str(HERE / "awm.py"), *args],
-                          capture_output=True, text=True, timeout=timeout)
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
 
 
 def test_i18n():
@@ -63,6 +66,9 @@ def test_reinit_idempotent_and_large_file():
 
 def test_memory_loop():
     from awm_optimize import pack_context
+    if resource is None:
+        print("  memory loop skip (no resource module)")
+        return
     before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     for i in range(2000):
         pack_context([f"发票{i}", "审批单", "会议纪要" * 50], "发票报销")

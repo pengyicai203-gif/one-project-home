@@ -22,7 +22,7 @@ HELP_COMMANDS = ["init", "add-project", "ingest", "status", "doctor",
 
 def cli(*args, timeout=60):
     return subprocess.run([sys.executable, str(HERE / "awm.py"), *args],
-                          capture_output=True, text=True, timeout=timeout)
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
 
 
 def test_help_snapshot():

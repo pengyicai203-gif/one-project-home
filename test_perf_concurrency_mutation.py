@@ -19,7 +19,7 @@ HERE = Path(__file__).parent
 
 def cli(*args, timeout=300):
     return subprocess.run([sys.executable, str(HERE / "awm.py"), *args],
-                          capture_output=True, text=True, timeout=timeout)
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
 
 
 def test_perf_10k():
@@ -49,7 +49,7 @@ def test_perf_10k():
 def _lock_worker(root, target, tool, q):
     r = subprocess.run([sys.executable, str(HERE / "awm.py"), "lock",
                         root, "--file", target, "--tool", tool, "--json"],
-                       capture_output=True, text=True, timeout=60)
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
     q.put((r.returncode, r.stdout.strip()[:80]))
 
 
@@ -107,7 +107,7 @@ def test_mutation_sample():
                 src.replace(old, new, 1), encoding="utf-8")
             code = f"import awm_optimize as m; {check}"
             r = subprocess.run([sys.executable, "-c", code], cwd=td,
-                               capture_output=True, text=True, timeout=60)
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
             status = "已抓住" if r.returncode != 0 else "存活(盲区!)"
             killed += r.returncode != 0
             print(f"  变异[{name}]: {status}")

@@ -18,7 +18,7 @@ HERE = Path(__file__).parent
 
 def cli(*args, timeout=90):
     return subprocess.run([sys.executable, str(HERE / "awm.py"), *args],
-                          capture_output=True, text=True, timeout=timeout)
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
 
 
 def test_journey():

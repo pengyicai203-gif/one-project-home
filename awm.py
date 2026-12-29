@@ -4766,13 +4766,21 @@ def is_blocked_read_path(root: Path, path) -> bool:
         return True
     if is_blocked_read_name(p.name):
         return True
-    try:
-        with connect(root) as con:
-            row = con.execute("SELECT path FROM injected_configs WHERE path=?",
-                              (str(p if p.is_absolute() else (root / p).resolve()),)).fetchone()
-        return row is not None
-    except Exception:
-        return False
+    # H5:注入清单缓存10秒,避免逐文件开连接
+    import time as _t
+    key = str(root)
+    cache = globals().setdefault("_injected_cache", {})
+    hit = cache.get(key)
+    if not hit or _t.time() - hit[0] > 10:
+        try:
+            with connect(root) as con:
+                paths = {r[0] for r in con.execute(
+                    "SELECT path FROM injected_configs")}
+        except Exception:
+            paths = set()
+        cache[key] = (_t.time(), paths)
+        hit = cache[key]
+    return str(p if p.is_absolute() else (root / p).resolve()) in hit[1]
 
 
 _INJECTED_CACHE = {}
