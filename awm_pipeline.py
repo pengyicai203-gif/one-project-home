@@ -37,6 +37,14 @@ def _call_ollama(endpoint, model, prompt, timeout=120, want_json=False):
 
 
 def _validate(answer, schema_keys, entities):
+    # 空清单视为失败(偶发空答重试补回)
+    try:
+        import json as _j
+        d = _j.loads(answer)
+        if isinstance(d, dict) and any(v == [] for v in d.values()):
+            return {"ok": False, "reason": "空清单,缺失实体:" + ",".join(entities or [])}
+    except Exception:
+        pass
     """结构化校验 + 实体完整性校验,合并重试提示。"""
     schema = (validate_output(answer, schema_keys)
               if schema_keys else {"ok": True, "skipped": True})
