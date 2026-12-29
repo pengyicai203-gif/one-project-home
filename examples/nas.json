@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "device": {
+    "platform": "apple_silicon", "topology": "unified", "state": "unknown",
+    "ram": {"total": "16GiB", "reserve": "6GiB", "committed": "0B", "runtime": "2GiB"}
+  },
+  "model": {
+    "format": "mlx", "quant": "4bit", "weights": null,
+    "attention": "standard", "layers": 36, "kv_heads": 8, "head_dim": 128,
+    "context_limit": null, "license": "unknown"
+  },
+  "task": {"context": 4096, "parallel": 1, "kv_dtype": "f16"},
+  "storage": {"kind": "nas", "online": "yes", "read_bandwidth": "125MB/s"},
+  "engines": [{"name": "mlx-lm", "backend": "metal", "local": "yes", "support": "unknown"}]
+}

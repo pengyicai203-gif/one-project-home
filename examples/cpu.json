@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "device": {
+    "platform": "linux", "topology": "cpu", "state": "normal",
+    "ram": {"total": "8GiB", "reserve": "3GiB", "committed": "256MiB", "runtime": "1GiB"}
+  },
+  "model": {
+    "format": "ollama", "quant": "q4_k_m",
+    "weights": {"source": "actual", "size": "2GiB"},
+    "attention": "standard", "layers": 24, "kv_heads": 4, "head_dim": 128,
+    "context_limit": 8192, "license": "yes"
+  },
+  "task": {"context": 4096, "parallel": 1, "kv_dtype": "f16"},
+  "storage": {"kind": "internal_ssd", "online": "yes", "read_bandwidth": "2GB/s"},
+  "engines": [{"name": "ollama", "backend": "cpu", "local": "yes", "support": "yes"}]
+}

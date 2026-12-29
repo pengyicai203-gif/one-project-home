@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "device": {
+    "platform": "apple_silicon", "topology": "unified", "state": "normal",
+    "ram": {"total": "16GiB", "reserve": "6GiB", "committed": "0B", "runtime": "2GiB"}
+  },
+  "model": {
+    "format": "gguf", "quant": "q4_k_m",
+    "weights": {"source": "estimate", "size": "5.03GB", "error_pct": 5},
+    "attention": "standard", "layers": 36, "kv_heads": 8, "head_dim": 128,
+    "context_limit": 32768, "license": "yes"
+  },
+  "task": {"context": 8192, "parallel": 1, "kv_dtype": "f16"},
+  "storage": {"kind": "internal_ssd", "online": "yes", "read_bandwidth": null},
+  "engines": [{"name": "llama.cpp", "backend": "metal", "local": "yes", "support": "yes"}]
+}

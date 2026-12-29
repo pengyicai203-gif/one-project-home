@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "device": {
+    "platform": "windows", "topology": "discrete", "state": "normal",
+    "ram": {"total": "32GiB", "reserve": "8GiB", "committed": "1GiB", "runtime": "2GiB"},
+    "vram": {"total": "8GiB", "reserve": "1GiB", "committed": "0B", "runtime": "1GiB"}
+  },
+  "model": {
+    "format": "gguf", "quant": "q5_k_m",
+    "weights": {"source": "actual", "size": "6GiB"},
+    "attention": "standard", "layers": 32, "kv_heads": 8, "head_dim": 128,
+    "context_limit": 16384, "license": "yes"
+  },
+  "task": {"context": 8192, "parallel": 1, "kv_dtype": "f16"},
+  "storage": {"kind": "external_ssd", "online": "yes", "read_bandwidth": "1.5GiB/s"},
+  "engines": [
+    {"name": "llama.cpp", "backend": "cuda", "local": "yes", "support": "yes"},
+    {"name": "llama.cpp", "backend": "cpu", "local": "yes", "support": "yes"}
+  ]
+}
