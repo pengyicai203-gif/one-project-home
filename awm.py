@@ -7661,7 +7661,7 @@ def main(argv=None):
     import awm_service
     awm_service.register(sub)  # 后台守护命令(见 awm_service.py)
     import awm_p0
-    awm_p0.register(sub); awm_p0.register_knowledge(sub); awm_p0.register_capability(sub)
+    awm_p0.register(sub); awm_p0.register_knowledge(sub); awm_p0.register_capability(sub); awm_p0.register_audit(sub)
 
     args = ap.parse_args(argv)
     try:

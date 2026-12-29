@@ -78,3 +78,13 @@ def register_capability(sub):
     p = sub.add_parser("capability-scan", help="MCP/skill 统一清单与风险标记(只读扫描)")
     p.add_argument("--home", default="")
     p.set_defaults(fn=lambda a: _emit(cap.capability_scan(a.home or None)))
+
+
+def register_audit(sub):
+    import awm_audit_light as au
+    p = sub.add_parser("decoy-arm", help="在敏感区旁布设安全诱饵文件")
+    p.add_argument("--root", default=".")
+    p.set_defaults(fn=lambda a: _emit(au.decoy_arm(Path(a.root))))
+    p = sub.add_parser("security-report", help="安全审计轻量报告(配置体检+诱饵+风险)")
+    p.add_argument("--root", default="."); p.add_argument("--home", default="")
+    p.set_defaults(fn=lambda a: _emit(au.security_report(Path(a.root), a.home or None)))
