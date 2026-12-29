@@ -86,8 +86,8 @@ def _scan_files(roots, root, max_files, max_depth):
     cache_hits = []     # {path,kind}
     skipped_sensitive = 0
     truncated = False
-    vault = root / awm.SENSITIVE_DIR
-    index_dir = root / ".index"
+    vault_r = (root / awm.SENSITIVE_DIR).resolve()
+    index_r = (root / ".index").resolve()
     for base in roots:
         base = Path(base).expanduser()
         if not base.is_dir() or awm.is_link_path(base):
@@ -100,7 +100,7 @@ def _scan_files(roots, root, max_files, max_depth):
                 p = Path(dirpath) / d
                 if awm.is_link_path(p):
                     continue
-                if p.resolve() in (vault.resolve(), index_dir.resolve()):
+                if p.resolve() in (vault_r, index_r):
                     continue
                 if d in CACHE_DIRS and depth < max_depth:
                     cache_hits.append(p)

@@ -3374,20 +3374,17 @@ def cmd_search(args):
 
 
 def projects_data(con):
-    projects = []
-    for proj in load_projects(con):
-        n = con.execute("SELECT COUNT(*) c FROM files WHERE project=? AND status!='丢失'",
-                        (proj["name"],)).fetchone()["c"]
-        _lc = "活跃"
-        try:
-            _r = con.execute("SELECT lifecycle FROM projects WHERE name=?",
-                             (proj["name"],)).fetchone()
-            if _r:
-                _lc = _r["lifecycle"] or "活跃"
-        except Exception:
-            pass
-        projects.append({"name": proj["name"], "file_count": n, "lifecycle": _lc,
-                         "aliases": proj["aliases"], "keywords": proj["keywords"]})
+    counts = {r["project"]: r["c"] for r in con.execute(
+        "SELECT project, COUNT(*) c FROM files WHERE status!='丢失' GROUP BY project")}
+    try:
+        lifecycles = {r["name"]: (r["lifecycle"] or "活跃") for r in con.execute(
+            "SELECT name, lifecycle FROM projects")}
+    except Exception:
+        lifecycles = {}
+    projects = [{"name": proj["name"], "file_count": counts.get(proj["name"], 0),
+                 "lifecycle": lifecycles.get(proj["name"], "活跃"),
+                 "aliases": proj["aliases"], "keywords": proj["keywords"]}
+                for proj in load_projects(con)]
     pending = con.execute("SELECT COUNT(*) c FROM files WHERE status='待归类'").fetchone()["c"]
     inst = installers_data(con)
     dup = con.execute("SELECT COUNT(*) c, COALESCE(SUM(size),0) s FROM files WHERE status='重复'").fetchone()

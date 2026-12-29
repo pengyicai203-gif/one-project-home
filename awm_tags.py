@@ -80,12 +80,28 @@ def _tags_of(con, file_id):
         (file_id,))]
 
 
-def _compact(root, con, row):
-    fav = con.execute("SELECT 1 FROM favorites WHERE file_id=?",
-                      (row["id"],)).fetchone() is not None
+def _compact(root, con, row, favs=None, tags_map=None):
+    fav = (row["id"] in favs) if favs is not None else con.execute(
+        "SELECT 1 FROM favorites WHERE file_id=?", (row["id"],)).fetchone() is not None
+    tags = tags_map.get(row["id"], []) if tags_map is not None else _tags_of(con, row["id"])
     return {"id": row["id"], "name": row["name"], "path": row["path"],
             "project": row["project"] or "待归类", "type": row["type"],
-            "favorite": fav, "tags": _tags_of(con, row["id"])}
+            "favorite": fav, "tags": tags}
+
+
+def _compact_many(root, con, rows):
+    ids = [r["id"] for r in rows]
+    if not ids:
+        return []
+    ph = ",".join("?" * len(ids))
+    favs = {r[0] for r in con.execute(
+        f"SELECT file_id FROM favorites WHERE file_id IN ({ph})", ids)}
+    tags_map = {}
+    for r in con.execute(
+            f"SELECT * FROM file_tags WHERE file_id IN ({ph}) ORDER BY source, tag_code", ids):
+        tags_map.setdefault(r["file_id"], []).append(
+            {"code": r["tag_code"], "zh": r["tag_zh"], "en": r["tag_en"], "source": r["source"]})
+    return [_compact(root, con, r, favs, tags_map) for r in rows]
 
 
 def tag_add_data(root, ref, tag):
@@ -214,7 +230,7 @@ def favorites_data(root, limit=50):
             (max(1, min(int(limit or 50), 200)),))
             if not awm.blocked_file_row(root, r)]
         return {"ok": True, "count": len(rows),
-                "files": [_compact(root, con, r) for r in rows]}
+                "files": _compact_many(root, con, rows)}
 
 
 def tag_list_data(root):
@@ -258,7 +274,7 @@ def tag_search_data(root, keyword="", favorites_only=False, limit=20):
                 if not awm.blocked_file_row(root, r)]
         rows = rows[:max(1, min(int(limit or 20), 100))]
         return {"ok": True, "keyword": kw, "count": len(rows),
-                "files": [_compact(root, con, r) for r in rows]}
+                "files": _compact_many(root, con, rows)}
 
 
 def register_tags(sub, add):
