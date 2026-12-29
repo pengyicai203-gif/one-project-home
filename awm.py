@@ -6088,7 +6088,7 @@ def doctor_data(root: Path, con):
     else:
         add("目录结构", "ok", "项目区/待归类/安装包/重复/敏感外区内区齐全")
 
-    rows = con.execute("SELECT * FROM files WHERE status!='丢失'").fetchall()
+    rows = con.execute("SELECT id,path,sensitive FROM files WHERE status!='丢失'").fetchall()
     # 外接盘资产本机缺失是正常状态(与 sync 同口径),不算失效路径
     _has_loc = con.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='asset_locations'"
