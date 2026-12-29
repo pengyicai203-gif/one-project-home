@@ -10,6 +10,7 @@ import json
 import subprocess
 import time
 from pathlib import Path
+from awm_store import file_sha256
 
 KEEP = 20
 SKIP_DIRS = {".git", ".index", "__pycache__", "node_modules", ".venv"}
@@ -28,7 +29,7 @@ def _scan(proj: Path):
             continue
         if p.is_file() and not p.is_symlink():
             try:
-                h = hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+                h = file_sha256(p, 16)
                 st = p.stat()
             except OSError:
                 continue

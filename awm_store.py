@@ -66,3 +66,14 @@ def events_since(root, since=0, layer=None):
                     out.append(e)
     return {"ok": True, "events": out,
             "cursor": out[-1]["seq"] if out else since}
+
+
+def file_sha256(path, truncate=None):
+    """流式哈希,大文件不吃内存(H3)。"""
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    d = h.hexdigest()
+    return d[:truncate] if truncate else d

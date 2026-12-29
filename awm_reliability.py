@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import uuid
 from pathlib import Path
+from awm_store import file_sha256
 
 
 def version_info():
@@ -47,7 +48,7 @@ def sqlite_backup(db_path, dest_path):
         check.close()
     return {"ok": result == "ok", "dest": str(dest), "tables": tables,
             "integrity": result,
-            "sha256": hashlib.sha256(dest.read_bytes()).hexdigest()[:16]}
+            "sha256": file_sha256(dest, 16)}
 
 
 MIGRATIONS = [

@@ -8,7 +8,7 @@ import json
 import urllib.request
 
 
-def call(endpoint, model, prompt, timeout=120, temperature=0):
+def call(endpoint, model, prompt, timeout=120, temperature=0, want_json=False):
     if not endpoint or not model:
         return {"ok": False, "reason": "未给 endpoint/model"}
     base = endpoint.rstrip("/")
@@ -19,7 +19,12 @@ def call(endpoint, model, prompt, timeout=120, temperature=0):
     else:
         url = base + "/api/generate"
         body = {"model": model, "prompt": prompt, "stream": False,
+                "keep_alive": "30m",
                 "options": {"temperature": temperature}}
+        if want_json:  # 快速路径:关思考/小窗口/限长
+            body["format"] = "json"
+            body["think"] = False
+            body["options"].update({"num_predict": 256, "num_ctx": 2048})
     req = urllib.request.Request(
         url, data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"})

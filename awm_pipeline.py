@@ -22,28 +22,18 @@ import urllib.request
 from awm_optimize import entity_verifier, pack_context, prefix_cache_key
 from awm_optimize import validate_output
 from awm_prompt import translate_v2
+from awm_model import call as _gateway_call
 
 # 任务类型 -> 默认必填 JSON 键(提示词模板已要求只输出 JSON 的任务)
 _DEFAULT_SCHEMA = {"classify": ["category"]}
 
 
 def _call_ollama(endpoint, model, prompt, timeout=120, want_json=False):
-    """调本地 Ollama /api/generate,返回响应文本。失败抛异常由上层处理。"""
-    payload = {"model": model, "prompt": prompt, "stream": False,
-               "keep_alive": "5m", "options": {"temperature": 0}}
-    if want_json:  # 结构化任务关思考限长,防慢到不可交互
-        payload["think"] = False
-        payload["options"]["num_predict"] = 512
-    if want_json:
-        payload["format"] = "json"
-    req = urllib.request.Request(
-        str(endpoint).rstrip("/") + "/api/generate",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    text = data.get("response", "")
-    return text if isinstance(text, str) else json.dumps(text, ensure_ascii=False)
+    """走统一模型网关;结构化任务快速路径。失败抛异常由上层处理。"""
+    r = _gateway_call(endpoint, model, prompt, timeout=timeout, want_json=want_json)
+    if not r["ok"]:
+        raise OSError(r["reason"])
+    return r["text"]
 
 
 def _validate(answer, schema_keys, entities):

@@ -48,6 +48,10 @@ def register(sub):
     p.add_argument("--root", default=".")
     p.set_defaults(fn=lambda a: _emit(tr.trash_list(Path(a.root))))
 
+    p = sub.add_parser("trash-purge", help="清理保险箱过期文件")
+    p.add_argument("--root", default=".")
+    p.add_argument("--days", type=int, default=30)
+    p.set_defaults(fn=lambda a: _emit(tr.trash_purge(Path(a.root), a.days)))
     p = sub.add_parser("trash-restore", help="从保险箱恢复文件")
     p.add_argument("id")
     p.add_argument("--root", default=".")

@@ -3,8 +3,8 @@
 import hashlib
 import json
 import shutil
-import time
 from pathlib import Path
+from awm_store import file_sha256
 
 
 def _reg(root):
@@ -33,16 +33,16 @@ def replica_sync(root, asset, source, dest_dir):
         return {"ok": False, "error": "源文件不存在或设备离线"}
     dest = Path(dest_dir) / src.name
     dest.parent.mkdir(parents=True, exist_ok=True)
-    src_hash = hashlib.sha256(src.read_bytes()).hexdigest()
+    src_hash = file_sha256(src)
     if dest.is_file():
-        dest_hash = hashlib.sha256(dest.read_bytes()).hexdigest()
+        dest_hash = file_sha256(dest)
         if dest_hash == src_hash:
             return {"ok": True, "action": "already-synced", "dest": str(dest)}
         return {"ok": False, "action": "conflict-preview",
                 "dest": str(dest), "note": "目标已有不同内容,不自动覆盖"}
     tmp = dest.with_suffix(dest.suffix + ".oph-tmp")
     shutil.copy2(src, tmp)
-    if hashlib.sha256(tmp.read_bytes()).hexdigest() != src_hash:
+    if file_sha256(tmp) != src_hash:
         tmp.unlink(missing_ok=True)
         return {"ok": False, "error": "复制校验失败,已清理临时文件"}
     tmp.rename(dest)

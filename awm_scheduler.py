@@ -4,7 +4,6 @@
 OPH 负责权限/预算/调度决策,计算交给已有引擎:
 Ollama / llama.cpp / MLX / LM Studio。零模型路径保留,绝不自动转云。
 """
-import json
 import shutil
 import urllib.request
 from pathlib import Path

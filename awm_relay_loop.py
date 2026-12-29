@@ -8,6 +8,7 @@ import hashlib
 import json
 import time
 from pathlib import Path
+from awm_store import file_sha256
 
 
 def _store(root):
@@ -24,7 +25,7 @@ def approve(root, project, file_rel, decision="批准"):
     f = proj / file_rel
     if not f.is_file():
         return {"ok": False, "error": "文件不存在"}
-    digest = hashlib.sha256(f.read_bytes()).hexdigest()
+    digest = file_sha256(f)
     sp = _store(root)
     data = json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else {}
     data.setdefault(project, {})[file_rel] = {
@@ -50,7 +51,7 @@ def handoff_verify(root, project):
         f = proj / rel
         if not f.is_file():
             stale.append({"file": rel, "reason": "批准版已删除"})
-        elif hashlib.sha256(f.read_bytes()).hexdigest() != info["sha256"]:
+        elif file_sha256(f) != info["sha256"]:
             stale.append({"file": rel, "reason": "批准后被修改",
                           "decision": info["decision"]})
         else:

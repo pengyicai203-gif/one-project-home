@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """OPH-009~016 v0.3 第二组:新鲜度/接力状态/统一查询/适配器/透明报告/发布检查。"""
-import hashlib
 import json
 import time
 from pathlib import Path

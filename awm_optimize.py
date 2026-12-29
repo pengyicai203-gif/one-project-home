@@ -195,3 +195,5 @@ def validate_enum(answer, field, allowed):
         return {"ok": False, "reason": f"{field}不在值域",
                 "retry_hint": f"{field}只能是{allowed}之一,请重新分类"}
     return {"ok": True}
+
+

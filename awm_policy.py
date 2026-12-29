@@ -10,6 +10,7 @@ import json
 import re
 import time
 from pathlib import Path
+from awm_store import file_sha256
 
 SECRET_FILE = re.compile(
     r"(\.env$|\.pem$|\.key$|id_rsa|credentials|secret)", re.I)
@@ -60,7 +61,7 @@ def revision_scan(root, project):
                                   for p in f.parts):
             continue
         rel = str(f.relative_to(proj))
-        current[rel] = hashlib.sha256(f.read_bytes()).hexdigest()[:16]
+        current[rel] = file_sha256(f, 16)
     sp = _state(root)
     old = {}
     if sp.is_file():
