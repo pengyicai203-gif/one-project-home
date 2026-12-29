@@ -3267,7 +3267,11 @@ def search_data(con, project="", type_="", keyword="", limit=5, include_dupes=Fa
         sql += " AND status != '重复'"  # 默认只给保留份,省 token
     if not all_versions:
         sql += " AND COALESCE(is_final,1) = 1"  # 默认只回当前最终版,旧版用 history/--all-versions
-    _fcols = [r[1] for r in con.execute("PRAGMA table_info(files)")]
+    global _FCOLS_CACHE
+    try:
+        _fcols = _FCOLS_CACHE
+    except NameError:
+        _fcols = _FCOLS_CACHE = [r[1] for r in con.execute("PRAGMA table_info(files)")]
     if "version_state" in _fcols and not include_deprecated:
         sql += " AND COALESCE(version_state,'可用') != '废弃'"  # 废弃版默认不回
     params = []
