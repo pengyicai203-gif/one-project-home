@@ -10,7 +10,7 @@ import json
 import subprocess
 import time
 from pathlib import Path
-from awm_store import file_sha256
+from awm_store import file_sha256, emit
 
 KEEP = 20
 SKIP_DIRS = {".git", ".index", "__pycache__", "node_modules", ".venv"}
@@ -22,20 +22,25 @@ def _store(root: Path) -> Path:
     return d
 
 
-def _scan(proj: Path):
+def _scan(proj: Path, prev=None):
+    prev = prev or {}
     files = []
     for p in sorted(proj.rglob("*")):
         if any(part in SKIP_DIRS for part in p.parts):
             continue
         if p.is_file() and not p.is_symlink():
             try:
-                h = file_sha256(p, 16)
                 st = p.stat()
+                rel = str(p.relative_to(proj))
+                old = prev.get(rel)
+                if old and old.get("size") == st.st_size and old.get("mtime") == int(st.st_mtime):
+                    h = old["sha256_16"]  # 预筛:大小+mtime未变跳过哈希
+                else:
+                    h = file_sha256(p, 16)
             except OSError:
                 continue
-            files.append({"path": str(p.relative_to(proj)),
-                          "size": st.st_size, "mtime": int(st.st_mtime),
-                          "sha256_16": h})
+            files.append({"path": rel, "size": st.st_size,
+                          "mtime": int(st.st_mtime), "sha256_16": h})
     return files
 
 
@@ -60,7 +65,16 @@ def checkpoint_create(root, project, note=""):
         proj = root / project
     if not proj.is_dir():
         return {"ok": False, "error": f"项目不存在: {project}"}
-    files = _scan(proj)
+    store0 = _store(root)
+    prev = {}
+    olds0 = sorted(store0.glob(f"{project}-*.json"))
+    if olds0:
+        try:
+            prev = {f["path"]: f for f in json.loads(
+                olds0[-1].read_text(encoding="utf-8")).get("files", [])}
+        except Exception:
+            prev = {}
+    files = _scan(proj, prev)
     ts = time.strftime("%Y%m%d-%H%M%S")
     data = {"project": project, "ts": ts, "note": note,
             "file_count": len(files),
@@ -75,6 +89,7 @@ def checkpoint_create(root, project, note=""):
     olds = sorted(store.glob(f"{project}-*.json"))
     for old in olds[:-KEEP]:
         old.unlink(missing_ok=True)
+    emit(root, "memory", "checkpoint_created", project, path.name)
     return {"ok": True, "checkpoint": path.name,
             "file_count": data["file_count"],
             "total_size": data["total_size"]}
