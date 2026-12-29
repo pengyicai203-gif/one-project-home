@@ -5,6 +5,10 @@ from pathlib import Path
 
 
 def _emit(data):
+    import os
+    if os.environ.get("AWM_ENVELOPE") == "1":
+        from awm_contract import envelope
+        data = envelope(data, layer="cli", module="p0")
     print(json.dumps(data, ensure_ascii=False, indent=1))
     return 0 if data.get("ok") else 1
 
