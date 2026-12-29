@@ -57,7 +57,25 @@ def handoff_verify(root, project):
                           "decision": info["decision"]})
         else:
             ok_list.append(rel)
-    return {"ok": not stale, "project": project,
+    changes = []
+    ck = sorted((root / ".index" / "checkpoints").glob(f"{project}-*.json")) \
+        if (root / ".index" / "checkpoints").is_dir() else []
+    if ck:
+        try:
+            from awm_checkpoint import _scan
+            old = {f["path"]: f for f in json.loads(
+                ck[-1].read_text(encoding="utf-8")).get("files", [])}
+            new = {f["path"]: f for f in _scan(proj, old)}
+            for rel in sorted(set(old) | set(new)):
+                if rel not in old:
+                    changes.append({"file": rel, "change": "新增"})
+                elif rel not in new:
+                    changes.append({"file": rel, "change": "删除"})
+                elif old[rel]["sha256_16"] != new[rel]["sha256_16"]:
+                    changes.append({"file": rel, "change": "修改"})
+        except Exception:
+            changes = []
+    return {"ok": not stale, "project": project, "checkpoint_changes": changes,
             "approved_intact": ok_list, "stale": stale,
             "coverage": "只校验已批准版本;未批准的普通文件变化不在覆盖范围,"
                         "交接前请先 checkpoint 或 approve 关键文件",
