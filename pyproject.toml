@@ -21,4 +21,4 @@ crypto = ["cryptography>=42"]
 awm = "awm:main"
 
 [tool.setuptools]
-py-modules = ["awm", "awm_ext", "awm_mcp", "awm_tools", "awm_personal", "awm_macos", "awm_space", "awm_context", "awm_snapshot", "awm_tags", "awm_service", "awm_checkpoint", "awm_trash", "awm_p0", "gui"]
+py-modules = ["awm", "awm_ext", "awm_mcp", "awm_tools", "awm_personal", "awm_macos", "awm_space", "awm_context", "awm_snapshot", "awm_tags", "awm_service", "awm_checkpoint", "awm_trash", "awm_p0", "awm_knowledge", "gui"]

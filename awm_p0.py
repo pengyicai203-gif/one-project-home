@@ -53,3 +53,21 @@ def register(sub):
     p.add_argument("--root", default=".")
     p.set_defaults(fn=lambda a: _emit(
         tr.trash_restore(Path(a.root), a.id)))
+
+
+def register_knowledge(sub):
+    import awm_knowledge as kb
+    p = sub.add_parser("kb-add", help="登记知识库(Obsidian/Notion导出/Markdown目录)")
+    p.add_argument("name"); p.add_argument("path")
+    p.add_argument("--root", default="."); p.add_argument("--kind", default="obsidian")
+    p.set_defaults(fn=lambda a: _emit(kb.kb_add(Path(a.root), a.name, a.path, a.kind)))
+    p = sub.add_parser("kb-list", help="知识库区清单")
+    p.add_argument("--root", default=".")
+    p.set_defaults(fn=lambda a: _emit(kb.kb_list(Path(a.root))))
+    p = sub.add_parser("kb-search", help="跨知识库统一搜索")
+    p.add_argument("query"); p.add_argument("--root", default=".")
+    p.set_defaults(fn=lambda a: _emit(kb.kb_search(Path(a.root), a.query)))
+    p = sub.add_parser("kb-read", help="读已登记知识库内单篇笔记")
+    p.add_argument("vault"); p.add_argument("path")
+    p.add_argument("--root", default=".")
+    p.set_defaults(fn=lambda a: _emit(kb.kb_read(Path(a.root), a.vault, a.path)))
