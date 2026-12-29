@@ -2183,7 +2183,11 @@ def cmd_finetune_export(args):
 
 def cmd_init(args):
     root = Path(args.root).expanduser().resolve()
-    (root / "projects").mkdir(parents=True, exist_ok=True)
+    try:
+        (root / "projects").mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        print(f"无法创建工作区:目录不可写({e})。请换一个有写入权限的位置。")
+        return 1
     (root / "待归类").mkdir(parents=True, exist_ok=True)
     (root / "shared").mkdir(parents=True, exist_ok=True)
     for d in ("软件安装包", "重复文件"):
