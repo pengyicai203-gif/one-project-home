@@ -103,3 +103,16 @@ def register_reliability(sub):
     p = sub.add_parser("project-id", help="项目稳定身份(重复登记不变)")
     p.add_argument("dir"); p.add_argument("--copy", action="store_true")
     p.set_defaults(fn=lambda a: _emit(rel.project_identity(a.dir, a.copy)))
+
+
+def register_policy(sub):
+    import awm_policy as pol
+    p = sub.add_parser("access-check", help="统一权限策略检查")
+    p.add_argument("path")
+    p.set_defaults(fn=lambda a: _emit(pol.check_access(a.path)))
+    p = sub.add_parser("model-egress", help="模型请求出口判定")
+    p.add_argument("endpoint"); p.add_argument("--allow", default="")
+    p.set_defaults(fn=lambda a: _emit(pol.model_egress(a.endpoint, [a.allow] if a.allow else [])))
+    p = sub.add_parser("revision-scan", help="文件修订扫描(改稿/改名/删除)")
+    p.add_argument("project"); p.add_argument("--root", default=".")
+    p.set_defaults(fn=lambda a: _emit(pol.revision_scan(Path(a.root), a.project)))
