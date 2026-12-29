@@ -3427,6 +3427,13 @@ def cmd_sync(args):
     if root is None:
         return 1
     with connect(root) as con:
+        # H1预筛:已知路径+大小未变跳过哈希
+        _known = {}
+        try:
+            for _r in con.execute("SELECT path, size, hash FROM files"):
+                _known[_r[0]] = (_r[1], _r[2])
+        except Exception:
+            pass
         on_disk = {}  # hash -> (path, size)
         for base in [root / "projects", root / "待归类", root / "shared",
                      root / "软件安装包", root / "重复文件"]:
@@ -3439,7 +3446,10 @@ def cmd_sync(args):
                     continue  # 链接不跟随、不哈希、不登记;rglob 已限定在工作区非敏感区内,无需逐文件 resolve
                 if p.is_file() and not p.name.startswith(".") and ".oph" not in p.relative_to(root).parts \
                         and not is_blocked_read_name(p.name):
-                    on_disk.setdefault(file_hash(p), []).append(p)
+                    rel = str(p.relative_to(root))
+                    k = _known.get(rel)
+                    h = k[1] if k and k[0] == p.stat().st_size else file_hash(p)
+                    on_disk.setdefault(h, []).append(p)
         updated = lost = added = 0
         known_hashes = set()
         claimed = set()
