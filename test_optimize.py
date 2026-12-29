@@ -27,3 +27,7 @@ from awm_optimize import entity_verifier
 assert not entity_verifier('{"need":["发票"]}', ["发票","审批单"])["ok"]
 assert entity_verifier('{"need":["发票","审批单"]}', ["发票","审批单"])["ok"]
 print("verifier ok")
+from awm_optimize import validate_enum
+assert not validate_enum('{"category":"data_loss"}',"category",["bug","功能","咨询"])["ok"]
+assert validate_enum('{"category":"bug"}',"category",["bug","功能","咨询"])["ok"]
+print("enum ok")

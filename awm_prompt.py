@@ -95,7 +95,7 @@ def translate_v2(user_text, context=""):
         if key in user_text:
             terms += words
     lines = [f"目标:{user_text.strip()}",
-             "先用你自己的话复述目标,确认无误再动手。",
+             "复杂任务先用一句话复述目标,简单任务直接做。",
              "基于实际证据回答,不编造。"]
     if terms:
         lines.append("专业词参考:" + "、".join(terms))

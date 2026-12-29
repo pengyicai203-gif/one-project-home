@@ -31,6 +31,9 @@ def _call_ollama(endpoint, model, prompt, timeout=120, want_json=False):
     """调本地 Ollama /api/generate,返回响应文本。失败抛异常由上层处理。"""
     payload = {"model": model, "prompt": prompt, "stream": False,
                "keep_alive": "5m", "options": {"temperature": 0}}
+    if want_json:  # 结构化任务关思考限长,防慢到不可交互
+        payload["think"] = False
+        payload["options"]["num_predict"] = 512
     if want_json:
         payload["format"] = "json"
     req = urllib.request.Request(

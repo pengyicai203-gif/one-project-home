@@ -181,3 +181,17 @@ def entity_verifier(answer, entities):
     return {"ok": False, "missing": missing,
             "retry_hint": f"上下文还提到{'、'.join(missing)},"
                           "它们是否也相关?请重新完整列出"}
+
+
+def validate_enum(answer, field, allowed):
+    """枚举值域校验:分类答案必须在给定类别内。"""
+    import json as _json
+    try:
+        data = _json.loads(answer[answer.index("{"):answer.rindex("}")+1])
+    except Exception:
+        return {"ok": False, "reason": "不是JSON",
+                "retry_hint": f"只输出JSON,{field}从{allowed}选"}
+    if data.get(field) not in allowed:
+        return {"ok": False, "reason": f"{field}不在值域",
+                "retry_hint": f"{field}只能是{allowed}之一,请重新分类"}
+    return {"ok": True}
