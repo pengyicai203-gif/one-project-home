@@ -58,7 +58,9 @@ def handoff_verify(root, project):
             ok_list.append(rel)
     return {"ok": not stale, "project": project,
             "approved_intact": ok_list, "stale": stale,
-            "verdict": "可安全交接" if not stale else "警告:有批准版已变化"}
+            "coverage": "只校验已批准版本;未批准的普通文件变化不在覆盖范围,"
+                        "交接前请先 checkpoint 或 approve 关键文件",
+            "verdict": "可安全交接(批准版)" if not stale else "警告:有批准版已变化"}
 
 
 def quickstart(root):
