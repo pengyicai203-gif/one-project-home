@@ -274,3 +274,113 @@
 优化目的是让用户更顺畅更好用,绝不能影响正常使用、不能让用户用得更差。
 快速路径只用于结构化任务,普通对话不关思考不缩窗口;任何优化须模拟用户
 测试验证好用/能用/稳定后才默认开启,变差立即回退。
+
+---
+
+## 附录 A:脊柱接线顺序设计(2026-12-30)
+
+> 只出设计,不改代码。基于脊柱起步后的实际代码核对。
+
+### A.1 脊柱现状(已核实)
+
+| 脊柱 | 已落地 | 生产调用 | 未接 |
+|---|---|---|---|
+| awm_store | LAYOUT 登记 6 项、save/load_json 原子写、emit/events_since 事件、file_sha256 流式哈希 | file_sha256 被 checkpoint/reliability/policy/relay_loop/v06 共 5 处使用 | save/load/emit 只有 test_store 在用,无生产调用 |
+| awm_contract | envelope() 结果信封 | 无 | 只有 test_contract;四个出口(_emit 等)均未接 |
+| awm_model(网关) | Ollama/OpenAI 双协议、统一超时与错误键、want_json 快速路径 | awm_pipeline 已走网关 | awm_eval.call_model、awm_ext 视觉调用、awm._model_post(分类/摘要/嵌入)未走 |
+| quality_gate | awm_optimize 内无损/有损清单与门禁函数 | 无 | 只有 test_optimize;网关未接 |
+
+⚠️ 智力保护隐患:网关 want_json 快速路径设 `think=False`、`num_ctx=2048`、
+`num_predict=256`。关思考+压上下文窗口可能截断证据,属有损优化范畴,
+接 quality_gate 时必须归类并过评测,不能默认无条件开(见 A.4 第 1 步)。
+
+### A.2 接线总原则
+
+1. 先出口后内部:先统一对外形状,再动内部存储,爆炸半径最小。
+2. 先只读后写、先小状态后核心:单文件小 JSON 先行,索引库与授权最后。
+3. 先加门禁后扩调用面:quality_gate 进网关之前,不再新增模型调用方。
+4. 每步 additive(只加不改):旧字段/旧文件/旧退出码保持兼容一版,可独立回滚。
+
+### A.3 第 1 步:contract 接出口(顺序:p0 → MCP → awm → ext/service)
+
+- **先接 `awm_p0._emit`**:44 个子命令全是字典返回、单一出口,风险最低。
+  接法不是直接套 envelope()(那会把字段埋进 data,破坏现有消费者),
+  而是 additive 模式:保留原字段,补 `error`(成功为 null,失败为
+  {code,message,next},message 取 reason/error)、`meta{layer,module,elapsed_ms}`。
+  envelope() 需先加 additive 模式或新增 wrap(),二选一在实施时定。
+- **再接 MCP**(`awm_mcp` tools/call):structuredContent 同样 additive,
+  isError 由 ok 映射;只读/破坏性 annotations 不变。
+- **最后接 `awm.emit_json`、`awm_ext._emit`、`awm_service._emit`**:
+  这三处有人读文本模式与 fail() 退出码语义,逐个核对后接。
+- 验收:① CLI 输出快照对比,差异只有新增 error/meta 键;
+  ② 退出码与改前一致(成功 0/失败 1/fail 的 code 不变);
+  ③ MCP 工具返回结构兼容,旧客户端可读;④ 全部现有测试绿。
+- 回滚:出口开关关掉 additive 即恢复原样,无数据影响。
+
+### A.4 第 2 步:quality_gate 接网关(在扩模型调用面前完成)
+
+1. **归类快速路径**:think=False、num_ctx 压缩、num_predict 限长逐项归入
+   无损/有损;有损项默认关,结构化短任务经 awm_eval 对比(开/关两组命中率)
+   不低于基线后,才允许对该任务类型默认开,并记录评测结论。
+2. **网关加参**:`awm_model.call(..., optimizations=None, allow_lossy=False)`,
+   调用前过 quality_gate;被拦返回 {ok:False, reason, blocked} 且**不发 HTTP 请求**。
+   默认 optimizations 为无损清单(打包/缓存/校验重试),行为与现状一致。
+3. **管线传清单**:awm_pipeline 显式传无损清单;engine_flags 的 kv_type=q8_0
+   等推荐路径将来经调度层传入时同样过门禁,不许绕过网关直连引擎参数。
+4. 验收:① 有损项无同意时假引擎收到 0 次请求、返回 blocked 明细;
+   ② 同意+评测记录齐全才放行;③ 无损路径与接线前输出一致;
+   ④ test_optimize/test_model/test_pipeline 全绿。
+- 回滚:optimizations 参数缺省即旧行为,摘掉门禁调用即恢复。
+
+### A.5 第 3 步:store 替换 JSON(分三批)
+
+接线前 store 须先补三个能力(设计要求,实施时做):
+load_json 损坏文件不抛异常(返回错误字典或 default+告警)、
+并发写保护(同文件写锁或版本号)、save_json 可选权限位(600)。
+
+- **第一批:单文件小状态**(同为 _load/_save 模式,逐个加进 LAYOUT 后替换):
+  knowledge.json(awm_knowledge)、decoys.json(awm_audit_light)、
+  approvals.json(awm_relay_loop)、revisions.json(awm_policy)、
+  relay-state.json(awm_v03)、external-projects.json(awm_v04)、
+  replicas.json(awm_v06)。
+  顺序:knowledge/replicas 先(非安全),decoys/approvals 最后(安全状态,
+  等损坏处理与并发保护就绪)。
+- **第二批:模式名与配置类**:kb-index-{vault}.json(awm_v05,LAYOUT 需支持
+  模式名)、snapshot auto-config、awm_ext tool-snapshot.json。
+- **只登记不替换**(工件/特殊语义,store 只登记路径):
+  checkpoints/*.json 与 handoff 包(跨工具工件)、trash meta.json、
+  snapshot manifests/objects(内容寻址)、service config/status/token
+  (0600+拒符号链接特殊处理)、.oph-project.json(项目身份随项目走)、
+  personal 分类索引导出(对外工件)。
+- 每批验收:① 旧格式文件可直接读(兼容一版,不迁移数据);
+  ② 原子写:写一半杀进程,旧文件完好;③ 损坏 JSON 不崩、如实报错;
+  ④ 对应模块测试+全量测试绿;⑤ LAYOUT 登记与实际文件一一对应(doctor 可查)。
+- 回滚:每模块独立替换、独立回滚;文件格式不变,回滚零数据风险。
+
+### A.6 第 4 步:网关扩面(门禁就绪后)
+
+顺序由易到难:`awm_eval.call_model`(纯文本,保留计时包装)→
+`awm_ext` 视觉调用(需网关支持 messages/图片载荷,先扩接口)→
+`awm._model_post` 最后(带 embedding 角色、enabled 配置检查、
+ModelUnavailable 异常语义,网关外包一层适配保持调用方不变)。
+验收:每处假引擎双协议测试;敏感不送模型、只连 loopback 的出口检查
+在网关单点生效;降级口径统一为零模型路径提示。
+
+### A.7 第 5 步:事件脊柱接线
+
+- 发射点(低频先行):checkpoint 创建、safe_delete/恢复、授权批准/拒绝、
+  诱饵触发、模型调用元数据(只记模型/耗时/token 数,不记正文)。
+  高频 ingest 事件最后,先解决 emit 每次全文件数行算 seq 的 O(n) 问题
+  (尾读末行或计数文件,二选一)与并发 seq 唯一性。
+- 消费点:changes/MCP recent_changes 改读事件(游标语义不变),
+  审计汇总读安全层事件,交付报告读批准事件。
+- 验收:游标单调不回退;并发 emit 无重复 seq;敏感事件无名称路径;
+  旧 changes.jsonl 可读兼容或一次性迁移并留备份。
+
+### A.8 顺序总览
+
+contract 出口(p0→MCP→awm/ext/service)→ quality_gate 进网关 →
+store 替换 JSON(三批)→ 网关扩面(eval→ext 视觉→awm 核心)→ 事件接线。
+理由:出口统一先行让后续每步的失败都以同一形状暴露;门禁先于扩面
+守住智力底线;存储替换格式不变、风险最低放中间;事件依赖前四步的
+稳定形状,最后接。每步独立交付、独立回滚,不捆绑发布。

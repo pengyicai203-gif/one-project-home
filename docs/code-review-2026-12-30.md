@@ -259,3 +259,193 @@ D2(trash_purge 接 CLI)随批 1 一起决策。批 1–4 是纯性能/清理,不
    test_stress_attack,并人工核对敏感区不进任何新日志/事件。
 5. 删函数前全仓 grep 函数名(含 gui.py、插件、installer、README),
    确认零引用;接线前确认旧实现测试已迁移到新路径。
+
+## 附录 A:批 2 精确改法(2026-12-30 02:08 复核)
+
+> 前提:批 1(D1/D3/trash-purge/H3)已执行且 CI 三绿;H8 的无条件
+> break 已改为 `if hits: break`(awm_v03.py:65-66)。以下行号为复核时点
+> 现行代码。批 2 拆成 2a/2b/2c 三个独立提交,顺序不可换:
+> 2a 纯等价(快照 diff 必须为空)→ 2b 聚合查询(快照 diff 为空)→
+> 2c doctor 单扫(允许已声明的顺序差异)。每步三系统绿再下一步。
+
+### A1. H5a:is_blocked_read_path 走注入路径缓存(批 2a,低风险,收益最大)
+
+现状:awm.py:4761 `is_blocked_read_path` 唯一调用方是
+scan_secrets_data(awm.py:4890 附近),逐文件 `with connect(root)` 查
+injected_configs;而 blocked_file_row(4781)已有 10 秒缓存
+`_INJECTED_CACHE`(4778)。doctor 调 scan_secrets(limit 500),
+万级文本文件 = 万次 connect(含全部 schema 探测)。
+
+精确改法:
+1. 抽 `_injected_paths(root) -> set`:把 blocked_file_row 4793-4802 的
+   缓存读写整段搬出,两处共用;register_injected_config 的
+   `_INJECTED_CACHE.pop`(4818)不变。
+2. is_blocked_read_path 末段改为:
+   `return str(Path(path).resolve() if Path(path).is_absolute() else (root / path).resolve()) in _injected_paths(root)`,
+   异常仍 `return False`(保持 fail-open:旧工作区无 injected_configs
+   表时不把全部文件误判为拦截、scanned 不归零)。
+3. 注意一处有意的行为收紧:现行绝对路径不 resolve 直接查表,
+   register 存的是 resolve 后路径,macOS /private 与 /var、Windows 8.3
+   短名下现行会漏拦;改后统一 resolve,拦截只会变多不会变少。
+   scan_secrets 的 skipped 可能因此增加——这是安全方向,快照 diff
+   若出现仅 skipped 增加,属预期,须在提交说明声明。
+4. 不要顺手重排 scan_secrets 的过滤顺序(现行先 blocked 后后缀过滤):
+   重排会改变 skipped 计数口径,留到单独声明的一批。
+
+验收:test_security.py:220 现有断言过;新增用例:登记注入配置后
+scan_secrets 跳过该文件且 connect 只开一次(可用计数 mock 或
+大 fixture 计时);doctor/scan-secrets 快照 diff 除上述 skipped 外为空。
+
+### A2. H8:unified_query 改 os.walk 剪枝,不改查索引(批 2a,低风险)
+
+现状:awm_v03.py:48-67,`sorted(base.rglob("*"))` 物化全清单;
+rglob 会深入 .git/.index/__pycache__ 再逐文件过滤;projects 无命中时
+第二遍扫 root,会把 projects 再扫一遍。
+
+**不要改查 files 索引**:现行语义是扫磁盘,test_v03.py 的 fixture
+没有索引库、文件未登记,改索引会让未登记文件查不到、已删未 sync 的
+文件反而查到,这是产品语义变更,不是优化。若将来要改,先决策再改测试。
+
+精确改法(语义不变):
+1. `os.walk(base, followlinks=False)`,dirnames 原地剔除
+   {.git,.index,__pycache__} 与链接目录;文件名子串匹配(不区分大小写)
+   后才调 awm_policy.check_access(现行已是此顺序,保留)。
+2. 第二遍扫 root 时剔除 root/projects 目录(第一遍已扫),消除重复。
+3. 命中满 50 立即 return(现行已有)。
+4. 顺序差异声明:现行 sorted 全序,walk 为目录序;命中 <50 时
+   返回前 `hits.sort()` 可保持与现行一致;命中截断到 50 时集合
+   可能不同——可接受,但须在提交说明声明。hits 路径分隔符保持
+   `str(f.relative_to(root))` 不变(Windows 反斜杠是现行口径)。
+
+验收:test_v03.py 全过;a.txt 命中、.env 不命中两条断言不变;
+万级文件 fixture 下 unified_query 不再物化清单(内存/耗时对比)。
+
+### A3. H6:space 只做 resolve 外提,不做清单聚合(批 2a,低风险)
+
+现状:awm_space.py:83 `_scan_files` 每目录对每个子目录做
+`p.resolve() in (vault.resolve(), index_dir.resolve())`(约 105 行),
+即每子目录 3 次 resolve;space_analyze_data(165)后
+_project_usage(135)用 _dir_size 把 projects 与各分区再走一遍。
+
+**不要用 _scan_files 清单聚合替代 _project_usage**:两者口径不同——
+_project_usage 含敏感名文件、深入缓存目录、不限深度、每目录
+max_files 截断并报 truncated、项目空目录也列行、分区 count=0 不列;
+_scan_files 跳敏感名、不深入缓存、限深度、全局 max_files。
+聚合会让 projects_total 与各行 size 系统性变小,是口径变更。
+
+精确改法(语义不变):
+1. vault/index 的 resolve 提到 walk 循环外各算一次;
+   子目录先做廉价判断:仅当父目录 == root 且
+   `d.lower() in (awm.SENSITIVE_DIR.lower(), ".index")` 时才
+   resolve 比对(保险箱与 .index 都是 root 直属子目录;
+   lower 比对兼容 Windows/macOS 大小写不敏感文件系统)。
+2. _dir_size(61)与 _scan_files 的逐文件 is_link_path 保留
+   (链接不跟随是安全口径);可选改 os.scandir 用 DirEntry 缓存
+   stat,但须验证 Windows junction 仍被 is_link_path 识别,
+   无把握就别动这一处。
+3. suggestions 里对 cache_hits 的 _dir_size 是必要扫描
+   (缓存目录未深入),保留。
+
+验收:test_space.py 全过;space-analyze 快照 diff 为空;
+大目录 fixture 计时对比(主要省 Windows resolve)。
+
+### A4. H10:聚合查询四处(批 2b,低–中风险)
+
+逐处精确改法,全部要求快照 diff 为空:
+
+1. **projects_data**(awm.py:3372):现行每项目 2 查询
+   (COUNT + lifecycle)。改:① 一条
+   `SELECT project, COUNT(*) c FROM files WHERE status!='丢失' GROUP BY project`
+   建 dict;② lifecycle 不再逐项目查——load_projects(2233)本就
+   `SELECT * FROM projects`,在它返回 dict 里加
+   `"lifecycle": r["lifecycle"] if "lifecycle" in r.keys() else "活跃"`
+   (旧库无 lifecycle 列时 keys 守卫,保持现行 try/except 的降级口径;
+   值为空仍回 "活跃")。注意 load_projects 有其他调用方,新增键是
+   向后兼容的。installers_data 在此只用 count/total,现行
+   SELECT * 拉全部安装包行——可加参数或在此改一条
+   COUNT/SUM 聚合,但 installers_data 本身是命令出口,不要改其返回。
+2. **MCP list_projects**(awm_mcp.py:69):与上同理一条 GROUP BY;
+   注意其 COUNT 口径与 projects_data 不同(多了
+   `status NOT IN ('丢失','重复') AND sensitive=0`),照抄各自口径,
+   不要"顺手统一"。
+3. **tags._compact**(awm_tags.py:83):每行 2 查询
+   (favorites + _tags_of),favorites_data(206,上限 200 行)与
+   tag_search_data(236,上限 100 行)逐行调用。改:新增
+   `_compact_many(con, rows)`:一条
+   `SELECT file_id FROM favorites WHERE file_id IN (...)` +
+   一条 `SELECT * FROM file_tags WHERE file_id IN (...) ORDER BY source, tag_code`
+   分组后组装;单行 _compact 保留给 tag_add/remove/favorite 用。
+   IN 占位符按行数生成,行数上限 200 无参数个数风险。
+   顺序必须与现行一致:favorites 按 v.created DESC、
+   tag_search 按收藏优先+updated DESC,组装时按 rows 原序输出。
+4. **dupes_data**(awm.py:3174):每组一查询。改一条
+   `SELECT hash,path,size,status,updated FROM files WHERE hash IN
+   (SELECT hash FROM files WHERE hash!='' AND sensitive=0 AND
+   status!='丢失' GROUP BY hash HAVING COUNT(*)>1)
+   AND sensitive=0 AND status!='丢失'
+   ORDER BY hash, (status='重复'), updated`,Python 按 hash 分组;
+   组序保持现行 `ORDER BY c DESC`(按组大小降序,同大小时现行
+   顺序未定,快照对比时注意)。role 判定 `r is rows[0]` 改为组内
+   下标 0。只选 path/size 两列供输出,不要 SELECT *。
+5. **search_data**(awm.py:3259)本批只做两件小事:
+   ① sensitive_counts(3249)两条 COUNT 合并为一条
+   `SELECT SUM(vault_zone=?) outer_c, SUM(vault_zone!=?) inner_c
+   FROM files WHERE sensitive=1 AND status!='丢失'`
+   (注意 SUM 无行时为 NULL,用 COALESCE;vault_zone 为 NULL 时
+   `!=` 为 NULL 不计数,与现行口径一致,不要改成 IS NOT);
+   ② archive 命中里 `hr["id"] not in [r["id"] for r in rows]`
+   改为预建 `row_ids` set 并在 append 时同步 add。
+   PRAGMA table_info 缓存与列裁剪涉及 _matched_fields/
+   _match_snippet 对 transcript 等列的依赖,留批 7 与 MCP
+   搜索统一一起做,本批不动。
+
+验收:test_tags.py 全过;projects/search/dupes/favorites/tag-search
+固定 fixture 快照 diff 为空;MCP list_projects 输出不变。
+
+### A5. H5b:doctor 单次扫描(批 2c,中风险,单独提交)
+
+现状:doctor_data(awm.py:6054)扫盘四遍:①五区 rglob 查未登记/
+敏感误放(约 6105);②vault rglob 查权限(约 6140);
+③projects/shared rglob 查 .env/tool-config.json 权限(约 6148);
+④scan_secrets_data(projects/待归类/shared,limit 500)再扫并逐文件
+读文本(约 6180)。另 SELECT * 拉全部 files 行。
+
+精确改法:
+1. 先做无争议项:`SELECT id,path,sensitive FROM files WHERE status!='丢失'`
+   (后文只用这三列);循环 ① 里 `p.relative_to(root)` 现行每文件
+   算 3 次,改为算一次 rel_parts 复用。
+2. ①③④ 合并为一次 os.walk(五区):同一遍收集
+   unindexed、misplaced_sensitive、wide_configs,并把
+   projects/待归类/shared 下的候选文本文件路径(按现行
+   scan_secrets 的过滤条件:非隐藏或 .env、非敏感区/.index、
+   后缀在 TEXT_EXTS 或 .env/.toml/.ini/.cfg/.sh/无后缀)
+   收集成清单,排序后传给 scan_secrets_data 新增的
+   `candidates=None` 参数,跳过其内部 rglob。
+   必须保持:scan 的 limit_files=500 只数实际 scanned 的文本文件、
+   顺序为 sorted 路径序、skipped 计数口径不变(A1 后 blocked
+   判断走缓存,清单里仍要过 is_blocked_read_path)。
+3. ②vault 权限扫描保持独立一遍(敏感区不进普通扫描是安全边界,
+   不要为了"单扫"把保险箱混进五区 walk)。
+4. .oph 跳过、bundle 目录处理(is_bundle)、隐藏文件跳过
+   三条现行规则逐条保留;walk 剪枝时 bundle 目录记 unindexed
+   后不深入(现行 rglob 是深入后逐文件跳过,结果等价但须用
+   含 .app 的 fixture 验证)。
+5. unindexed 顺序:现行 rglob 序,walk 后 sort unindexed
+   再取前 5,保证 detail 文案稳定。
+
+风险点:bundle/隐藏/.oph 三条规则在 walk 剪枝下的等价性、
+scan 候选清单与现行 rglob 的集合一致性、Windows 路径分隔符。
+验收:doctor 快照 diff 为空(或仅已声明的顺序差异);
+含 .app 包、.oph、.env、敏感误放、未登记文件的 fixture 全覆盖;
+万级文件 fixture 计时对比写入提交说明。
+
+### A6. 批 2 总验收
+
+- 2a/2b:全量 test_*.py + 三系统 CI 绿,快照 diff 为空
+  (A1 的 skipped 增加除外,须声明)。
+- 2c:同上,doctor 专项 fixture 全过。
+- 性能证据:万级文件 fixture 下 doctor、scan-secrets、
+  unified_query、space-analyze、projects 五个命令改前/改后
+  耗时对比,附在各提交说明;无对比数据不算完成。
+- 本批不碰:search 列裁剪/FTS5(批 7)、sync 增量哈希(批 3)、
+  connect 版本闸(批 4)、unified_query 查索引(需产品决策)。
