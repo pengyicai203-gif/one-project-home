@@ -11,7 +11,7 @@ try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
 $CoreFiles = @("awm.py", "awm_ext.py", "awm_mcp.py", "awm_tools.py", "awm_personal.py",
   "awm_macos.py", "awm_space.py", "awm_context.py", "awm_snapshot.py", "awm_tags.py",
-  "awm_service.py", "awm_checkpoint.py", "awm_trash.py", "awm_p0.py", "awm_knowledge.py", "awm_capability.py", "awm_audit_light.py", "awm_reliability.py", "awm_policy.py", "awm_v03.py", "awm_v04.py", "awm_v05.py", "gui.py")
+  "awm_service.py", "awm_checkpoint.py", "awm_trash.py", "awm_p0.py", "awm_knowledge.py", "awm_capability.py", "awm_audit_light.py", "awm_reliability.py", "awm_policy.py", "awm_v03.py", "awm_v04.py", "awm_v05.py", "awm_v06.py", "awm_planner.py", "planner_scenarios.py", "awm_relay_loop.py", "awm_scheduler.py", "gui.py")
 
 function Say($msg) { Write-Host $msg }
 function Warn($msg) { Write-Host "警告:$msg" }
