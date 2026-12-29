@@ -136,3 +136,17 @@ def register_v03(sub):
     p = sub.add_parser("release-check", help="发布前核对")
     p.add_argument("--root", default=".")
     p.set_defaults(fn=lambda a: _emit(v.release_check(Path(a.root))))
+
+
+def register_v04(sub):
+    import awm_v04 as v
+    p = sub.add_parser("register-external", help="原目录登记外部项目")
+    p.add_argument("name"); p.add_argument("path"); p.add_argument("--root", default=".")
+    p.set_defaults(fn=lambda a: _emit(v.register_external(Path(a.root), a.name, a.path)))
+    p = sub.add_parser("context-pack", help="生成接力上下文包(可预览)")
+    p.add_argument("project"); p.add_argument("--root", default=".")
+    p.add_argument("--goal", default=""); p.add_argument("--progress", default="")
+    p.add_argument("--next", default="")
+    p.set_defaults(fn=lambda a: _emit(v.context_pack(Path(a.root), a.project, a.goal, a.progress, a.next)))
+    p = sub.add_parser("relay-eval", help="合成接力评测")
+    p.set_defaults(fn=lambda a: _emit(v.relay_eval()))
