@@ -8,7 +8,7 @@ import hashlib
 import json
 import time
 from pathlib import Path
-from awm_store import file_sha256, emit
+from awm_store import file_sha256, emit, load_json, save_json
 
 
 def _store(root):
@@ -26,13 +26,11 @@ def approve(root, project, file_rel, decision="批准"):
     if not f.is_file():
         return {"ok": False, "error": "文件不存在"}
     digest = file_sha256(f)
-    sp = _store(root)
-    data = json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else {}
+    data = load_json(root, "approvals", {}) or {}
     data.setdefault(project, {})[file_rel] = {
         "sha256": digest, "decision": decision,
         "approved": time.strftime("%Y-%m-%d %H:%M:%S")}
-    sp.write_text(json.dumps(data, ensure_ascii=False, indent=1),
-                  encoding="utf-8")
+    save_json(root, "approvals", data)
     emit(root, "memory", "version_approved", project, file_rel)
     return {"ok": True, "project": project, "file": file_rel,
             "sha256": digest[:16], "decision": decision}
@@ -41,8 +39,7 @@ def approve(root, project, file_rel, decision="批准"):
 def handoff_verify(root, project):
     """交接前校验:批准版还在不在,变了列出来。"""
     root = Path(root)
-    sp = _store(root)
-    data = json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else {}
+    data = load_json(root, "approvals", {}) or {}
     approvals = data.get(project, {})
     proj = root / "projects" / project
     if not proj.is_dir():
