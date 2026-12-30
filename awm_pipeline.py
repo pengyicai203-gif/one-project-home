@@ -49,7 +49,7 @@ def _validate(answer, schema_keys, entities):
     """结构化校验 + 实体完整性校验,合并重试提示。"""
     schema = (validate_output(answer, schema_keys)
               if schema_keys else {"ok": True, "skipped": True})
-    entity = entity_verifier(answer, entities or [])
+    entity = entity_verifier(answer, [] if schema_keys else (entities or []))
     hints = [r["retry_hint"] for r in (schema, entity)
              if not r["ok"] and r.get("retry_hint")]
     return {"ok": schema["ok"] and entity["ok"], "schema": schema,
