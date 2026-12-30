@@ -10,7 +10,7 @@ import json
 import re
 import time
 from pathlib import Path
-from awm_store import file_sha256
+from awm_store import file_sha256, load_json, save_json
 
 SECRET_FILE = re.compile(
     r"(\.env$|\.pem$|\.key$|id_rsa|credentials|secret)", re.I)
@@ -62,10 +62,7 @@ def revision_scan(root, project):
             continue
         rel = str(f.relative_to(proj))
         current[rel] = file_sha256(f, 16)
-    sp = _state(root)
-    old = {}
-    if sp.is_file():
-        old = json.loads(sp.read_text(encoding="utf-8")).get(project, {})
+    old = (load_json(root, "revisions", {}) or {}).get(project, {})
     changed = [k for k in current if k in old and current[k] != old[k]]
     added = [k for k in current if k not in old]
     deleted = [k for k in old if k not in current]
@@ -78,12 +75,9 @@ def revision_scan(root, project):
                 deleted.remove(d)
                 added.remove(a)
                 break
-    data = {}
-    if sp.is_file():
-        data = json.loads(sp.read_text(encoding="utf-8"))
+    data = load_json(root, "revisions", {}) or {}
     data[project] = current
-    sp.write_text(json.dumps(data, ensure_ascii=False, indent=1),
-                  encoding="utf-8")
+    save_json(root, "revisions", data)
     return {"ok": True, "project": project, "files": len(current),
             "changed": changed, "added": added, "deleted": deleted,
             "renamed": renamed,

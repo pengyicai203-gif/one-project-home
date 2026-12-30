@@ -15,6 +15,7 @@ LAYOUT = {
     "relay_state": "relay-state.json",
     "external_projects": "external-projects.json",
     "replicas": "replicas.json",
+    "revisions": "revisions.json",
 }
 
 
