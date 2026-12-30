@@ -28,7 +28,8 @@ from awm_model import call as _gateway_call
 _DEFAULT_SCHEMA = {"classify": ["category"]}
 
 
-def _call_ollama(endpoint, model, prompt, timeout=120, want_json=False):
+def _call_ollama(endpoint, model, prompt, timeout=300, want_json=False):
+    timeout=max(int(timeout or 300),300)
     """走统一模型网关;结构化任务快速路径。失败抛异常由上层处理。"""
     r = _gateway_call(endpoint, model, prompt, timeout=timeout, want_json=want_json)
     if not r["ok"]:
