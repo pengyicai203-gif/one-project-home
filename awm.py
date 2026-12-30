@@ -3569,6 +3569,11 @@ def cmd_sync(args):
                 print(f"[新登记] {rel}")
                 added += 1
         con.commit()
+        try:
+            from awm_store import emit as _emit_ev
+            _emit_ev(root, "file", "sync_completed", "", f"added={added},updated={updated},lost={lost}")
+        except Exception:
+            pass
         print(f"sync 完成: 路径更新 {updated},新登记 {added},丢失 {lost}")
         return 0
 

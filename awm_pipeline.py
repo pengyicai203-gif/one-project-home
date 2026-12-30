@@ -120,6 +120,8 @@ def run_task(user_text, context_chunks=None, entities=None, endpoint=None,
                     "reason": f"本地模型调用失败({endpoint}):{e};"
                               "提示词已保留,可改走零模型路径粘贴使用",
                     **base}
+        if answer is None:
+            answer = ""
         if not isinstance(answer, str):
             answer = json.dumps(answer, ensure_ascii=False)
         validation = _validate(answer, keys, entities)
