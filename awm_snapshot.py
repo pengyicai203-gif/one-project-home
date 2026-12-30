@@ -292,9 +292,9 @@ def snapshot_auto_config_data(root, enabled=None, interval_hours=None,
         cfg["interval_hours"] = float(interval_hours)
     if projects is not None:
         cfg["projects"] = [str(x).strip() for x in projects if str(x).strip()]
+    import awm_store as store
     p = _store(root) / "auto-config.json"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    store.save_json_path(p, cfg)
     return {"ok": True, "auto": cfg,
             "note": "一次设定后把 snapshot-auto-run 放定时任务即可;"
                     "无变化自动跳过。"}

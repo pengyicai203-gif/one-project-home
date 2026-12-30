@@ -3555,6 +3555,10 @@ def cmd_sync(args):
                 rel = rel_posix(p, root)
                 parts = Path(rel).parts
                 project = parts[1] if len(parts) > 2 and parts[0] == "projects" else ""
+                _exist = con.execute("SELECT id FROM files WHERE path=?", (rel,)).fetchone()
+                if _exist:
+                    con.execute("UPDATE files SET hash=?,size=?,updated=?,status=CASE WHEN status='丢失' THEN '已归档' ELSE status END WHERE id=?", (h,p.stat().st_size,time.time(),_exist[0]))
+                    print(f"[内容更新] {rel}"); updated += 1; continue
                 con.execute(
                     "INSERT INTO files(id,name,path,project,source,type,version,status,hash,size,updated,sensitive)"
                     " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
