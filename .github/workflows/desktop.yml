@@ -49,7 +49,7 @@ jobs:
             BIN="dist-desktop/One Project Home/One Project Home.exe"
           fi
           test -f "$BIN"
-          timeout 120 "$BIN" --workspace "$WS" --smoke || { echo "--- smoke.log ---"; cat "$WS/smoke.log" 2>/dev/null || echo "no smoke.log"; exit 1; }
+          python -c "import subprocess,sys; sys.exit(subprocess.run([sys.argv[1],'--workspace',sys.argv[2],'--smoke'],timeout=120).returncode)" "$BIN" "$WS" || { echo "--- smoke.log ---"; cat "$WS/smoke.log" 2>/dev/null || echo "no smoke.log"; exit 1; }
       - name: Make download package
         shell: bash
         run: |
