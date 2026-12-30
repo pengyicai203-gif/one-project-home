@@ -3438,8 +3438,8 @@ def cmd_sync(args):
         # H1预筛:已知路径+大小未变跳过哈希
         _known = {}
         try:
-            for _r in con.execute("SELECT path, size, hash FROM files"):
-                _known[_r[0]] = (_r[1], _r[2])
+            for _r in con.execute("SELECT path, size, hash, updated FROM files"):
+                _known[_r[0]] = (_r[1], _r[2], _r[3] or 0)
         except Exception:
             pass
         on_disk = {}  # hash -> (path, size)
@@ -3456,7 +3456,7 @@ def cmd_sync(args):
                         and not is_blocked_read_name(p.name):
                     rel = str(p.relative_to(root))
                     k = _known.get(rel)
-                    h = k[1] if k and k[0] == p.stat().st_size else file_hash(p)
+                    st=p.stat(); h = k[1] if k and k[0]==st.st_size and st.st_mtime <= (k[2] or 0)+1 else file_hash(p)
                     on_disk.setdefault(h, []).append(p)
         updated = lost = added = 0
         known_hashes = set()
