@@ -23,12 +23,9 @@ def kb_index(root, vault_name):
         notes[info["vault_path"]] = info
         for link in info["links"]:
             backlinks.setdefault(link, []).append(info["vault_path"])
+    import awm_store as store
     out = Path(root) / ".index" / f"kb-index-{vault_name}.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"notes": notes, "backlinks": backlinks,
-                               "indexed": time.strftime("%Y-%m-%d %H:%M:%S")},
-                              ensure_ascii=False, indent=1),
-                   encoding="utf-8")
+    store.save_json(out, {"notes": notes, "backlinks": backlinks, "indexed": time.strftime("%Y-%m-%d %H:%M:%S")})
     return {"ok": True, "notes": len(notes),
             "backlinks": len(backlinks), "index": str(out)}
 
