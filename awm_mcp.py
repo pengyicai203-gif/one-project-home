@@ -659,6 +659,10 @@ class McpServer:
                 return self._error(mid, -32602, f"未知工具: {name}")
             try:
                 data = fn(params.get("arguments") or {})
+                import os as _os
+                if _os.environ.get("AWM_ENVELOPE") == "1" and isinstance(data, dict):
+                    from awm_contract import envelope as _env
+                    data = _env(data, module=name)
                 text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
                 return self._result(mid, {
                     "content": [{"type": "text", "text": text}],
