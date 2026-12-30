@@ -146,4 +146,5 @@ def handoff_pack(root, project, goal="", progress="", next_step="",
               "\n".join(f"- {p}" for p in pack["recent_files"]))
     mp = out_dir / f"{project}-handoff.md"
     mp.write_text("\n".join(md) + "\n", encoding="utf-8")
+    emit(root, "memory", "handoff_created", project, mp.name)
     return {"ok": True, "md": str(mp), "json": str(jp), "pack": pack}
