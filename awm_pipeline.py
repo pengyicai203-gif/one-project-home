@@ -70,6 +70,11 @@ def run_task(user_text, context_chunks=None, entities=None, endpoint=None,
     caller: 可注入的模型调用函数 caller(endpoint, model, prompt) -> str,
             供测试或接入其他本地引擎;默认走 Ollama 接口
     """
+    import re as _re
+    if _re.search(r"(password|passwd|密码|api[_-]?key|secret|token)\s*[:=]\s*\S+", str(user_text or ""), _re.I):
+        return {"ok": False, "reason": "输入含疑似密码/密钥,已拦截不回显,请改走敏感区授权"}
+    if "../" in str(user_text or "") or "..\\" in str(user_text or ""):
+        return {"ok": False, "reason": "输入含路径穿越,已拒绝"}
     if not str(user_text or "").strip():
         return {"ok": False, "reason": "user_text 为空,没有可执行的任务"}
 

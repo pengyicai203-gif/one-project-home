@@ -259,7 +259,7 @@ SYSTEM_FILE_NAMES = {
 SENSITIVE_DIR = "敏感工作区"  # 保险箱:所有 AI 工具禁止直接进入/读取/索引
 VAULT_OUTER = "外区"  # 可授权区:用户单文件、单次、限时授权后 AI 才能取用
 VAULT_INNER = "内区"  # 绝密区:绝对不给 AI,任何命令不返回文件名/路径
-SENSITIVE_RE = re.compile(r"(^|[-_ .])key($|[-_ .])|\.pem$|\.key$|id_rsa|id_ed25519", re.I)
+SENSITIVE_RE = re.compile(r"(^|[-_ .])key($|[-_ .])|\.pem$|\.key$|id_rsa|id_ed25519|^\.env(\..*)?$", re.I)
 
 
 def db_path(root: Path) -> Path:
@@ -6153,7 +6153,7 @@ def doctor_data(root: Path, con):
                 if rel_posix(p, root) not in indexed_paths:
                     unindexed.append(rel_posix(p, root))
                 continue
-            if not p.is_file() or p.name.startswith("."):
+            if not p.is_file() or (p.name.startswith(".") and not is_sensitive(p)):
                 continue
             if is_sensitive(p):
                 misplaced_sensitive += 1
