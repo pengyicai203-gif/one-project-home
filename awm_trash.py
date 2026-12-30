@@ -9,6 +9,7 @@ import shutil
 import time
 import uuid
 from pathlib import Path
+from awm_store import emit
 
 SENSITIVE_MARKERS = ("敏感工作区",)
 
@@ -46,6 +47,7 @@ def safe_delete(root, target, source="user"):
             "source": source, "size": size, "is_dir": dest.is_dir()}
     (dest_dir / "meta.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    emit(root, "file", "safe_deleted", "", tid)
     return {"ok": True, **meta}
 
 
@@ -75,6 +77,7 @@ def trash_restore(root, tid):
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(src), str(dest))
     shutil.rmtree(d, ignore_errors=True)
+    emit(root, "file", "trash_restored", "", tid)
     return {"ok": True, "restored": meta["original"]}
 
 
