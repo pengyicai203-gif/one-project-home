@@ -56,7 +56,7 @@ def _validate(answer, schema_keys, entities):
 
 
 def run_task(user_text, context_chunks=None, entities=None, endpoint=None,
-             model=None, schema_keys=None, token_budget=4000, timeout=120,
+             model=None, schema_keys=None, token_budget=4000, timeout=300,
              caller=None):
     """跑默认任务管线,返回结果字典。
 
