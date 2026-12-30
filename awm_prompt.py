@@ -107,7 +107,7 @@ def translate_v2(user_text, context=""):
                 "prompt": user_text.strip() + "\n逐步算,每步写中间结果,最后给答案并复核。",
                 "terms": []}
     lines = [f"目标:{user_text.strip()}",
-             "基于实际证据回答,不编造,不要复述目标。"]
+             "基于实际证据回答,不编造,不要复述目标。数字与题面逐一核对,答非所问重答。"]
     if terms:
         lines.append("专业词参考:" + "、".join(terms))
     if needs_clarify(user_text):
