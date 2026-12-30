@@ -3,6 +3,7 @@
 import json
 import time
 from pathlib import Path
+from awm_store import load_json, save_json
 
 
 def checkpoint_freshness(root, project):
@@ -30,9 +31,7 @@ def checkpoint_freshness(root, project):
 def relay_state(root, project, task_id, revision, status="open"):
     """010:项目+任务+修订一致状态,旧修订并发更新拒绝。"""
     root = Path(root)
-    sp = root / ".index" / "relay-state.json"
-    sp.parent.mkdir(parents=True, exist_ok=True)
-    data = json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else {}
+    data = load_json(root, "relay_state", {}) or {}
     key = f"{project}/{task_id}"
     cur = data.get(key)
     if cur and revision < cur["revision"]:
@@ -40,8 +39,7 @@ def relay_state(root, project, task_id, revision, status="open"):
                 "current_revision": cur["revision"]}
     data[key] = {"revision": revision, "status": status,
                  "updated": time.strftime("%Y-%m-%d %H:%M:%S")}
-    sp.write_text(json.dumps(data, ensure_ascii=False, indent=1),
-                  encoding="utf-8")
+    save_json(root, "relay_state", data)
     return {"ok": True, **data[key]}
 
 

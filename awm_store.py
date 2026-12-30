@@ -12,6 +12,7 @@ LAYOUT = {
     "index_db": "index.db", "events": "events.jsonl",
     "checkpoints": "checkpoints.json", "approvals": "approvals.json",
     "knowledge": "knowledge.json", "decoys": "decoys.json",
+    "relay_state": "relay-state.json",
 }
 
 
