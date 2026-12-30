@@ -3,6 +3,7 @@
 import json
 import time
 from pathlib import Path
+from awm_store import load_json, save_json
 
 
 def _reg(root):
@@ -16,14 +17,12 @@ def register_external(root, name, path):
     p = Path(path).expanduser().resolve()
     if not p.is_dir():
         return {"ok": False, "error": "目录不存在"}
-    sp = _reg(root)
-    data = json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else {}
+    data = load_json(root, "external_projects", {}) or {}
     if name in data and data[name]["path"] == str(p):
         return {"ok": True, "name": name, "path": str(p), "duplicate": False}
     data[name] = {"path": str(p),
                   "registered": time.strftime("%Y-%m-%d %H:%M:%S")}
-    sp.write_text(json.dumps(data, ensure_ascii=False, indent=1),
-                  encoding="utf-8")
+    save_json(root, "external_projects", data)
     return {"ok": True, "name": name, "path": str(p), "duplicate": False}
 
 
