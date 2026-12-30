@@ -56,6 +56,14 @@ def register(sub):
     p.add_argument("--root", default=".")
     p.add_argument("--days", type=int, default=30)
     p.set_defaults(fn=lambda a: _emit(tr.trash_purge(Path(a.root), a.days)))
+    p = sub.add_parser("events", help="看增量事件(AI只读增量省token)")
+    p.add_argument("--root", default=".")
+    p.add_argument("--since", type=int, default=0)
+    p.add_argument("--layer", default=None)
+    def _events(a):
+        from awm_store import events_since
+        return _emit({"ok": True, "events": events_since(Path(a.root), a.since, a.layer)})
+    p.set_defaults(fn=_events)
     p = sub.add_parser("trash-restore", help="从保险箱恢复文件")
     p.add_argument("id")
     p.add_argument("--root", default=".")
