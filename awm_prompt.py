@@ -93,9 +93,13 @@ def translate_v2(user_text, context=""):
     for key, words in DOMAIN_TERMS.items():
         if key in user_text:
             terms += words
-    if task in ("calculate", "translate"):
+    if task == "translate":
         return {"ok": True, "task": task,
                 "prompt": user_text.strip() + "\n直接给结果,不解释过程。",
+                "terms": []}
+    if task == "calculate":
+        return {"ok": True, "task": task,
+                "prompt": user_text.strip() + "\n逐步算,每步写中间结果,最后给答案并复核。",
                 "terms": []}
     lines = [f"目标:{user_text.strip()}",
              "基于实际证据回答,不编造,不要复述目标。"]
