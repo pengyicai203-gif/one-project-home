@@ -83,8 +83,7 @@ def checkpoint_create(root, project, note=""):
             "git": _git(proj), "files": files}
     store = _store(root)
     path = store / f"{project}-{ts}.json"
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=1),
-                    encoding="utf-8")
+    __import__("awm_store").save_json_path(path, data)
     # 只保留最近 KEEP 份
     olds = sorted(store.glob(f"{project}-*.json"))
     for old in olds[:-KEEP]:
@@ -130,8 +129,7 @@ def handoff_pack(root, project, goal="", progress="", next_step="",
     out_dir = root / ".index" / "handoff"
     out_dir.mkdir(parents=True, exist_ok=True)
     jp = out_dir / f"{project}-handoff.json"
-    jp.write_text(json.dumps(pack, ensure_ascii=False, indent=1),
-                  encoding="utf-8")
+    __import__("awm_store").save_json_path(jp, pack)
     md = [f"# 接力包:{project}", f"生成:{pack['generated']}",
           f"\n## 目标\n{goal or '(未填)'}",
           f"\n## 进展\n{progress or '(未填)'}",
