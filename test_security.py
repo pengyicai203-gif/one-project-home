@@ -350,7 +350,7 @@ def main():
             print("1 内区/外区加密往返/错密码/篡改/分块 通过")
 
         # doctor 含新检查项且不泄露值
-        out = run("doctor", root, expect=0) if crypto_ok else run("doctor", root)
+        out = run("doctor", root, expect=1)  # .env误放应报错
         for item in ("档案加密", "注入配置", "密钥形态"):
             assert item in out, out
         assert FAKE_PW not in out

@@ -49,7 +49,7 @@ def _validate(answer, schema_keys, entities):
     """结构化校验 + 实体完整性校验,合并重试提示。"""
     schema = (validate_output(answer, schema_keys)
               if schema_keys else {"ok": True, "skipped": True})
-    entity = entity_verifier(answer, [] if schema_keys else (entities or []))
+    entity = entity_verifier(answer, [] if schema_keys==["category"] else (entities or []))
     hints = [r["retry_hint"] for r in (schema, entity)
              if not r["ok"] and r.get("retry_hint")]
     return {"ok": schema["ok"] and entity["ok"], "schema": schema,
@@ -71,7 +71,7 @@ def run_task(user_text, context_chunks=None, entities=None, endpoint=None,
             供测试或接入其他本地引擎;默认走 Ollama 接口
     """
     import re as _re
-    if _re.search(r"(password|passwd|密码|api[_-]?key|secret|token)\s*[:=]\s*\S+", str(user_text or ""), _re.I):
+    if _re.search(r"(password|passwd|密码|api[_-]?key|secret|token)\s*(?:[:=]|是|为)\s*\S+", str(user_text or ""), _re.I):
         return {"ok": False, "reason": "输入含疑似密码/密钥,已拦截不回显,请改走敏感区授权"}
     if "../" in str(user_text or "") or "..\\" in str(user_text or ""):
         return {"ok": False, "reason": "输入含路径穿越,已拒绝"}
