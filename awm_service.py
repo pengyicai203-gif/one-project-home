@@ -74,12 +74,8 @@ def _now_iso(epoch=None):
 
 
 def _atomic_write_json(path, data):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp-%d" % os.getpid())
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2),
-                   encoding="utf-8")
-    os.replace(tmp, path)
+    import awm_store
+    awm_store.save_json_path(path, data)
 
 
 def _read_json(path):
