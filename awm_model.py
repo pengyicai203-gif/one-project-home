@@ -9,7 +9,7 @@ import urllib.request
 
 
 def call(endpoint, model, prompt, timeout=120, temperature=0, want_json=False,
-         optimizations=None, allow_lossy=False):
+         optimizations=None, allow_lossy=False, image_b64=None, mime="image/jpeg", json_format=False):
     if optimizations:
         from awm_optimize import quality_gate
         gate = quality_gate(optimizations, allow_lossy)
@@ -20,13 +20,21 @@ def call(endpoint, model, prompt, timeout=120, temperature=0, want_json=False,
     base = endpoint.rstrip("/")
     if base.endswith("/v1"):
         url = base + "/chat/completions"
+        content = prompt
+        if image_b64:
+            content = [{"type": "text", "text": prompt},
+                       {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{image_b64}"}}]
         body = {"model": model, "temperature": temperature,
-                "messages": [{"role": "user", "content": prompt}]}
+                "messages": [{"role": "user", "content": content}]}
     else:
         url = base + "/api/generate"
         body = {"model": model, "prompt": prompt, "stream": False,
                 "keep_alive": "30m",
                 "options": {"temperature": temperature}}
+        if image_b64:
+            body["images"] = [image_b64]
+        if json_format:
+            body["format"] = "json"
         if want_json:  # 快速路径:关思考/小窗口/限长
             body["format"] = "json"
             body["think"] = False

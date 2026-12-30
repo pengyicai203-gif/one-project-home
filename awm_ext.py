@@ -868,29 +868,22 @@ def vision_data(root: Path, file_ref: str, prompt: str = "") -> dict:
         b64 = base64.b64encode(p.read_bytes()).decode()
         provider, endpoint = awm._role_endpoint(cfg, "vision")
         base = str(endpoint).rstrip("/")
+        ep = base if provider == "openai-compatible" else base
+        if provider == "openai-compatible" and not ep.endswith("/v1"):
+            ep = ep + "/v1"
+        from awm_model import call as _gw
+        _r = _gw(ep, cfg["vision_model"], prompt,
+                 timeout=float(cfg.get("timeout") or 120),
+                 image_b64=b64,
+                 mime="image/png" if p.suffix.lower() == ".png" else "image/jpeg",
+                 json_format=True)
+        if not _r.get("ok"):
+            return {"ok": False, "degraded": True,
+                    "error": f"本地视觉模型不可用({cfg['vision_model']} @ {base}):{_r.get('reason')}",
+                    "hint": "确认 Ollama/LM Studio 已启动且视觉模型已下载;本次跳过,文件保持原样。"}
         try:
-            if provider == "openai-compatible":
-                url = base + "/v1/chat/completions"
-                mime = "image/png" if p.suffix.lower() == ".png" else "image/jpeg"
-                body = {"model": cfg["vision_model"], "temperature": 0,
-                        "messages": [{"role": "user", "content": [
-                            {"type": "text", "text": prompt},
-                            {"type": "image_url",
-                             "image_url": {"url": f"data:{mime};base64,{b64}"}}]}]}
-            else:
-                url = base + "/api/generate"
-                body = {"model": cfg["vision_model"], "prompt": prompt, "stream": False,
-                        "format": "json", "images": [b64],
-                        "keep_alive": cfg.get("keep_alive", 0)}
-            req = urllib.request.Request(
-                url, data=json.dumps(body).encode(),
-                headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=float(cfg.get("timeout") or 120)) as resp:
-                data = json.loads(resp.read().decode())
-            raw = data["choices"][0]["message"]["content"] \
-                if provider == "openai-compatible" else data.get("response", "")
-            out = raw if isinstance(raw, dict) else json.loads(raw)
-        except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError, TypeError) as e:
+            out = json.loads(_r["text"])
+        except (ValueError, KeyError, TypeError) as e:
             return {"ok": False, "degraded": True,
                     "error": f"本地视觉模型不可用({cfg['vision_model']} @ {base}):{e}",
                     "hint": "确认 Ollama/LM Studio 已启动且视觉模型已下载;本次跳过,文件保持原样。"}
