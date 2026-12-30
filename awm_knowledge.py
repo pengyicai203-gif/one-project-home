@@ -7,6 +7,7 @@ AI 读单篇须在已登记库内;敏感区路径拒绝登记。
 import json
 import re
 from pathlib import Path
+from awm_store import load_json, save_json
 
 SKIP = {".obsidian", ".trash", ".git", "__pycache__"}
 
@@ -18,18 +19,11 @@ def _registry(root: Path) -> Path:
 
 
 def _load(root):
-    p = _registry(Path(root))
-    if p.is_file():
-        try:
-            return json.loads(p.read_text(encoding="utf-8"))
-        except ValueError:
-            pass
-    return {"vaults": []}
+    return load_json(root, "knowledge", {"vaults": []}) or {"vaults": []}
 
 
 def _save(root, data):
-    _registry(Path(root)).write_text(
-        json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    save_json(root, "knowledge", data)
 
 
 def kb_add(root, name, path, kind="obsidian"):
