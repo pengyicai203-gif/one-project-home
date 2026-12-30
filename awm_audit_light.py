@@ -11,6 +11,7 @@ import json
 import os
 import time
 from pathlib import Path
+from awm_store import load_json, save_json
 
 
 def _state(root: Path) -> Path:
@@ -30,17 +31,15 @@ def decoy_arm(root):
     state = {"path": str(f.relative_to(root)),
              "sha256": hashlib.sha256(content.encode()).hexdigest(),
              "armed": time.strftime("%Y-%m-%d %H:%M:%S")}
-    _state(root).write_text(json.dumps(state, ensure_ascii=False, indent=1),
-                            encoding="utf-8")
+    save_json(root, "decoys", state)
     return {"ok": True, **state}
 
 
 def decoy_check(root):
     root = Path(root)
-    sp = _state(root)
-    if not sp.is_file():
+    state = load_json(root, "decoys", None)
+    if not state:
         return {"ok": True, "armed": False, "alert": False}
-    state = json.loads(sp.read_text(encoding="utf-8"))
     f = root / state["path"]
     if not f.is_file():
         return {"ok": True, "armed": True, "alert": True,
