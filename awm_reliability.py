@@ -107,5 +107,5 @@ def project_identity(project_dir, copy=False):
         return {"ok": True, "project_id": data["project_id"],
                 "created": False}
     pid = str(uuid.uuid4())
-__import__("awm_store").save_json_path(marker, {"project_id": pid, "format": 1})
+    __import__("awm_store").save_json_path(marker, {"project_id": pid, "format": 1})
     return {"ok": True, "project_id": pid, "created": True}
