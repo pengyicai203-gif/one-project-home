@@ -38,6 +38,12 @@ def save_json(root, name, data):
     return {"ok": True, "path": path}
 
 
+def save_json_path(path, data):
+    path=str(path); os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp=path+".tmp"
+    with open(tmp,"w",encoding="utf-8") as f: json.dump(data,f,ensure_ascii=False,indent=1)
+    os.replace(tmp,path); return path
+
 def load_json(root, name, default=None):
     path = artifact_path(root, name)
     if not os.path.exists(path):
