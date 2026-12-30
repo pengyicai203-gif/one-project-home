@@ -4,7 +4,7 @@ import hashlib
 import json
 import shutil
 from pathlib import Path
-from awm_store import file_sha256
+from awm_store import file_sha256, load_json, save_json
 
 
 def _reg(root):
@@ -15,13 +15,11 @@ def _reg(root):
 
 def replica_add(root, asset, location):
     """031:多副本登记,设备离线不误判删除。"""
-    sp = _reg(root)
-    data = json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else {}
+    data = load_json(root, "replicas", {}) or {}
     locs = data.setdefault(asset, [])
     if location not in locs:
         locs.append(location)
-    sp.write_text(json.dumps(data, ensure_ascii=False, indent=1),
-                  encoding="utf-8")
+    save_json(root, "replicas", data)
     return {"ok": True, "asset": asset, "locations": locs,
             "online": [l for l in locs if Path(l).exists()]}
 
