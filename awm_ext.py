@@ -1158,10 +1158,7 @@ def adapt_apply_data(root: Path, target: str, fragment: str,
     bdir.mkdir(parents=True, exist_ok=True)
     if tgt.is_file():
         shutil.copy2(tgt, bdir / tgt.name)
-    (bdir / "meta.json").write_text(json.dumps(
-        {"target": str(tgt), "fragment": str(frag), "mode": mode,
-         "existed": tgt.is_file(), "ts": time.time()}, ensure_ascii=False, indent=2),
-        encoding="utf-8")
+    __import__("awm_store").save_json_path(bdir / "meta.json", {"target": str(tgt), "fragment": str(frag), "mode": mode, "existed": tgt.is_file(), "ts": time.time()})
     tgt.parent.mkdir(parents=True, exist_ok=True)
     tgt.write_text(new_text, encoding="utf-8")
     awm.audit(root, "adapt-apply", tgt.name, "user", f"mode={mode};backup={backup_id}")
@@ -1206,8 +1203,7 @@ def detect_new_tools_data(root: Path, home=None, os_name="", check_commands=True
             prev = json.loads(snap_p.read_text(encoding="utf-8")).get("installed")
         except (OSError, ValueError):
             prev = None
-    snap_p.write_text(json.dumps({"installed": installed, "ts": time.time()},
-                                 ensure_ascii=False, indent=2), encoding="utf-8")
+    __import__("awm_store").save_json_path(snap_p, {"installed": installed, "ts": time.time()})
     if prev is None:
         return {"ok": True, "baseline": True, "installed": installed, "new_tools": [],
                 "note": "首次检测已建基线;以后新装工具会被报告并提示 adapt 对接"}
