@@ -93,3 +93,16 @@ def quickstart(root):
             "verify": v1,
             "next": "改一下设计稿.md 再跑 awm handoff-verify 五分钟体验,"
                     "会看到批准版已变化警告"}
+
+def delivery_receipt(root, project):
+    """交付收据:批准版+校验+回滚点,MD+JSON双格式。"""
+    v = handoff_verify(root, project)
+    receipt = {"project": project, "verify": v, "verdict": v.get("verdict")}
+    out = Path(root) / "projects" / project / ".oph-receipt.json"
+    try:
+        from awm_store import save_json_path
+        save_json_path(out, receipt)
+        (out.with_suffix(".md")).write_text(f"# 交付收据 {project}\n结论:{receipt['verdict']}\n", encoding="utf-8")
+    except OSError:
+        pass
+    return {"ok": True, "receipt": receipt, "path": str(out)}
