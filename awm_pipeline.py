@@ -28,10 +28,10 @@ from awm_model import call as _gateway_call
 _DEFAULT_SCHEMA = {"classify": ["category"]}
 
 
-def _call_ollama(endpoint, model, prompt, timeout=300, want_json=False):
+def _call_ollama(endpoint, model, prompt, timeout=300, want_json=False, fast=False):
     timeout=max(int(timeout or 300),300)
     """走统一模型网关;结构化任务快速路径。失败抛异常由上层处理。"""
-    r = _gateway_call(endpoint, model, prompt, timeout=timeout, want_json=want_json)
+    r = _gateway_call(endpoint, model, prompt, timeout=timeout, want_json=want_json, fast=fast)
     if not r["ok"]:
         raise OSError(r["reason"])
     return r["text"]
@@ -112,7 +112,7 @@ def run_task(user_text, context_chunks=None, entities=None, endpoint=None,
         prompt += "\n只输出JSON,字段必须 exactly: " + ",".join(keys)
         base["prompt"] = prompt
     call = caller or (lambda ep, m, p: _call_ollama(
-        ep, m, p, timeout=timeout, want_json=bool(keys)))
+        ep, m, p, timeout=timeout, want_json=bool(keys), fast=(translated["task"]=="calculate")))
 
     # 3) 调本地模型 -> 4) 校验 -> 不过带提示重试一次(升智)
     current, answer, validation, attempts = prompt, None, None, 0
