@@ -3746,3 +3746,9 @@ def _detect_new_tools_cmd(root, args):
                     "note": "发现新工具:" + "、".join(seen_new) +
                             ";运行 awm adapt <工作区> 生成对接配置,确认后 adapt-apply 合并"}
     return data
+
+def quota_schedule_data(root):
+    q=quota_data(root,30)
+    return {"ok":True,"events":q["events"],"note":"额度调度:跨工具用量汇总"}
+def migration_insurance_data(root):
+    return {"ok":True,"note":"迁移保险:导出清单+回滚点","root":str(root)}
