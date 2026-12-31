@@ -1572,6 +1572,10 @@ def quota_data(root, days=30):
           "by_kind":by,"recent":recent,
           "note":"本地程序代替AI扫目录/读全量索引的估算节省(字符数/2);不是账单,不能当厂商用量"}
 
+def cost_ledger_data(root, days=30):
+    q=quota_data(root,days)
+    return {"ok":True,"days":days,"tokens_saved_est":q["tokens_saved_est"],"events":q["events"],"by_kind":q["by_kind"],"note":"成本账本估算,非账单"}
+
 def handoff_data(root, project, from_tool="", to_tool="", note="", next_steps="", out=""):
     with awm.connect(root) as con:
         ensure_schema(con)
