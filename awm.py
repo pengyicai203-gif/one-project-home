@@ -1332,7 +1332,7 @@ def save_model_config(root: Path, cfg: dict) -> dict:
     merged.update({k: v for k, v in cfg.items() if k in MODEL_DEFAULTS})
     p = model_config_path(root)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    from awm_store import save_json_path as _sj; _sj(p, merged)
     return merged
 
 
