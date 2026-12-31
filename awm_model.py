@@ -40,7 +40,7 @@ def call(endpoint, model, prompt, timeout=120, temperature=0, want_json=False,
             body["think"] = False
             body["options"].update({"num_predict": 256, "num_ctx": 2048})
         elif fast:  # 算账保留思考(关思考答错),只限窗口
-            body["options"].update({"num_ctx": 4096})
+            body["options"].update({"num_ctx": 4096, "num_predict": 1024})
     req = urllib.request.Request(
         url, data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"})
