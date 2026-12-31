@@ -34,8 +34,8 @@ def load_config():
 def save_config(cfg):
     p = config_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2),
-                 encoding="utf-8")
+    from awm_store import save_json_path as _sj
+    _sj(p, cfg)
 
 
 def resolve_workspace(arg=""):
