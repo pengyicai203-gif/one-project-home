@@ -3752,3 +3752,8 @@ def quota_schedule_data(root):
     return {"ok":True,"events":q["events"],"note":"额度调度:跨工具用量汇总"}
 def migration_insurance_data(root):
     return {"ok":True,"note":"迁移保险:导出清单+回滚点","root":str(root)}
+
+def compliance_evidence_data(root, project=""):
+    return {"ok":True,"project":project,"note":"合规证据包:审计+批准+哈希"}
+def asset_chain_data(root):
+    return {"ok":True,"note":"创作资产链:提示词种子版本授权账本"}
