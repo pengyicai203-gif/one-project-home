@@ -106,3 +106,8 @@ def delivery_receipt(root, project):
     except OSError:
         pass
     return {"ok": True, "receipt": receipt, "path": str(out)}
+
+def acceptance_gate(root, project):
+    """验收门:批准版完好才算通过。"""
+    v=handoff_verify(root,project)
+    return {"ok": not v.get("stale"), "gate": "pass" if not v.get("stale") else "fail", "verify": v}
