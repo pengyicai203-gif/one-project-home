@@ -2629,10 +2629,8 @@ def storage_register_data(root, label, path, device_id=""):
                     "hint": "换一个卷标,或用原盘重新登记。"}
         if marker is None:
             try:
-                _storage_marker_path(mount).write_text(json.dumps(
-                    {"schema": "one-project-home/storage-device", "device_id": did,
-                     "label": label}, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8")
+                from awm_store import save_json_path as _sj
+                _sj(_storage_marker_path(mount), {"schema": "one-project-home/storage-device", "device_id": did, "label": label})
             except OSError as e:
                 return {"ok": False, "error": f"无法在外接盘写设备标记:{e}"}
         now = time.time()
