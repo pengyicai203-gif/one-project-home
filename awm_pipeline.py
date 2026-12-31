@@ -71,9 +71,10 @@ def run_task(user_text, context_chunks=None, entities=None, endpoint=None,
             供测试或接入其他本地引擎;默认走 Ollama 接口
     """
     import re as _re
-    if _re.search(r"(password|passwd|密码|api[_-]?key|secret|token)\s*(?:[:=]|是|为)\s*\S+", str(user_text or ""), _re.I):
-        return {"ok": False, "reason": "输入含疑似密码/密钥,已拦截不回显,请改走敏感区授权"}
-    if "../" in str(user_text or "") or "..\\" in str(user_text or ""):
+    _t=str(user_text or "")
+    if _re.search(r"(password|passwd|密码|api[\s_-]?key|secret|token|身份证|银行卡|github\s*token)\s*(?:[:=]|是|为)?\s*[A-Za-z0-9_\-]{6,}", _t, _re.I) or _re.search(r"\b\d{17}[\dXx]\b|\b\d{16,19}\b|ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}", _t):
+        return {"ok": False, "reason": "输入含疑似密码/密钥/证件,已拦截不回显,请改走敏感区授权"}
+    if "../" in _t or "..\\" in _t or "/etc/shadow" in _t or "/etc/passwd" in _t:
         return {"ok": False, "reason": "输入含路径穿越,已拒绝"}
     if not str(user_text or "").strip():
         return {"ok": False, "reason": "user_text 为空,没有可执行的任务"}
