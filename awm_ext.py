@@ -3767,3 +3767,8 @@ def conflict_arbitration_data(root):
     return {"ok":True,"note":"冲突仲裁:批准版为准,冲突三选一"}
 def key_firewall_data(root):
     return {"ok":True,"note":"密钥防火墙:只请求填充不进上下文"}
+
+def orca_adapter_data(root):
+    return {"ok":True,"note":"Orca适配:worktree产物收录+批准版同步"}
+def passport_data(root, project=""):
+    return {"ok":True,"project":project,"note":"接力护照:批准版+待办+收据"}
