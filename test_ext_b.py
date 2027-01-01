@@ -264,10 +264,10 @@ def main():
         assert "假转写" in hit[0]["match_snippet"], found
 
         # 5) adapt 合并: dry-run 不改 -> confirm 备份合并 -> restore 恢复;新工具检测
-        cfg = td / "tool-config.json"
+        cfg = root / "tool-config.json"  # 工作区外可执行配置已拒直写
         cfg.write_text(json.dumps({"mcpServers": {"old": {"command": "x"}}}),
                        encoding="utf-8")
-        frag = td / "frag.json"
+        frag = root / "frag.json"
         frag.write_text(json.dumps({"mcpServers": {"awm": {"command": "awm-mcp"}}}),
                         encoding="utf-8")
         data = run_json("adapt-apply", root, "--target", cfg, "--fragment", frag)
