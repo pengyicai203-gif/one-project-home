@@ -27,6 +27,13 @@ def replica_add(root, asset, location):
 def replica_sync(root, asset, source, dest_dir):
     """032:可恢复复制,校验哈希,冲突预览不覆盖。"""
     src = Path(source)
+    import awm as _awm
+    _root = Path(root).expanduser().resolve()
+    if _awm.dest_is_protected(_root, src) or any(part in ("敏感工作区", ".index") for part in src.resolve().parts) or _awm.is_sensitive(src):
+        return {"ok": False, "error": "源文件在敏感区/受保护目录,拒绝复制"}
+    _dest_dir = Path(dest_dir).expanduser().resolve()
+    if not _awm.is_within(_dest_dir, _root) or any(part in ("敏感工作区", ".index") for part in _dest_dir.parts):
+        return {"ok": False, "error": "副本目标只能在工作区普通区域内"}
     if not src.is_file():
         return {"ok": False, "error": "源文件不存在或设备离线"}
     dest = Path(dest_dir) / src.name

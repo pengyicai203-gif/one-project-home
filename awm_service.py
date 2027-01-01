@@ -1035,6 +1035,10 @@ def register(sub):
         return p
 
     def do_install(args):
+        import awm as _awm
+        _ok, _reason = _awm.require_human_confirmation(args.root, "service-install", "安装登录自启守护")
+        if not _ok:
+            raise SystemExit(_reason)
         data = install_service(args.root, args.download_dir, args.with_gui,
                                args.gui_port, args.interval, args.stable)
         lines = ["守护已安装并启动(当前用户级,不需要管理员密码)。",

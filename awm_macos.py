@@ -341,6 +341,9 @@ def launchd_template_data(root, out_dir="", interval_minutes=60, python_bin=""):
         return {"ok": False, "error": "plist 校验失败:" + "; ".join(errors)}
     out = (Path(out_dir).expanduser() if out_dir
            else root / "待应用适配" / "launchd")
+    import awm as _awm
+    if not _awm.is_within(out.resolve(), root):
+        return {"ok": False, "error": "launchd 模板只能生成到工作区内,不直写 LaunchAgents"}
     out.mkdir(parents=True, exist_ok=True)
     (root / ".index").mkdir(parents=True, exist_ok=True)
     plist_path = out / f"{LAUNCHD_LABEL}.plist"

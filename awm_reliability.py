@@ -23,8 +23,15 @@ def version_info():
             "schema": 1}
 
 
+def _protected_path(p):
+    parts = {x.lower() for x in Path(p).expanduser().resolve().parts}
+    return bool(parts & {".ssh", ".gnupg", ".aws", ".kube", "敏感工作区", "launchagents"}) or Path(p).name.lower() in {"cookies", "login data", "keychain-db"}
+
+
 def sqlite_backup(db_path, dest_path):
     src = Path(db_path)
+    if _protected_path(src) or _protected_path(dest_path) or (Path(dest_path).exists() and not str(dest_path).endswith(".pre-migrate.bak")):
+        return {"ok": False, "error": "数据库路径受保护或目标已存在,拒绝备份覆盖"}
     if not src.is_file():
         return {"ok": False, "error": "数据库不存在"}
     dest = Path(dest_path)
@@ -59,6 +66,8 @@ MIGRATIONS = [
 def migrate(db_path, migrations=None):
     migrations = migrations or MIGRATIONS
     db = Path(db_path)
+    if _protected_path(db):
+        return {"ok": False, "error": "数据库路径受保护,拒绝迁移"}
     backup = db.with_suffix(".pre-migrate.bak")
     if db.is_file():
         r = sqlite_backup(db, backup)
@@ -100,6 +109,8 @@ def migrate(db_path, migrations=None):
 
 def project_identity(project_dir, copy=False):
     d = Path(project_dir)
+    if _protected_path(d):
+        return {"ok": False, "error": "目录受保护,拒绝写项目标记"}
     d.mkdir(parents=True, exist_ok=True)
     marker = d / ".oph-project.json"
     if marker.is_file() and not copy:

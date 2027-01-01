@@ -25,7 +25,7 @@ AWM = [sys.executable, str(HERE / "awm.py")]
 
 
 def run_cli(*args, env=None, expect=0):
-    e = dict(os.environ)
+    e = dict(os.environ, AWM_TEST_HUMAN_CONFIRM="1")
     e.update(env or {})
     r = subprocess.run(AWM + [str(a) for a in args], capture_output=True,
                        text=True, env=e, timeout=60)

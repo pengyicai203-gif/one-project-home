@@ -696,6 +696,8 @@ def autostart_data(root: Path, os_name: str = "both", download_dir: str = "",
     py = python_bin or sys.executable or "python3"
     awm_py = str(Path(__file__).resolve().parent / "awm.py")
     out = Path(out_dir).expanduser() if out_dir else root / "待应用适配" / "autostart"
+    if not awm.is_within(out.resolve(), root):
+        return {"ok": False, "error": "自启文件只能生成到工作区内待应用目录,不直写 LaunchAgents/启动文件夹"}
     out.mkdir(parents=True, exist_ok=True)
     generated = []
     if os_name in ("macos", "both", "darwin"):
@@ -1216,6 +1218,8 @@ def adapt_restore_data(root: Path, backup_id: str) -> dict:
     reason = awm.write_target_reason(root, tgt)
     if reason or awm.is_link_path(tgt):
         return {"ok": False, "error": f"备份记录的目标不安全,拒绝恢复:{reason or '符号链接'}"}
+    if tgt.suffix.lower() not in {".md", ".txt"} and not awm.is_within(tgt.resolve(), root):
+        return {"ok": False, "error": "备份目标是工作区外可执行配置,拒绝恢复直写,请本人手动恢复"}
     if meta.get("existed"):
         shutil.copy2(bdir / tgt.name, tgt)
         action = "已恢复合并前配置"
