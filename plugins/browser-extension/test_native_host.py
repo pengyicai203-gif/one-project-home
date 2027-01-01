@@ -38,7 +38,7 @@ def host_call(root, msg):
     """按 Native Messaging 协议(4字节小端长度+JSON)调一次本地程序。"""
     body = json.dumps(msg).encode("utf-8")
     env = dict(os.environ, AWM_ROOT=str(root))
-    p = subprocess.run([sys.executable, str(HOST)],
+    p = subprocess.run([sys.executable, str(HOST), "chrome-extension://test/"],
                        input=struct.pack("<I", len(body)) + body,
                        capture_output=True, env=env)
     assert p.returncode == 0, f"native host 退出码 {p.returncode}: {p.stderr!r}"
