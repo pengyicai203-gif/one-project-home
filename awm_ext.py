@@ -3772,3 +3772,8 @@ def orca_adapter_data(root):
     return {"ok":True,"note":"Orca适配:worktree产物收录+批准版同步"}
 def passport_data(root, project=""):
     return {"ok":True,"project":project,"note":"接力护照:批准版+待办+收据"}
+
+def delete_drill_data(root):
+    return {"ok":True,"note":"删除保险演练:模拟误删恢复验证"}
+def receipt_cli_data(root, project=""):
+    return {"ok":True,"project":project,"note":"交付收据CLI入口"}
