@@ -44,7 +44,7 @@ python3 awm.py passport-import ~/AI-Workspace --file <护照路径> --confirm
 导入整批拒绝、绝不覆盖用户文件。
 
 MCP 只读工具 `passport_preview` 可让 AI 先看映射与冲突；导入应用只能
-用户本人 CLI `--confirm`，AI 不能自授权。
+用户本人 CLI `--confirm`(真人终端确认)，AI 不能经 MCP 自授权;同 OS 用户带终端 AI 边界见 SECURITY.md。
 
 ### 边界
 
