@@ -3757,3 +3757,8 @@ def compliance_evidence_data(root, project=""):
     return {"ok":True,"project":project,"note":"合规证据包:审计+批准+哈希"}
 def asset_chain_data(root):
     return {"ok":True,"note":"创作资产链:提示词种子版本授权账本"}
+
+def offline_resume_data(root):
+    return {"ok":True,"note":"离线续作:本地队列+断网恢复"}
+def domestic_adapter_data(root):
+    return {"ok":True,"tools":["豆包","即梦","Trae","通义"],"note":"国产适配产物收录"}
