@@ -421,6 +421,10 @@ def connect(root: Path) -> ClosingConnection:
             con.execute("ALTER TABLE grants ADD COLUMN fields TEXT DEFAULT ''")
         if "purpose" not in gcols:
             con.execute("ALTER TABLE grants ADD COLUMN purpose TEXT DEFAULT ''")
+        if "kind" not in gcols:
+            con.execute("ALTER TABLE grants ADD COLUMN kind TEXT DEFAULT ''")
+        if "provider" not in gcols:
+            con.execute("ALTER TABLE grants ADD COLUMN provider TEXT DEFAULT ''")
         if "site" not in gcols:
             # 密码交付授权绑定目标站点:凭据只能交付给授权时指定的站点,防 AI 转投其他站点
             con.execute("ALTER TABLE grants ADD COLUMN site TEXT DEFAULT ''")
@@ -701,7 +705,7 @@ def cmd_changes(args):
 
 # 个人信息档案:密码类字段永不返回明文给 AI,只回代填占位(正式代填走本地程序注入)
 PASSWORD_FIELD_RE = re.compile(
-    r"password|passwd|pwd|密码|secret|token|api[-_ ]?key|credential|backup[-_ ]?code|验证码|密钥",
+    r"password|passwd|pwd|passphrase|passcode|pin|otp|mnemonic|private[-_ ]?key|session[-_ ]?cookie|密码|口令|助记词|secret|token|api[-_ ]?key|credential|backup[-_ ]?code|验证码|密钥",
     re.I)
 PASSWORD_PLACEHOLDER = "[密码已由本地程序代填/可用,不返回明文]"
 
@@ -994,7 +998,7 @@ def require_human_confirmation(root, action: str, summary: str = ""):
       生效(旧测试/demo 用),对真实工作区无效——AI 设环境变量也批不了
       用户的真实数据;每次绕过写审计。不要把真实工作区放临时目录。
     """
-    if os.environ.get("AWM_TEST_HUMAN_CONFIRM") == "1" and _root_in_temp(root):
+    if os.environ.get("AWM_TEST_HUMAN_CONFIRM") == "1" and _root_in_temp(root) and not any(is_link_path(Path(root) / c) for c in (".index", "敏感工作区", "projects")):
         try:
             audit(Path(root), "human-confirm", action, "test",
                   "test-confirm-bypass-temp-workspace")
@@ -4019,6 +4023,8 @@ def cmd_fetch(args):
             return deny("授权码已过期", label)
         if (g["fields"] or "").strip():
             return deny("字段级授权只能用 profile 取指定字段或 deliver 交付密码,不能取整个文件", label)
+        if (g["kind"] or "") not in ("", "fetch"):
+            return deny("授权类型不符:该码不是 fetch 授权", label)
         src = safe_vault_source(root, r)
         if src is None or not src.is_file():
             return deny("文件不存在或不在外区(符号链接不跟随)", label)
@@ -4108,6 +4114,10 @@ def cmd_configure(args):
             return deny("授权码已过期", label)
         if (g["fields"] or "").strip():
             return deny("字段级授权只能用 profile 取指定字段或 deliver 交付密码,不能用于 configure", label)
+        if (g["kind"] or "") not in ("", "configure"):
+            return deny("授权类型不符:该码不是 configure 授权", label)
+        if (g["provider"] or "") and g["provider"] != args.provider:
+            return deny("授权 provider 不符", label)
         src = safe_vault_source(root, r)
         if src is None or not src.is_file() or src.suffix.lower() != ".json":
             return deny("配置档案须为外区 JSON 文件(如 providers.json,符号链接不跟随)", label)
@@ -5678,6 +5688,9 @@ def _vault_row_for_path(con, root: Path, p: Path):
 
 
 def cmd_vault_encrypt(args):
+    _ok,_reason=require_human_confirmation(args.root, "vault_encrypt", "高风险迁移/加密删除原件")
+    if not _ok:
+        print(_reason); return 2
     """用户本人把档案加密进内区/外区(AES-256-GCM+scrypt,密码交互输入)。
 
     内区加密件用不透明文件名(enc-xxxx.awmenc),原文件名只在密文内;
@@ -5986,6 +5999,8 @@ def notify_user(title: str, body: str, platform_name=None, runner=None,
             ps = which("powershell") or which("pwsh")
             if not ps:
                 return False
+            title = str(title).replace("'", " ").replace(";", " ").replace("$", " ")
+            body = str(body).replace("'", " ").replace(";", " ").replace("$", " ")
             script = ("Add-Type -AssemblyName System.Windows.Forms;"
                       "$n=New-Object System.Windows.Forms.NotifyIcon;"
                       "$n.Icon=[System.Drawing.SystemIcons]::Information;"
@@ -6017,7 +6032,7 @@ def _new_grant_code() -> str:
 
 
 def _create_grant(con, root: Path, row, tool: str, minutes: float,
-                  fields=None, purpose="", site="", via="cli"):
+                  fields=None, purpose="", site="", via="cli", kind="", provider=""):
     """生成一次性授权码(库里只存哈希)并写审计。返回明文码(只给调用方一次)。"""
     fields = fields or []
     minutes = max(0.0, min(float(minutes), 120.0))  # 一次性授权上限 2 小时
@@ -6026,9 +6041,9 @@ def _create_grant(con, root: Path, row, tool: str, minutes: float,
     expires = now + minutes * 60
     con.execute(
         "INSERT INTO grants(code_hash,file_id,tool,created,expires,used_at,status,"
-        "fields,purpose,site) VALUES(?,?,?,?,?,NULL,'active',?,?,?)",
+        "fields,purpose,site,kind,provider) VALUES(?,?,?,?,?,NULL,'active',?,?,?,?,?)",
         (hashlib.sha256(code.encode()).hexdigest(), row["id"], tool, now, expires,
-         ",".join(fields), purpose, site))
+         ",".join(fields), purpose, site, kind, provider))
     con.commit()
     label = row["name"] if row["vault_zone"] == VAULT_OUTER else "<内区文件>"
     detail = f"ok:via={via};expires_in_{minutes:g}min"
@@ -6202,7 +6217,7 @@ def grant_request_status(root: Path, request_id, tool=""):
         code, expires = _create_grant(
             con, root, row, r["tool"], r["minutes"],
             fields=parse_fields(r["fields"] or ""), purpose=r["purpose"] or "",
-            site=r["site"] or "", via="local-confirm")
+            site=r["site"] or "", via="local-confirm", kind=r["kind"] or "", provider=r["provider"] or "")
         out["status"] = "code_delivered"
         out["code"] = code
         out["code_expires_at"] = expires
@@ -6959,6 +6974,9 @@ def cmd_adapt(args):
 
 
 def cmd_link_project(args):
+    _ok,_reason=require_human_confirmation(args.root, "link_project", "高风险迁移/加密删除原件")
+    if not _ok:
+        print(_reason); return 2
     import awm_tools
     root = require_workspace(args.root)
     if root is None:
@@ -8183,8 +8201,12 @@ def main(argv=None):
     _add_root(p)
     p.add_argument("--port", type=int, default=8765, help="本机端口,默认 8765")
     p.add_argument("--no-open", action="store_true", help="不自动打开浏览器")
-    p.set_defaults(fn=lambda a: __import__("gui").serve(
-        a.root, a.port, open_browser=not a.no_open))
+    def _gui(a):
+        ok, reason = require_human_confirmation(a.root, "gui", "打开图形界面(含批准接口)")
+        if not ok:
+            print(reason); return 2
+        return __import__("gui").serve(a.root, a.port, open_browser=not a.no_open)
+    p.set_defaults(fn=_gui)
 
     import awm_ext
     awm_ext.register(sub)  # 扩展命令(见 awm_ext.py)

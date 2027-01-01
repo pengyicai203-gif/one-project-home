@@ -24,7 +24,7 @@ AWM = HERE / "awm"
 
 def run(*args, expect=0):
     r = subprocess.run([sys.executable, str(AWM)] + [str(a) for a in args],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, env={**os.environ, "AWM_TEST_HUMAN_CONFIRM": "1"})
     assert r.returncode == expect, \
         f"命令 {args} 退出码应为 {expect},实际 {r.returncode}\n{r.stdout}\n{r.stderr}"
     return r

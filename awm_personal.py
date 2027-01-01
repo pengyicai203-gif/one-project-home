@@ -554,6 +554,8 @@ def personal_preview_data(root, source=""):
     with awm.connect(root) as con:
         cfg = _config(con)
         roots, err = _check_roots(cfg, source)
+        if not err and any(part in (".ssh", ".aws", ".gnupg", ".kube", "敏感工作区") for _sc, r in roots for part in Path(r).resolve().parts):
+            return {"ok": False, "error": "敏感来源目录拒绝分类移动"}
         if err:
             return {"ok": False, "error": err,
                     "note": "先 personal-config 设定一次范围/来源。"}
@@ -617,6 +619,8 @@ def personal_run_data(root, source=""):
     with awm.connect(root) as con:
         cfg = _config(con)
         roots, err = _check_roots(cfg, source)
+        if not err and any(part in (".ssh", ".aws", ".gnupg", ".kube", "敏感工作区") for _sc, r in roots for part in Path(r).resolve().parts):
+            return {"ok": False, "error": "敏感来源目录拒绝分类移动"}
         if err:
             return {"ok": False, "error": err}
         if not cfg["auto"]:

@@ -45,7 +45,7 @@ def _project(root, project):
         name = proj["name"]
         proj_dir = awm.safe_project_dir(Path(root), name)
         if proj_dir is None or not proj_dir.is_dir():
-            proj_dir = Path(root) / "projects" / name
+            raise ValueError("项目目录不安全或不存在,拒绝快照")
         return name, proj_dir
 
 
