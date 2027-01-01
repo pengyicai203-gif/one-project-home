@@ -1098,8 +1098,7 @@ def write_target_reason(root, dest, *, workspace_only=False,
     if rd.name.lower() in _PROTECTED_FILE_NAMES:
         return f"目标是受保护文件({rd.name}),拒绝覆盖"
     if parts[:2] in (["/", "etc"], ["/", "usr"], ["/", "bin"], ["/", "sbin"],
-                     ["/", "system"], ["/", "library"],
-                     ["/", "private", "etc"][:2]) or \
+                     ["/", "system"], ["/", "library"]) or parts[:3] == ["/", "private", "etc"] or \
             (len(parts) >= 2 and parts[1] == "windows"):
         return "目标在系统目录内,拒绝写入"
     if workspace_only and not is_within(rd, root):
