@@ -135,7 +135,7 @@ def main():
         assert "[邮箱]" in blob and "[手机号]" in blob, blob
         # 文件名哈希选项
         out2 = json.loads(run("finetune-export", root, "--hash-names",
-                              "--out", str(Path(td) / "ft2"), "--json"))
+                              "--out", str(Path(root) / "ft2"), "--json"))
         blob2 = (Path(out2["out_dir"]) / "train.jsonl").read_text(encoding="utf-8") + \
             (Path(out2["out_dir"]) / "eval.jsonl").read_text(encoding="utf-8")
         assert "afu-剧情" not in blob2, blob2
