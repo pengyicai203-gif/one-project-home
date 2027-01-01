@@ -2,6 +2,7 @@
 """版本血缘/并发锁/首次导入测试(临时目录,不动真实文件)。"""
 from __future__ import annotations
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -14,7 +15,8 @@ AWM = [sys.executable, str(HERE / "awm.py")]
 
 
 def run(*args, expect=0):
-    r = subprocess.run(AWM + [str(a) for a in args], capture_output=True, text=True)
+    r = subprocess.run(AWM + [str(a) for a in args], capture_output=True, text=True,
+                       env={**os.environ, "AWM_TEST_HUMAN_CONFIRM": "1"})
     assert r.returncode == expect, f"{args} rc={r.returncode}\n{r.stdout}\n{r.stderr}"
     return r.stdout + r.stderr
 

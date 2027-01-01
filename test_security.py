@@ -24,6 +24,7 @@ FAKE_PW = "fake-password-value-123"
 
 def run(*args, expect=0, env=None):
     e = dict(os.environ)
+    e["AWM_TEST_HUMAN_CONFIRM"] = "1"  # 仅临时目录工作区生效
     e.pop("AWM_VAULT_PASSWORD", None)
     if env:
         e.update(env)

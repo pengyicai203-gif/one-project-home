@@ -2,6 +2,7 @@
 """MCP 入口测试:子进程发 JSON-RPC,只用临时样例,不动真实文件。"""
 from __future__ import annotations
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -14,7 +15,8 @@ HERE = Path(__file__).parent
 
 def cli(*args):
     r = subprocess.run([sys.executable, str(HERE / "awm.py")] + [str(a) for a in args],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True,
+                       env={**os.environ, "AWM_TEST_HUMAN_CONFIRM": "1"})
     assert r.returncode == 0, f"CLI 失败 {args}: {r.stdout}{r.stderr}"
     return r.stdout
 

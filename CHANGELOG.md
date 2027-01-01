@@ -5,6 +5,29 @@
 每个版本在 GitHub Releases 打标签（如 `v0.1.0`）并附源码包；
 用户可随时下载旧版 Release 回退，工作区文件与索引不被软件绑死。
 
+## 未发布 — 安全修复(2027-01-02 独立审查 2 Critical + 5 High + 5 Medium)
+
+- 批准/授权类 CLI(grant/approve/grant-approve/standing-grant/vault-put/
+  approve-version/trash-purge、adapt/cold/passport/storage 的 --confirm、
+  import-apply、登记工作区外知识库/外部项目)必须真人终端键入「批准」,
+  非交互 stdin 拒绝;测试开关只对系统临时目录内工作区生效。
+- deliver 的 tool-vault 明文导入包通道禁用:不再把明文密码写进调用方
+  自选目录、不回路径,降级 keychain/browser-fill/user-fill。
+- 写目标白名单:configure/adapt-apply/handoff/fetch 等拒绝覆盖
+  ~/.ssh、shell rc、系统目录与敏感区;fetch --dest 限工作区内。
+- 本地模型端点强制 loopback 真校验(含重定向),非本机拒绝保存与发送。
+- 敏感扫描补身份证/银行卡(Luhn)/JWT/中文密码、隐藏文件 .env、
+  docx/xlsx/pptx/pdf 可提取文本;接力包/上下文包统一脱敏。
+- 新模块 project 参数统一安全解析(拒穿越),kb 只读 Markdown 且目录
+  受限,删除保险修 undo 整棵删除/trash-purge 负数/restore 穿越,
+  外接盘与冷归档先登记后删源。
+- 索引 source_url 脱敏(只留 scheme+host+path),索引权限收紧;
+  GUI 动态按钮改 data-action 事件委托防存储型 XSS;
+  浏览器代填只允许 https,弹窗显示域名+路径,native host 独立校验。
+- grant minutes 上限 120 分钟。
+- 文档话术降级为准确边界:防误读/防纯 MCP 工具,不防同 OS 用户
+  带终端 AI(见 SECURITY.md),中英文一致。
+
 ## 0.2.0 — 2026-12-29
 
 - 桌面版:新增 `desktop.py`(pywebview 原生窗口,系统 WebView)+

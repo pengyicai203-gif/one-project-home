@@ -24,7 +24,10 @@ def kb_index(root, vault_name):
         for link in info["links"]:
             backlinks.setdefault(link, []).append(info["vault_path"])
     import awm_store as store
-    out = Path(root) / ".index" / f"kb-index-{vault_name}.json"
+    import hashlib
+    # 索引文件名用哈希,库名含特殊字符也不能穿越
+    digest = hashlib.sha256(str(vault_name).encode()).hexdigest()[:16]
+    out = Path(root) / ".index" / f"kb-index-{digest}.json"
     store.save_json_path(out, {"notes": notes, "backlinks": backlinks, "indexed": time.strftime("%Y-%m-%d %H:%M:%S")})
     return {"ok": True, "notes": len(notes),
             "backlinks": len(backlinks), "index": str(out)}

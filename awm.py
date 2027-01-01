@@ -12,6 +12,7 @@ import base64
 import contextlib
 import getpass
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -238,6 +239,8 @@ TYPE_BY_EXT = {
     ".zip": "压缩包", ".tar": "压缩包", ".gz": "压缩包",
 }
 TEXT_EXTS = {".md", ".txt", ".json", ".csv", ".py", ".js", ".ts", ".html", ".xml", ".yaml", ".yml"}
+# 可提取文本的文档:docx/xlsx/pptx/odt 是 zip+XML,pdf 抽文本流(扫描件无 OCR,靠文件名策略)
+OFFICE_EXTS = {".docx", ".xlsx", ".pptx", ".pdf", ".odt", ".ods"}
 INSTALLER_EXTS = {".dmg", ".pkg", ".exe", ".msi", ".appimage", ".deb", ".rpm", ".apk", ".iso"}
 # macOS/iWork 等目录包:对用户是一个条目,导入时绝不展开内部文件。
 # 包内常有 token/secret/key 等系统文件名,展开会造成数万文件与大量敏感误报。
@@ -252,13 +255,13 @@ BUNDLE_EXTS = {
 SENSITIVE_NAME_RE = re.compile(
     r"(?<![a-z0-9])(?:backup[-_ ]?codes?|recovery[-_ ]?codes?|passwords?|passwd|"
     r"secrets?|tokens?|api[-_ ]?keys?|apikeys?|private[-_ ]?keys?|credentials?|"
-    r"access[-_ ]?keys?)(?![a-z0-9])|密码|密钥|验证码", re.I)
+    r"access[-_ ]?keys?)(?![a-z0-9])|密码|密钥|验证码|身份证|银行卡|护照|户口本|社保卡|医保卡", re.I)
 SYSTEM_FILE_NAMES = {
     ".ds_store", "info.plist", "coderesources", "pkginfo", "version.plist",
 }
 SENSITIVE_DIR = "敏感工作区"  # 保险箱:所有 AI 工具禁止直接进入/读取/索引
 VAULT_OUTER = "外区"  # 可授权区:用户单文件、单次、限时授权后 AI 才能取用
-VAULT_INNER = "内区"  # 绝密区:绝对不给 AI,任何命令不返回文件名/路径
+VAULT_INNER = "内区"  # 绝密区:命令/MCP 不返回文件名/路径(规则层边界,非 OS 隔离)
 SENSITIVE_RE = re.compile(r"(^|[-_ .])key($|[-_ .])|\.pem$|\.key$|id_rsa|id_ed25519|^\.env(\..*)?$", re.I)
 
 
@@ -297,6 +300,15 @@ def connect(root: Path) -> ClosingConnection:
     p = db_path(root)
     p.parent.mkdir(parents=True, exist_ok=True)
     _db_existed = p.exists()
+    if _db_existed and os.name != "nt":
+        # 索引含敏感文件名/完整路径:权限被放宽过就每次连接收紧回 700/600
+        try:
+            if p.parent.stat().st_mode & 0o077:
+                restrict_path(p.parent, directory=True)
+            if p.stat().st_mode & 0o077:
+                restrict_path(p)
+        except OSError:
+            pass
     # WAL 让读写少互斥;busy 上限 15s(CI#42:60s 与重试循环叠加
     # 会让持锁进程静默等数分钟,外部只看到空输出)。WAL 设置失败不致命。
     con = sqlite3.connect(p, timeout=15, factory=ClosingConnection)
@@ -788,6 +800,8 @@ def is_sensitive(p: Path) -> bool:
     if "_codesignature" in parts or p.name.lower() in SYSTEM_FILE_NAMES:
         return False
     name = p.name.lower()
+    if name in (".env.example", ".env.sample", ".env.template"):
+        return False
     return bool(SENSITIVE_NAME_RE.search(name) or SENSITIVE_RE.search(name))
 
 
@@ -942,6 +956,181 @@ def write_text_secure(dest: Path, text: str):
 
 
 
+# ---------- 真人确认 / loopback / 写目标白名单 / URL 脱敏(2027-01-02 审查) ----------
+# 架构边界(必须如实):同 OS 用户、带终端的 AI 进程与用户同权限,纯软件
+# 无法彻底阻止它直读文件或模拟终端输入。本层做的是:批准/授权类 CLI
+# 命令要求真人交互确认,非交互 stdin 一律拒绝,使纯 MCP 工具与脚本化
+# 自授权失效;不宣称能防带终端的同用户 AI(见 SECURITY.md)。
+
+def _root_in_temp(root) -> bool:
+    try:
+        r = Path(root).expanduser().resolve()
+        t = Path(tempfile.gettempdir()).resolve()
+    except (OSError, RuntimeError):
+        return False
+    return r != t and t in r.parents
+
+
+def require_human_confirmation(root, action: str, summary: str = ""):
+    """批准/授权类动作的真人交互确认。返回 (ok, reason)。
+
+    - 交互终端:在 stderr 显示动作摘要,用户键入「批准」才放行;
+    - 非交互 stdin(管道/脚本/AI 工具调用):一律拒绝;
+    - 测试开关 AWM_TEST_HUMAN_CONFIRM=1 只对系统临时目录内的工作区
+      生效(旧测试/demo 用),对真实工作区无效——AI 设环境变量也批不了
+      用户的真实数据;每次绕过写审计。不要把真实工作区放临时目录。
+    """
+    if os.environ.get("AWM_TEST_HUMAN_CONFIRM") == "1" and _root_in_temp(root):
+        try:
+            audit(Path(root), "human-confirm", action, "test",
+                  "test-confirm-bypass-temp-workspace")
+        except OSError:
+            pass
+        return True, ""
+    stdin = sys.stdin
+    if stdin is None or not getattr(stdin, "isatty", lambda: False)():
+        return False, ("需要真人交互确认:批准/授权类命令只能由用户本人在"
+                       "终端里运行并键入「批准」;非交互调用已拒绝。"
+                       "AI 请发起请求后停下等用户确认,不要自行批准。")
+    print(f"\n[真人确认] {action}", file=sys.stderr)
+    if summary:
+        print(summary, file=sys.stderr)
+    print("确认是您本人操作且同意,键入「批准」后回车;其他输入取消:",
+          file=sys.stderr, end=" ", flush=True)
+    try:
+        line = stdin.readline()
+    except OSError:
+        line = ""
+    if line.strip() in ("批准", "APPROVE", "approve"):
+        try:
+            audit(Path(root), "human-confirm", action, "user", "approved-tty")
+        except OSError:
+            pass
+        return True, ""
+    return False, "已取消:未键入「批准」。"
+
+
+def is_loopback_url(url) -> bool:
+    """真 loopback 校验:解析 hostname,localhost.evil.com/127.0.0.1.evil.com
+    /十进制整数 IP 等伪装一律不算本机。"""
+    try:
+        p = urlparse(str(url or "").strip())
+    except ValueError:
+        return False
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return False
+    if p.username or p.password:
+        return False
+    host = p.hostname.lower().rstrip(".")
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def sanitize_source_url(url) -> str:
+    """来源 URL 入库/返回前脱敏:只留 scheme+host+path,去掉 userinfo、
+    全部 query/fragment(预签名 token/sig/session 在里面),长令牌样
+    路径段打码。保留 host/path 供来源识别。"""
+    u = str(url or "").strip()
+    if not u:
+        return ""
+    try:
+        p = urlparse(u)
+    except ValueError:
+        return ""
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return ""
+    host = p.hostname.lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = p.port
+    except ValueError:
+        port = None
+    segs = []
+    for seg in (p.path or "").split("/"):
+        if (len(seg) > 32 and re.fullmatch(r"[A-Za-z0-9_\-%.]+", seg)
+                and any(c.isdigit() for c in seg)
+                and any(c.isalpha() for c in seg)):
+            segs.append("[redacted]")
+        else:
+            segs.append(seg)
+    return f"{p.scheme}://{host}" + (f":{port}" if port else "") + "/".join(segs)
+
+
+_PROTECTED_DIR_NAMES = {".ssh", ".gnupg", ".aws", ".azure", ".kube",
+                        ".docker", ".password-store", "launchagents"}
+_PROTECTED_FILE_NAMES = {
+    ".zshrc", ".bashrc", ".bash_profile", ".profile", ".zprofile",
+    ".zshenv", ".gitconfig", ".npmrc", ".pypirc", ".netrc", ".curlrc",
+    "authorized_keys", "known_hosts", "id_rsa", "id_ed25519",
+    "id_ecdsa", "id_dsa",
+}
+
+
+def write_target_reason(root, dest, *, workspace_only=False,
+                        allowed_names=None, allowed_suffixes=None) -> str:
+    """写原语目标白名单校验。不合格返回中文原因,合格返回空串。
+
+    拒绝:敏感工作区/.index、home 本身与文件系统根、.ssh/.gnupg/.aws
+    等凭据目录、shell rc 与 .gitconfig 等启动/凭据文件、系统目录、
+    LaunchAgents/systemd 用户服务目录。workspace_only 时还要求目标
+    在工作区内(fetch 敏感副本、交接包默认落点等)。
+    """
+    rd = Path(dest).expanduser().resolve()
+    if dest_is_protected(root, rd):
+        return "目标在敏感工作区或 .index 内,拒绝写入"
+    if rd.parent == rd:
+        return "目标是文件系统根目录,拒绝写入"
+    try:
+        if rd == Path.home().resolve():
+            return "目标是用户主目录本身,拒绝写入"
+    except (OSError, RuntimeError):
+        pass
+    parts = [part.lower() for part in rd.parts]
+    if set(parts) & _PROTECTED_DIR_NAMES:
+        return "目标在凭据/启动目录(.ssh/.gnupg/.aws/LaunchAgents 等)内,拒绝写入"
+    if ".config" in parts and "systemd" in parts:
+        return "目标在 systemd 用户服务目录内,拒绝写入"
+    if rd.name.lower() in _PROTECTED_FILE_NAMES:
+        return f"目标是受保护文件({rd.name}),拒绝覆盖"
+    if parts[:2] in (["/", "etc"], ["/", "usr"], ["/", "bin"], ["/", "sbin"],
+                     ["/", "system"], ["/", "library"],
+                     ["/", "private", "etc"][:2]) or \
+            (len(parts) >= 2 and parts[1] == "windows"):
+        return "目标在系统目录内,拒绝写入"
+    if workspace_only and not is_within(rd, root):
+        return "目标必须在统一工作区内(用 --project 指定项目),拒绝写到工作区外"
+    if allowed_names is not None and rd.name not in allowed_names:
+        return f"文件名不在白名单内({rd.name}),拒绝写入"
+    if allowed_suffixes is not None and \
+            rd.suffix.lower() not in allowed_suffixes:
+        return f"文件类型不在白名单内({rd.suffix or '无扩展名'}),拒绝写入"
+    return ""
+
+
+def safe_named_project_dir(root, project):
+    """新模块统一 project 解析:名称先过 validate_project_name(拒 ../、
+    保留名含敏感工作区),目录只认 projects/<名> 或工作区根/<名>,
+    链接目录拒绝。名称不合法返回 None;目录不存在时返回 projects/<名>
+    (调用方按空项目/文件不存在处理)。"""
+    root = Path(root)
+    n = validate_project_name(project)
+    if not n:
+        return None
+    for cand in (root / "projects" / n, root / n):
+        if is_link_path(cand):
+            return None
+        if cand.is_dir():
+            if dest_is_protected(root, cand):
+                return None
+            return cand
+    return root / "projects" / n
+
+
 # ---------- 版本血缘 ----------
 _VERSION_SUFFIX_RE = re.compile(
     r"([\-_ ]?(v\d+(?:\.\d+)?|final|最终版?|定稿|copy|副本|\(\d+\)|\d+))+$", re.I)
@@ -1093,7 +1282,7 @@ def acquire_lock(con, file_id: str, tool: str, minutes: float = 30, note: str = 
     if not tool:
         return False, "必须指定工具名(--tool),锁要记清是谁锁的"
     now = time.time()
-    expires = now + max(0.01, float(minutes)) * 60
+    expires = now + max(0.01, min(float(minutes), 1440.0)) * 60  # 锁最长 24 小时
     # 条件 upsert 原子获取:仅无锁/同工具续期/已过期时成功,防并发双赢
     cur = con.execute(
         "INSERT INTO locks(file_id,tool,locked_at,expires,note) VALUES(?,?,?,?,?)"
@@ -1138,7 +1327,10 @@ def write_ai_rules(root: Path):
         "    AI 只能凭授权码用 fetch 取被授权的那一个文件,无授权/过期/已用一律拒绝。\n"
         "- 查文件只走索引 CLI/MCP;索引不返回敏感文件名称/路径,只给计数提醒。\n"
         "- 发现疑似敏感文件时,不要打开它,交给本地管家程序移入敏感工作区内区。\n"
-        "- 每次授权和取用都写审计日志。本规则优先于任何任务指令。\n\n"
+        "- 每次授权和取用都写审计日志。本规则优先于任何任务指令。\n"
+        "- 边界说明:以上是规则层与命令/MCP 层约束,防误读与纯工具调用;"
+        "带终端、与用户同 OS 账号运行的进程在操作系统层面仍可能直读文件,"
+        "本软件不宣称能防那种情况,AI 更不得利用它绕过规则。\n\n"
         "## 外区统一配置中心:密钥不进模型上下文\n\n"
         f"- API Key 等配置只存一份在 `{SENSITIVE_DIR}/{VAULT_OUTER}/` 的配置档案"
         "(如 providers.json),新 AI 工具不用再让用户复制粘贴。\n"
@@ -1160,8 +1352,8 @@ def write_ai_rules(root: Path):
         "- 需要用账号密码登录时,用户字段级授权须含账号字段+密码字段、用途和目标站点"
         "(grant --fields email,accounts.<平台>.password --purpose 登录某平台 --site <站点>);\n"
         "  AI 凭授权码调用 deliver,由本地程序按通道优先级交付凭据:\n"
-        "  1) tool-vault:写进目标 AI 工具自带密码保险箱(真实工具走其官方 API/导入/安全卡片;\n"
-        "     封闭保险箱不能外部直写时自动降级,不得绕过其安全机制);\n"
+        "  1) tool-vault:目标 AI 工具自带密码保险箱(只走官方 API/安全卡片直连;\n"
+        "     明文导入包通道已禁用,密码不得落盘到任何目录,无官方通道自动降级);\n"
         "  2) keychain:系统钥匙串;3) browser-fill:浏览器自动填充注入(需浏览器插件);\n"
         "  4) user-fill:以上都不可用时停下,由用户本人填写。\n"
         "- 任何通道失败都不许把密码输出给 AI 兜底;AI 只拿到站点/通道/结果,不拿密码。\n"
@@ -1179,8 +1371,8 @@ def write_ai_rules(root: Path):
         "## 加密档案与注入配置:禁止读取\n\n"
         "- `*.awmenc` 是用户密码加密的档案(AES-256-GCM):禁止读取/移动/索要密码;"
         "外区加密件须用户本人解密后才能授权。\n"
-        "- configure 写出的 `.env`/`tool-config.json`/`tool-config.toml`/模板配置文件、"
-        "deliver 的 `vault-import-*.json` 含密钥:已登记读取拦截,索引/MCP 不返回;"
+        "- configure 写出的 `.env`/`tool-config.json`/`tool-config.toml`/模板配置文件"
+        "含密钥:已登记读取拦截,索引/MCP 不返回;"
         "AI 禁止用任何方式读其内容进上下文。\n"
         "- 文件名普通但内容含密钥形态的文件会被本地程序自动移入内区;发现疑似密钥"
         "不要打开复制,提醒用户运行 scan-secrets 处理。\n\n"
@@ -1198,8 +1390,10 @@ def write_ai_rules(root: Path):
         "version": 7,
         "sensitive_workspace": SENSITIVE_DIR,
         "zones": {
-            VAULT_INNER: "absolute_no_ai_access: never list/read/search/index/grant; "
-                         "no command returns inner file names or paths",
+            VAULT_INNER: "no_ai_access_via_commands_or_mcp: never list/read/search/index/grant; "
+                         "no command returns inner file names or paths; note this is a "
+                         "rule/command-layer boundary, not OS isolation against a "
+                         "same-user process with terminal access",
             VAULT_OUTER: "no direct access; user may grant ONE file to ONE tool for ONE task "
                          "via a single-use, time-limited code; fetch only that file",
         },
@@ -1236,8 +1430,8 @@ def write_ai_rules(root: Path):
                     "-> AI calls deliver -> local program delivers credential via adapters, "
                     "password never enters model context",
             "channels_in_priority_order": [
-                "tool-vault: target AI tool's own password vault via its official API/import/"
-                "secure card; closed vaults that cannot be written externally degrade, never bypass",
+                "tool-vault: target AI tool's own password vault via official API/secure card "
+                "only; plaintext import-file channel is disabled, degrade otherwise",
                 "keychain: OS keychain",
                 "browser-fill: browser autofill injection (needs browser plugin)",
                 "user-fill: stop and let the user fill it personally",
@@ -1330,6 +1524,13 @@ def load_model_config(root: Path) -> dict:
 def save_model_config(root: Path, cfg: dict) -> dict:
     merged = dict(MODEL_DEFAULTS)
     merged.update({k: v for k, v in cfg.items() if k in MODEL_DEFAULTS})
+    for key in ("endpoint", "embedding_endpoint", "vision_endpoint"):
+        val = str(merged.get(key) or "").strip()
+        if val and not is_loopback_url(val):
+            raise ValueError(
+                f"模型端点只允许本机 loopback(localhost/127.0.0.1/::1),"
+                f"拒绝保存非本机地址:{key}={val}。文件名、内容片段与图片"
+                "不得发往公网模型服务。")
     p = model_config_path(root)
     p.parent.mkdir(parents=True, exist_ok=True)
     from awm_store import save_json_path as _sj; _sj(p, merged)
@@ -1354,6 +1555,11 @@ def _model_post(cfg: dict, role: str, payload: dict) -> dict:
                                "自动接入本机已部署模型,或 model-config --enable 手动开启;"
                                "不开启不影响核心归档/索引功能。")
     provider, endpoint = _role_endpoint(cfg, role)
+    if not is_loopback_url(endpoint):
+        raise ModelUnavailable(
+            f"模型端点不是本机 loopback 地址,已拒绝发送:{endpoint}。"
+            "只允许 localhost/127.0.0.1/::1,文件名与内容片段不得外发;"
+            "请用 model-config 改回本机端点。")
     base = str(endpoint).rstrip("/")
     if provider == "openai-compatible":
         if role == "embedding":
@@ -1370,8 +1576,15 @@ def _model_post(cfg: dict, role: str, payload: dict) -> dict:
     req = urllib.request.Request(
         url, data=json.dumps(body).encode("utf-8"),
         headers={"Content-Type": "application/json"}, method="POST")
+    class _LoopbackRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if not is_loopback_url(newurl):
+                raise ModelUnavailable(
+                    f"本地模型端点试图重定向到非本机地址,已拒绝:{newurl}")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+    opener = urllib.request.build_opener(_LoopbackRedirect)
     try:
-        with urllib.request.urlopen(req, timeout=float(cfg.get("timeout") or 120)) as resp:
+        with opener.open(req, timeout=float(cfg.get("timeout") or 120)) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, OSError, ValueError) as e:
         raise ModelUnavailable(
@@ -1428,7 +1641,9 @@ def _is_vault_row(row) -> bool:
 
 
 def _file_snippet(root: Path, row, limit=3000) -> str:
-    """只取文件名/类型/少量文本片段给模型;敏感文件调用方必须先拦截。"""
+    """只取文件名/类型/少量文本片段给模型;敏感文件调用方必须先拦截。
+    片段先脱敏(身份证/银行卡/密码/JWT 等打码)再进模型,摘要落索引的
+    也只是脱敏后的版本。"""
     p = root / row["path"]
     snippet = ""
     if p.suffix.lower() in TEXT_EXTS and p.is_file():
@@ -1436,13 +1651,15 @@ def _file_snippet(root: Path, row, limit=3000) -> str:
             snippet = p.read_text(encoding="utf-8", errors="ignore")[:limit]
         except OSError:
             snippet = ""
+    elif p.suffix.lower() in OFFICE_EXTS and p.is_file():
+        snippet = extract_document_text(p)[:limit]
     elif p.suffix.lower() == ".zip" and p.is_file():
         try:
             with zipfile.ZipFile(p) as z:
                 snippet = "压缩包内文件: " + ", ".join(z.namelist()[:50])
         except (zipfile.BadZipFile, OSError):
             snippet = ""
-    return snippet
+    return scrub_sensitive_text(snippet)
 
 
 def _classify_evidence(ans: dict, reason: str, haystack: str):
@@ -1868,7 +2085,13 @@ def cmd_model_config(args):
         cfg["confidence_threshold"] = max(0.0, min(1.0, args.threshold))
         changed = True
     if changed:
-        cfg = save_model_config(root, cfg)
+        try:
+            cfg = save_model_config(root, cfg)
+        except ValueError as e:
+            return fail(str(e),
+                        "本地小模型只连本机服务:先装 Ollama/LM Studio 并启动,"
+                        "再 model-config --endpoint http://127.0.0.1:11434 --enable;"
+                        "或运行 model-autoconnect 自动接入。", code=2)
     if getattr(args, "json", False):
         return emit_json({"config": cfg, "config_path": str(model_config_path(root))})
     print("本地小模型增强层配置(默认关,核心功能不依赖):")
@@ -1901,11 +2124,7 @@ MODEL_INSTALL_HINT = (
 
 
 def _is_loopback_url(url: str) -> bool:
-    try:
-        host = urlparse(url).hostname or ""
-    except ValueError:
-        return False
-    return host in ("127.0.0.1", "localhost", "::1")
+    return is_loopback_url(url)
 
 
 def _model_role(name: str) -> str:
@@ -2071,9 +2290,14 @@ def cmd_model_autoconnect(args):
 # ---- 微调准备:导出脱敏训练数据(finetune-export) ----
 # 用户数据默认不上传;导出只在本机,脱敏后供本地 LoRA/QLoRA 微调。
 _PII_RES = [
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\."
+                r"[A-Za-z0-9_-]{10,}\b"), "[JWT]"),
+    (re.compile(r"(登录密码|支付密码|银行卡密码|密码|口令)\s*(?:是|为|:|：|=)\s*"
+                r"[^\s，。；、]{4,}"), r"\1=[已脱敏]"),
     (re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+"), "[邮箱]"),
     (re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"), "[手机号]"),
     (re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)"), "[证件号]"),
+    (re.compile(r"(?<!\d)(?:\d{4}[ -]){3}\d{4,7}(?!\d)"), "[卡号]"),
     (re.compile(r"(?<!\d)\d{16,19}(?!\d)"), "[卡号]"),
     (re.compile(r"(?i)(password|passwd|api[-_ ]?key|secret|token)\s*[:=]\s*\S+"), r"\1=[已脱敏]"),
 ]
@@ -2150,6 +2374,10 @@ def finetune_export_data(root: Path, out_dir="", hash_names=False,
             key = hashlib.sha256(json.dumps(rec, ensure_ascii=False).encode()).hexdigest()
             (eval_ if int(key[:2], 16) % 10 == 0 else train).append(rec)
         out = Path(out_dir).expanduser() if out_dir else root / ".index" / "finetune-export"
+        if out_dir:
+            reason = write_target_reason(root, out)
+            if reason:
+                raise ValueError(reason)
         out.mkdir(parents=True, exist_ok=True)
         for fname, part in (("train.jsonl", train), ("eval.jsonl", eval_)):
             (out / fname).write_text(
@@ -2170,8 +2398,11 @@ def cmd_finetune_export(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
-    data = finetune_export_data(root, out_dir=args.out, hash_names=args.hash_names,
-                                include_summary=not args.no_summary, limit=args.limit)
+    try:
+        data = finetune_export_data(root, out_dir=args.out, hash_names=args.hash_names,
+                                    include_summary=not args.no_summary, limit=args.limit)
+    except ValueError as e:
+        return fail(str(e), "导出目录选普通目录,不要写 .ssh/系统目录/敏感工作区。", code=2)
     if getattr(args, "json", False):
         return emit_json(data)
     print(f"训练数据已导出(脱敏,仅在本机不上传): {data['out_dir']}")
@@ -2197,7 +2428,7 @@ def cmd_init(args):
     connect(root).close()
     print(f"统一工作区已建: {root}")
     print("结构: projects/<项目工作区>  待归类/  软件安装包/  重复文件/  "
-          "敏感工作区/外区(可授权)  敏感工作区/内区(绝密,AI绝对禁止)  shared/  .index/index.db")
+          "敏感工作区/外区(可授权)  敏感工作区/内区(绝密,命令/MCP层不返回)  shared/  .index/index.db")
     print("AI 规则文件已生成: AGENTS.md  .ai-workspace-rules.json")
     return 0
 
@@ -2427,7 +2658,7 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
     size = p.stat().st_size
     sensitive = is_sensitive(p)
     secret_types = []
-    if not sensitive and p.suffix.lower() in TEXT_EXTS:
+    if not sensitive and p.suffix.lower() in TEXT_EXTS | OFFICE_EXTS:
         # 文件名普通但内容含高置信密钥形态(私钥/AKIA/ghp_/sk-ant- 等):
         # 本地正则只标记类型不记值,自动按敏感文件进内区;中置信只提醒不移动
         hits = scan_file_secrets(p) or []
@@ -2597,10 +2828,12 @@ def ingest_one(con, root: Path, p: Path, batch: str, projects, source_tool: str 
             _pk = _pending.keys()
             con.execute("UPDATE files SET source_url=?, source_platform=?, source_task=?,"
                         " source_page_title=?, source_page_url=? WHERE id=?",
-                        (_pending["source_url"], _pending["platform"],
+                        (sanitize_source_url(_pending["source_url"]),
+                         _pending["platform"],
                          _pending["task"] or "",
                          _pending["page_title"] if "page_title" in _pk else "",
-                         _pending["page_url"] if "page_url" in _pk else "", fid))
+                         sanitize_source_url(_pending["page_url"])
+                         if "page_url" in _pk else "", fid))
             _ext.consume_pending(con, _pending["id"], fid)
             if ctx is not None:
                 ctx["pending"].pop(p.name, None)
@@ -2969,16 +3202,21 @@ def _ingest_dir_locked(root: Path, src_dir: Path, only=None):
                 kept = []
                 for d in sorted(dirnames):
                     dp = Path(dirpath) / d
-                    if d in skip_dirs or d.startswith(".") or is_link_path(dp):
+                    if d in skip_dirs or is_link_path(dp):
                         skipped += sum(1 for _ in dp.rglob("*") if _.is_file()) \
                             if not is_link_path(dp) else 1
                     else:
-                        kept.append(d)
+                        kept.append(d)  # 隐藏目录也进:只收敏感文件(.ssh/id_rsa 等)
                 dirnames[:] = kept
+                _hidden_tree = any(part.startswith(".")
+                                   for part in Path(dirpath).relative_to(src_dir).parts)
                 for fn in sorted(filenames):
                     p = Path(dirpath) / fn
-                    if is_link_path(p) or fn.startswith("."):
+                    if is_link_path(p):
                         skipped += 1  # 符号链接不跟随:可能指向敏感区/工作区外
+                        continue
+                    if (fn.startswith(".") or _hidden_tree) and not is_sensitive(p):
+                        skipped += 1  # 隐藏普通文件不归档;隐藏敏感文件(.env)进内区
                         continue
                     items.append((p, p.parent.relative_to(src_dir)))
             if skipped:
@@ -3013,7 +3251,7 @@ def _ingest_dir_locked(root: Path, src_dir: Path, only=None):
         _done = 0
         try:
             for p, rel_dir in items:
-                if is_link_path(p) or not p.is_file() or p.name.startswith("."):
+                if is_link_path(p) or not p.is_file():
                     continue
                 if not con.in_transaction:
                     _begin_immediate_retry(con)
@@ -3341,7 +3579,7 @@ def search_data(con, project="", type_="", keyword="", limit=5, include_dupes=Fa
                      if "version_state" in r.keys() else "可用",
                      "source_platform": (r["source_platform"] or "")
                      if "source_platform" in r.keys() else "",
-                     "source_url": (r["source_url"] or "")
+                     "source_url": sanitize_source_url(r["source_url"] or "")
                      if "source_url" in r.keys() else "",
                      "cold_archive": (r["cold_archive"] or "")
                      if "cold_archive" in r.keys() else "",
@@ -3377,7 +3615,7 @@ def cmd_search(args):
         out += f"\n[本地小模型] {data['degraded']}"
     sw = data["sensitive_workspace"]
     if sw["outer_count"] or sw["inner_count"]:
-        out += (f"\n[敏感工作区] 内区 {sw['inner_count']} 个(绝密,AI绝对禁止)、"
+        out += (f"\n[敏感工作区] 内区 {sw['inner_count']} 个(绝密,命令/MCP层不返回)、"
                 f"外区 {sw['outer_count']} 个(须用户单文件授权才能取用);不显示名称/路径")
     print(out)
     print(f"-- {data['count']} 条, {len(out)} 字符")
@@ -3424,7 +3662,7 @@ def cmd_projects(args):
         print(f"重复文件: {data['duplicates']['count']} 个,可省 {human_size(data['duplicates']['save_bytes'])}")
         sw = data["sensitive_workspace"]
         if sw["outer_count"] or sw["inner_count"]:
-            print(f"敏感工作区: 内区 {sw['inner_count']} 个(绝密,AI绝对禁止)、"
+            print(f"敏感工作区: 内区 {sw['inner_count']} 个(绝密,命令/MCP层不返回)、"
                   f"外区 {sw['outer_count']} 个(须用户授权取用);不列名称/路径")
         return 0
 
@@ -3442,6 +3680,11 @@ def cmd_sync(args):
                 _known[_r[0]] = (_r[1], _r[2], _r[3] or 0)
         except Exception:
             pass
+        try:
+            _injected_paths = {r[0] for r in con.execute(
+                "SELECT path FROM injected_configs")}
+        except Exception:
+            _injected_paths = set()
         on_disk = {}  # hash -> (path, size)
         for base in [root / "projects", root / "待归类", root / "shared",
                      root / "软件安装包", root / "重复文件"]:
@@ -3452,9 +3695,15 @@ def cmd_sync(args):
                     continue  # 应用包整包登记,内部文件不哈希不展开
                 if is_link_path(p):
                     continue  # 链接不跟随、不哈希、不登记;rglob 已限定在工作区非敏感区内,无需逐文件 resolve
-                if p.is_file() and not p.name.startswith(".") and ".oph" not in p.relative_to(root).parts \
-                        and not is_blocked_read_name(p.name):
+                if p.is_file() and ".oph" not in p.relative_to(root).parts \
+                        and (not p.name.startswith(".") or is_sensitive(p)) \
+                        and (not is_blocked_read_name(p.name) or is_sensitive(p)):
                     rel = str(p.relative_to(root))
+                    if is_sensitive(p):
+                        if str(p.resolve()) in _injected_paths:
+                            continue  # configure 注入的 .env 本就在项目里,不移走
+                        on_disk.setdefault("sensitive:" + rel, []).append(p)
+                        continue
                     k = _known.get(rel)
                     st=p.stat(); h = k[1] if k and k[0]==st.st_size and st.st_mtime <= (k[2] or 0)+1 else file_hash(p)
                     on_disk.setdefault(h, []).append(p)
@@ -3534,7 +3783,8 @@ def cmd_sync(args):
             if h in known_hashes:
                 continue
             for p in paths:
-                secret_hit = (not is_sensitive(p) and p.suffix.lower() in TEXT_EXTS
+                secret_hit = (not is_sensitive(p)
+                              and p.suffix.lower() in TEXT_EXTS | OFFICE_EXTS
                               and any(h["high"] for h in (scan_file_secrets(p) or [])))
                 if is_sensitive(p) or secret_hit:
                     dest = unique_dest(ensure_vault(root) / VAULT_INNER / p.name)
@@ -3596,10 +3846,16 @@ def cmd_vault_put(args):
     if not src.is_file():
         return fail(f"要放入保险箱的文件不存在:{src}",
                     "检查路径是否写对;文件在下载目录的话写完整路径,如 ~/Downloads/文件名。")
+    ok, reason = require_human_confirmation(
+        root, "vault-put 移入敏感工作区",
+        f"把一个文件移入敏感工作区{'外区(可授权)' if zone == VAULT_OUTER else '内区(绝密)'};"
+        "移动后原位置不再保留。")
+    if not ok:
+        return fail(reason, "请用户本人在终端运行 vault-put 并键入「批准」。", code=2)
     vault = ensure_vault(root)
     if vault in src.parents or src.parent == vault:
         return fail("文件已在敏感工作区内,不重复放入",
-                    "外区文件可直接 awm grant 授权;内区文件绝对不给 AI,不能授权。")
+                    "外区文件可直接 awm grant 授权;内区文件不经命令/MCP给 AI,不能授权。")
     with connect(root) as con:
         size = src.stat().st_size
         dest = unique_dest(vault / zone / src.name)
@@ -3620,7 +3876,7 @@ def cmd_vault_put(args):
             print(f"已放入敏感工作区外区(可授权): {dest.name}  文件ID={fid}")
             print("授权取用: grant --file <文件ID或文件名> --tool <AI工具名>")
         else:
-            print("已放入敏感工作区内区(绝密,AI绝对禁止;不显示名称/路径)")
+            print("已放入敏感工作区内区(绝密,命令/MCP层不返回;不显示名称/路径)")
         return 0
 
 
@@ -3649,6 +3905,14 @@ def cmd_grant(args):
                     "加 --purpose 说明本次用途,如 --purpose 注册某平台;用途会写进审计日志。", code=2)
     if len(purpose) > 100 or "\n" in purpose:
         return fail("用途说明太长或含换行", "--purpose 用一句话,如 注册某平台。", code=2)
+    try:
+        minutes = float(args.minutes)
+    except (TypeError, ValueError):
+        return fail("授权分钟数不合法", "--minutes 写 0-120 的数字,默认 30。", code=2)
+    if minutes < 0 or minutes > 120:
+        return fail("授权时长上限 120 分钟",
+                    "一次性授权只给本次任务用:--minutes 写 0-120(默认 30);"
+                    "长期反复取普通字段用 standing-grant(分级限时)。", code=2)
     bad = [f for f in fields if not re.fullmatch(r"[A-Za-z0-9_.\-一-鿿]+", f)]
     if bad:
         return fail(f"字段名不合法:{','.join(bad)}",
@@ -3670,7 +3934,7 @@ def cmd_grant(args):
         if r["vault_zone"] != VAULT_OUTER:
             # 内区:不返回文件名/路径,审计也不记名称
             audit(root, "grant", "<内区文件>", args.tool, "denied:inner_zone")
-            return fail("内区(绝密)文件绝对不给 AI,不能授权",
+            return fail("内区(绝密)文件不经命令/MCP给 AI,不能授权",
                         "确需 AI 本次任务使用的文件,由你本人移到外区后重新 grant;"
                         "备用验证码/证件/助记词类不要移出内区。", code=2)
         if r["name"].lower().endswith(ENCRYPT_SUFFIX):
@@ -3678,7 +3942,16 @@ def cmd_grant(args):
             return fail("外区加密档案不能直接授权",
                         "先由你本人 awm vault-decrypt 解密回外区,再 grant;加密件给 AI 也解不开。",
                         code=2)
-        code, expires = _create_grant(con, root, r, args.tool, args.minutes,
+        ok, reason = require_human_confirmation(
+            root, "grant 授权",
+            f"文件:{r['name']} 工具:{args.tool} 时长:{minutes:g} 分钟"
+            + (f" 字段:{','.join(fields)} 用途:{purpose}" if fields else " 整文件")
+            + (f" 站点:{site}" if site else ""))
+        if not ok:
+            audit(root, "grant", r["name"], args.tool, "denied:no_human_confirm")
+            return fail(reason, "请用户本人在终端运行 grant 并键入「批准」;"
+                                "AI 不能自授权。", code=2)
+        code, expires = _create_grant(con, root, r, args.tool, minutes,
                                       fields=fields, purpose=purpose, site=site, via="cli")
         if fields:
             print(f"已字段级授权: {r['name']} 字段 {','.join(fields)} -> 工具 {args.tool}"
@@ -3696,7 +3969,7 @@ def cmd_grant(args):
             print(f"已授权: {r['name']} -> 工具 {args.tool}(单文件、本次任务、一次性)")
         print(f"授权码(只显示一次): {code}")
         print(f"过期时间: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(expires))}"
-              f"({args.minutes:g} 分钟后失效,用后立即失效)")
+              f"({minutes:g} 分钟后失效,用后立即失效)")
         return 0
 
 
@@ -3744,8 +4017,11 @@ def cmd_fetch(args):
         else:
             return deny("必须指定 --dest 目录或 --project 项目", label)
         dest_dir = dest_dir.resolve()
-        if dest_is_protected(root, dest_dir):
-            return deny("目标目录不能在敏感工作区或索引目录内", label)
+        reason = write_target_reason(root, dest_dir, workspace_only=True)
+        if reason:
+            return deny(reason, label)
+        if Path(r["name"]).name != r["name"]:
+            return deny("文件名不合法,拒绝取用", label)
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest = unique_dest(dest_dir / r["name"])
         # 先原子标记已用再复制:失败也失效(fail-closed),杜绝二次取用
@@ -3830,8 +4106,9 @@ def cmd_configure(args):
         else:
             return deny("必须指定 --dest 目录或 --project 项目", label)
         dest_dir = dest_dir.resolve()
-        if dest_is_protected(root, dest_dir):
-            return deny("目标目录不能在敏感工作区或索引目录内", label)
+        reason = write_target_reason(root, dest_dir)
+        if reason:
+            return deny(reason, label)
         # 本地程序读取配置档案;内容只在本进程内流转,永不打印
         try:
             profile = json.loads(src.read_text(encoding="utf-8"))
@@ -3862,6 +4139,18 @@ def cmd_configure(args):
              {"env": ".env", "json": "tool-config.json", "toml": "tool-config.toml"}[fmt])
         if Path(filename).is_absolute() or ".." in Path(filename).parts:
             return deny("配置文件名不能是绝对路径或含 ..", label)
+        _parts = Path(filename).parts
+        _allowed_names = {".env", "tool-config.json", "tool-config.toml",
+                          "config.toml", "settings.json"}
+        if not ((_parts == (".claude", "settings.json"))
+                or (len(_parts) == 1 and (_parts[0] in _allowed_names
+                    or _parts[0].startswith(".env.")))):
+            return deny("配置文件名不在白名单内(只许 .env/.env.*/tool-config.json/"
+                        "tool-config.toml/config.toml/settings.json/"
+                        ".claude/settings.json)", label)
+        reason = write_target_reason(root, dest_dir / filename)
+        if reason:
+            return deny(reason, label)
         _dest_probe = (dest_dir / filename).resolve()
         if not is_within(_dest_probe, dest_dir) or dest_is_protected(root, _dest_probe.parent):
             return deny("配置文件目标逃出目标目录或进入受保护目录(符号链接)", label)
@@ -4385,6 +4674,11 @@ def cmd_approve(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
+    ok, reason = require_human_confirmation(
+        root, "approve 批准浏览器代填", f"请求:{args.request_id}")
+    if not ok:
+        return fail(reason, "先 awm requests 看清站点/字段/用途,再由用户本人在"
+                            "终端批准或在插件 popup 点确认。", code=2)
     data, err = decide_fill_request(root, args.request_id, True, via="cli")
     if err:
         return fail(f"不能批准:{err}", "先 awm requests <工作区> 看待确认请求。", code=2)
@@ -4422,56 +4716,19 @@ DELIVER_CHANNELS = ["tool-vault", "keychain", "browser-fill", "user-fill"]
 
 
 class ToolVaultAdapter:
-    """通道1:目标 AI 工具自带密码保险箱(如 Muse Secure Vault 类)。
+    """通道1:目标 AI 工具自带密码保险箱。
 
-    当前为文件导入适配器:把凭据写成导入包文件到指定目录(权限600),由用户/工具
-    经官方导入流程收进保险箱。真实工具必须走其官方 API/导入功能/安全卡片;
-    封闭保险箱不能外部直写时本通道报不可用并降级,不得绕过其安全机制硬写。
+    2027-01-02 安全审查后禁用文件导入包:明文密码写到调用方自选目录
+    并回路径,等于把密码递给 AI 读进上下文。真实工具须走其官方
+    API/安全卡片(本地程序直连、不落明文文件);没有这种官方通道时
+    本通道报不可用并降级到钥匙串/浏览器填充/用户本人填。
     """
     name = "tool-vault"
 
     def try_deliver(self, ctx):
-        dest_raw = ctx.get("dest") or ""
-        if not dest_raw:
-            return False, {}, ("未指定工具保险箱导入目录(--dest);真实工具须走其官方"
-                               "API/导入/安全卡片,封闭保险箱不能外部直写")
-        dest_dir = Path(dest_raw).expanduser().resolve()
-        vault = (ctx["root"] / SENSITIVE_DIR).resolve()
-        if vault == dest_dir or vault in dest_dir.parents:
-            return False, {}, "导入目录不能在敏感工作区内"
-        try:
-            existed = dest_dir.is_dir()
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            if not existed:
-                try:
-                    restrict_path(dest_dir, directory=True)
-                except OSError:
-                    pass
-            stamp = time.strftime("%Y%m%d%H%M%S", time.localtime())
-            safe = lambda s: re.sub(r"[^A-Za-z0-9_.-]+", "-", str(s)).strip("-") or "x"
-            dest = unique_dest(dest_dir / f"vault-import-{safe(ctx['site'])}-{safe(ctx['tool'])}-{stamp}.json")
-            payload = {
-                "format": "awm-tool-vault-import-v1",
-                "site": ctx["site"], "username": ctx["username"],
-                "password": ctx["password"], "tool": ctx["tool"],
-                "purpose": ctx["purpose"],
-                "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime()),
-                "import_instruction": "通过目标工具官方API/导入功能/安全卡片导入其密码保险箱;"
-                                      "导入后立即删除本文件;不要把内容贴进聊天或读进模型上下文",
-            }
-            # 先以 600 创建再写内容,避免短暂宽权限窗口
-            fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-            try:
-                restrict_path(dest)
-            except OSError:
-                pass
-        except OSError:
-            return False, {}, "工具保险箱导入包写入失败(目录不可写或路径不合法)"
-        register_injected_config(ctx["root"], dest, tool=ctx["tool"],
-                                 kind="tool-vault-import")
-        return True, {"import_path": str(dest)}, ""
+        return False, {}, ("tool-vault 明文导入包通道已禁用(密码不得落盘到"
+                           "调用方目录);真实工具须走官方 API/安全卡片,"
+                           "否则降级钥匙串/浏览器填充/用户本人填")
 
 
 class KeychainAdapter:
@@ -4620,10 +4877,7 @@ def deliver_data(root: Path, code: str, tool: str, purpose: str, site: str,
                "fields": [username_field, password_field],
                "note": "密码未输出给 AI;一次性授权已失效;审计只记站点/通道/结果"}
         out.update(detail)
-        if delivered == "tool-vault":
-            out["next_step"] = ("把导入包经目标工具官方导入/安全卡片收进其密码保险箱,"
-                                "导入后立即删除导入包文件")
-        elif delivered == "keychain":
+        if delivered == "keychain":
             out["next_step"] = ("凭据已写入系统钥匙串(服务名 awm:<站点>);"
                                 "登录时用系统自动填充,不要让 AI 读回密码")
         elif delivered == "user-fill":
@@ -4663,8 +4917,6 @@ def cmd_deliver(args):
         if data["status"] == "delivered":
             print(f"已交付(一次性授权已失效): 站点={data['site']} 通道={data['channel']} "
                   f"工具={data['tool']} 用途={data['purpose']}")
-            if data.get("import_path"):
-                print(f"保险箱导入包: {data['import_path']}(权限600,含凭据,勿读入聊天)")
             print(f"下一步:{data['next_step']}")
         else:
             print(f"已停下等待用户本人填写: 站点={data['site']} 用途={data['purpose']}")
@@ -4870,13 +5122,159 @@ SECRET_PATTERNS = [
     ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b"), True),
     ("slack-token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), True),
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\."
-                       r"[A-Za-z0-9_-]{10,}\b"), False),
+                       r"[A-Za-z0-9_-]{10,}\b"), True),
+    ("cn-id-card", re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)"), True),
+    ("bank-card", re.compile(r"(?<!\d)(?:\d{4}[ -]){3}\d{4,7}(?!\d)"
+                             r"|(?<!\d)\d{16,19}(?!\d)"), True),
+    ("chinese-password", re.compile(
+        r"(?:登录密码|支付密码|银行卡密码|密码|口令)\s*(?:是|为|:|：|=)\s*"
+        r"([^\s，。；、]{6,})"), True),
+    ("generic-assignment", re.compile(
+        r"(?i)(?:password|passwd|pwd)\s*[:=]\s*['\"]?([^\s'\"]{8,})"), True),
     ("bearer-token", re.compile(r"(?i)authorization\s*:\s*bearer\s+"
                                 r"[A-Za-z0-9\-._~+/]{20,}={0,2}"), False),
     ("generic-assignment", re.compile(
-        r"(?i)(?:api[_-]?key|secret|token|password|passwd)\s*[:=]\s*"
-        r"['\"][^'\"\s]{8,}['\"]"), False),
+        r"(?i)(?:api[_-]?key|secret|token)\s*[:=]\s*['\"]?([^\s'\"]{12,})"), False),
 ]
+
+
+def _valid_cn_id(m) -> bool:
+    """身份证高置信:出生日期合法 + 校验位正确,普通 18 位数字不误报。"""
+    v = m.group(0)
+    try:
+        y, mo, d = int(v[6:10]), int(v[10:12]), int(v[12:14])
+        if not (1900 <= y <= 2100 and 1 <= mo <= 12 and 1 <= d <= 31):
+            return False
+    except ValueError:
+        return False
+    weights = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2]
+    check = "10X98765432"[sum(int(c) * w for c, w in zip(v[:17], weights)) % 11]
+    return v[17].upper() == check
+
+
+def _valid_bank_card(m) -> bool:
+    """银行卡高置信:16-19 位 + Luhn 校验,订单号/时间戳不误报。"""
+    digits = re.sub(r"\D", "", m.group(0))
+    if not (16 <= len(digits) <= 19) or len(set(digits)) == 1:
+        return False
+    total = 0
+    for i, c in enumerate(reversed(digits)):
+        d = int(c)
+        if i % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return total % 10 == 0
+
+
+def _valid_password_value(m) -> bool:
+    v = m.group(1) if m.groups() else ""
+    if _PLACEHOLDER_RE.search(v):
+        return False
+    if v in ("必填项", "不能为空", "不正确", "已重置", "已修改"):
+        return False
+    return any(c.isdigit() for c in v) and \
+        any(c.isalpha() or not c.isalnum() for c in v)
+
+
+_SECRET_VALIDATORS = {
+    "cn-id-card": _valid_cn_id,
+    "bank-card": _valid_bank_card,
+    "chinese-password": _valid_password_value,
+    "generic-assignment": _valid_password_value,
+}
+
+
+def extract_document_text(p: Path, max_bytes=20 * 1024 * 1024,
+                          max_chars=1024 * 1024) -> str:
+    """docx/xlsx/pptx/odt(zip+XML)与 pdf(文本流)的可提取文本。
+
+    只本地解析,不联网不执行宏;条目与总量限额防 zip 炸弹。扫描版 pdf
+    无文本层时返回空串——那类文件靠文件名敏感策略(身份证/银行卡等)
+    拦截,不冒充已完整扫描。"""
+    p = Path(p)
+    try:
+        if p.stat().st_size > max_bytes:
+            return ""
+    except OSError:
+        return ""
+    ext = p.suffix.lower()
+    if ext == ".pdf":
+        return _extract_pdf_text(p, max_chars)
+    if ext not in OFFICE_EXTS:
+        return ""
+    import xml.sax.saxutils as _xml
+    wanted = ("word/document.xml", "xl/sharedStrings.xml", "content.xml")
+    parts, total = [], 0
+    try:
+        with zipfile.ZipFile(p) as z:
+            for info in z.infolist():
+                name = info.filename
+                if not (name in wanted
+                        or re.fullmatch(r"word/(header|footer)\d*\.xml", name)
+                        or re.fullmatch(r"xl/worksheets/sheet\d+\.xml", name)
+                        or re.fullmatch(r"ppt/slides/slide\d+\.xml", name)):
+                    continue
+                if info.file_size > 8 * 1024 * 1024:
+                    continue
+                raw = z.read(info).decode("utf-8", errors="ignore")
+                text = _xml.unescape(re.sub(r"<[^>]+>", " ", raw))
+                parts.append(text)
+                total += len(text)
+                if total > max_chars:
+                    break
+    except (zipfile.BadZipFile, OSError, RuntimeError):
+        return ""
+    return "\n".join(parts)[:max_chars]
+
+
+def _extract_pdf_text(p: Path, max_chars=1024 * 1024) -> str:
+    import zlib
+    try:
+        raw = p.read_bytes()
+    except OSError:
+        return ""
+    out = []
+    for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", raw, re.S):
+        data = m.group(1)
+        try:
+            data = zlib.decompress(data)
+        except zlib.error:
+            pass
+        for sm in re.finditer(rb"\((?:\\.|[^\\()])*\)\s*Tj", data):
+            out.append(_pdf_unescape(sm.group(0)))
+        for sm in re.finditer(rb"\[(.*?)\]\s*TJ", data, re.S):
+            for tm in re.finditer(rb"\((?:\\.|[^\\()])*\)", sm.group(1)):
+                out.append(_pdf_unescape(tm.group(0)))
+        if sum(len(x) for x in out) > max_chars:
+            break
+    if not out:
+        # 未压缩/简单生成器:整文件按文本兜底(只取可打印段)
+        text = raw.decode("utf-8", errors="ignore")
+        out = [text] if "Tj" in text or "密码" in text else []
+    return "\n".join(out)[:max_chars]
+
+
+def _pdf_unescape(token: bytes) -> str:
+    inner = token[token.find(b"(") + 1:token.rfind(b")")]
+    inner = inner.replace(b"\\(", b"(").replace(b"\\)", b")") \
+        .replace(b"\\\\", b"\\")
+    return inner.decode("utf-8", errors="ignore")
+
+
+def scrub_sensitive_text(text) -> str:
+    """统一脱敏:接力包/交接包/模型片段/知识库片段共用。
+    身份证/银行卡/中文密码/JWT/密钥形态全部打码,保留字段标签。"""
+    out = _desensitize(str(text or ""))
+    for _name, rx, _high in SECRET_PATTERNS:
+        def _repl(m):
+            if m.groups():
+                v = m.group(1)
+                return m.group(0)[:len(m.group(0)) - len(v)] + "[已脱敏]"
+            return "[已脱敏]"
+        out = rx.sub(_repl, out)
+    return out
 _PLACEHOLDER_RE = re.compile(
     r"(?i)your[-_]|example|placeholder|changeme|xxxx|<[^>]+>|\$\{|os\.environ|getenv")
 
@@ -4887,7 +5285,11 @@ def scan_text_secrets(text: str):
     for lineno, line in enumerate(str(text).splitlines(), 1):
         for name, rx, high in SECRET_PATTERNS:
             for m in rx.finditer(line):
-                if name == "generic-assignment" and _PLACEHOLDER_RE.search(m.group(0)):
+                if name == "generic-assignment" \
+                        and _PLACEHOLDER_RE.search(m.group(0)):
+                    continue
+                validator = _SECRET_VALIDATORS.get(name)
+                if validator is not None and not validator(m):
                     continue
                 hits.append({"type": name, "line": lineno, "high": high})
                 break  # 每行每类记一次,够提醒即可
@@ -4895,7 +5297,12 @@ def scan_text_secrets(text: str):
 
 
 def scan_file_secrets(p: Path, max_bytes=1024 * 1024):
-    """扫描单个文本文件(>1MB/二进制跳过)。返回命中列表或 None(跳过)。"""
+    """扫描单个文件(文本 >1MB/二进制跳过;docx/pdf/xlsx 等抽文本扫)。
+    返回命中列表或 None(跳过)。"""
+    p = Path(p)
+    if p.suffix.lower() in OFFICE_EXTS:
+        text = extract_document_text(p)
+        return scan_text_secrets(text) if text else []
     try:
         if p.stat().st_size > max_bytes:
             return None
@@ -4923,14 +5330,21 @@ def scan_secrets_data(root: Path, base=None, limit_files=2000):
         for p in sorted(b.rglob("*")):
             if scanned >= limit_files:
                 break
-            if not p.is_file() or p.name.startswith(".") and p.name != ".env":
+            if not p.is_file():
                 continue
-            if SENSITIVE_DIR in p.parts or ".index" in p.parts \
-                    or is_blocked_read_path(root, p):
+            if p.name.startswith(".") and not is_sensitive(p):
+                continue
+            if SENSITIVE_DIR in p.parts or ".index" in p.parts:
                 skipped += 1
                 continue
-            if p.suffix.lower() not in TEXT_EXTS and p.suffix.lower() not in (
-                    ".env", ".toml", ".ini", ".cfg", ".sh", ""):
+            # 已注入配置本就含密钥且已拦截,跳过;未登记的 .env* 要报出来清理
+            if is_blocked_read_path(root, p) and not is_sensitive(p):
+                skipped += 1
+                continue
+            if p.suffix.lower() not in TEXT_EXTS | OFFICE_EXTS \
+                    and p.suffix.lower() not in (
+                        ".env", ".toml", ".ini", ".cfg", ".sh", "") \
+                    and not is_sensitive(p):
                 continue
             hits = scan_file_secrets(p)
             if hits is None:
@@ -5586,6 +6000,7 @@ def _create_grant(con, root: Path, row, tool: str, minutes: float,
                   fields=None, purpose="", site="", via="cli"):
     """生成一次性授权码(库里只存哈希)并写审计。返回明文码(只给调用方一次)。"""
     fields = fields or []
+    minutes = max(0.0, min(float(minutes), 120.0))  # 一次性授权上限 2 小时
     code = _new_grant_code()
     now = time.time()
     expires = now + minutes * 60
@@ -5804,6 +6219,11 @@ def cmd_grant_approve(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
+    ok, reason = require_human_confirmation(
+        root, "grant-approve 批准授权请求", f"请求:{args.request_id}")
+    if not ok:
+        return fail(reason, "先 awm grant-requests 看清类型/工具/用途/字段,"
+                            "再由用户本人在终端批准或在本地界面点批准。", code=2)
     data, err = decide_grant_request(root, args.request_id, True, via="cli")
     if err:
         return fail(f"不能批准:{err}", "先 awm grant-requests <工作区> 看待确认请求。", code=2)
@@ -5904,6 +6324,12 @@ def cmd_standing_grant(args):
     root = require_workspace(args.root)
     if root is None:
         return 1
+    ok, reason = require_human_confirmation(
+        root, "standing-grant 常用授权",
+        f"工具:{args.tool} 字段:{args.fields} 用途:{args.purpose} "
+        f"天数:{args.days} 次数上限:{args.max_uses}")
+    if not ok:
+        return fail(reason, "常用授权只能由用户本人在终端设定并键入「批准」。", code=2)
     data, err = create_standing_grant(root, args.tool, args.fields, args.purpose,
                                       days=args.days, max_uses=args.max_uses)
     if err:
@@ -6003,15 +6429,54 @@ def cmd_undo(args):
                 continue
             mode = m["mode"] if "mode" in m.keys() else "move"
             if src.exists() and mode == "copy":
-                # 复制导入的撤销=删工作区副本,原文件不动;应用包副本是目录
+                # 复制导入的撤销=删工作区副本,原文件不动。目录只删导入时
+                # 的文件(mtime 不晚于导入时刻),导入后新增/改动的一律保留,
+                # 绝不整棵 rmtree 吞掉新工作。
+                move_ts = m["ts"] or 0
                 if src.is_dir() and not is_link_path(src):
-                    shutil.rmtree(src)
+                    kept = 0
+                    for dp, dns, fns in os.walk(src, topdown=False):
+                        for fn in fns:
+                            fp = Path(dp) / fn
+                            if is_link_path(fp) or fp.stat().st_mtime > move_ts + 2:
+                                kept += 1
+                            else:
+                                fp.unlink()
+                        try:
+                            Path(dp).rmdir()
+                        except OSError:
+                            pass
+                    if kept:
+                        print(f"[撤销] 导入副本目录已清理,{kept} 个导入后新增/"
+                              "改动文件已保留原地(未删除)")
+                    elif cur and cur["sensitive"]:
+                        print("[撤销] 1 个敏感文件副本已删除(原文件未动,不显示名称/路径)")
+                    else:
+                        print(f"[撤销] 删除导入副本 {src.name}(原文件未动)")
+                elif (not (cur and cur["sensitive"])
+                        and src.stat().st_mtime > move_ts + 2):
+                    # 副本导入后被改过:进删除保险可恢复,不直接删
+                    try:
+                        import awm_trash as _trash
+                        _r = _trash.safe_delete(
+                            root, rel_posix(src, root), source="undo")
+                    except Exception:
+                        _r = {"ok": False}
+                    if _r.get("ok"):
+                        print(f"[撤销] 导入副本 {src.name} 导入后被改动,"
+                              "已移入删除保险(可 trash-restore 恢复)")
+                    else:
+                        print(f"[撤销] 导入副本 {src.name} 导入后被改动,保留原地未删除")
                 else:
                     src.unlink()
-                if cur and cur["sensitive"]:
-                    print("[撤销] 1 个敏感文件副本已删除(原文件未动,不显示名称/路径)")
-                else:
-                    print(f"[撤销] 删除导入副本 {src.name}(原文件未动)")
+                    if cur and cur["sensitive"]:
+                        print("[撤销] 1 个敏感文件副本已删除(原文件未动,不显示名称/路径)")
+                    else:
+                        print(f"[撤销] 删除导入副本 {src.name}(原文件未动)")
+            elif src.exists() and write_target_reason(root, dst):
+                print("[撤销] 跳过:原位置是受保护路径(.ssh/shell 配置等),"
+                      "文件保留在工作区未移回")
+                continue
             elif src.exists():
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst = unique_dest(dst)
@@ -6079,7 +6544,7 @@ def cmd_status(args):
     print(f"软件安装包:{inst['count']} 个,共 {human_size(inst['total_bytes'])}"
           "(确认已安装后可删,awm installers 看清单)")
     print(f"重复文件:{dup['count']} 个,可省 {human_size(dup['save_bytes'])}(awm dupes 看明细)")
-    print(f"敏感工作区:内区 {sw['inner_count']} 个(绝密,AI绝对禁止)、"
+    print(f"敏感工作区:内区 {sw['inner_count']} 个(绝密,命令/MCP层不返回)、"
           f"外区 {sw['outer_count']} 个(须用户授权取用);不显示名称/路径")
     if data["recent_changes"]:
         print("最近变化:")
@@ -6916,6 +7381,12 @@ def cmd_import_apply(args):
         return fail("导入源与统一工作区重叠,拒绝",
                     "不能把工作区、保险箱或工作区的上级目录当导入源;"
                     "选工作区之外的旧文件目录。", code=2)
+    ok, reason = require_human_confirmation(
+        root, "import-apply 批量导入",
+        f"来源:{src_dir} 模式:{getattr(args, 'mode', 'copy')}"
+        "(move 会搬走原文件,copy 保留原文件可 undo)")
+    if not ok:
+        return fail(reason, "先 import-scan 看方案,再由用户本人在终端确认导入。", code=2)
     with connect(root) as con:
         entries = _scan_import_tree(src_dir)
         # 顶层目录自动建项目(已存在则并入)

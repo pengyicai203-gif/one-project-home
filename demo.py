@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""示例演示:用临时样例演示归档/待归类/移动sync/搜索/undo。只动项目目录内样例。"""
+"""示例演示:用系统临时目录样例演示归档/待归类/移动sync/搜索/undo。
+
+工作区建在系统临时目录:批准/授权类命令需真人交互确认,演示用
+AWM_TEST_HUMAN_CONFIRM=1 测试开关,该开关只对临时目录内工作区生效,
+不能用来批准真实工作区(见 SECURITY.md)。"""
 from __future__ import annotations
 import os
 import re
@@ -7,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -19,15 +24,17 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 import awm  # noqa: E402  平台权限判断(POSIX 权限位 / Windows ACL)
 AWM = [sys.executable, str(HERE / "awm.py")]
-DEMO = HERE / "demo-workspace"
-DOWNLOADS = HERE / "demo-downloads"
+_DEMO_BASE = Path(tempfile.mkdtemp(prefix="oph-demo-"))
+DEMO = _DEMO_BASE / "demo-workspace"
+DOWNLOADS = _DEMO_BASE / "demo-downloads"
 
 
 def run(*args):
     print("$", " ".join(str(a) for a in args))
     r = subprocess.run(AWM + [str(a) for a in args], capture_output=True, text=True,
                        encoding="utf-8", errors="replace",
-                       env={**os.environ, "PYTHONUTF8": "1"})
+                       env={**os.environ, "PYTHONUTF8": "1",
+                       "AWM_TEST_HUMAN_CONFIRM": "1"})
     print(r.stdout, end="")
     if r.returncode != 0:
         print(r.stderr, file=sys.stderr)
@@ -40,7 +47,8 @@ def run_fail(*args):
     print("$", " ".join(str(a) for a in args), "(预期拒绝)")
     r = subprocess.run(AWM + [str(a) for a in args], capture_output=True, text=True,
                        encoding="utf-8", errors="replace",
-                       env={**os.environ, "PYTHONUTF8": "1"})
+                       env={**os.environ, "PYTHONUTF8": "1",
+                       "AWM_TEST_HUMAN_CONFIRM": "1"})
     print(r.stdout, end="")
     print(r.stderr, end="", file=sys.stderr)
     assert r.returncode != 0, f"命令应被拒绝却成功: {args}"
@@ -283,7 +291,7 @@ def main():
         assert secret not in log_text3, f"审计日志记录了个人信息值: {secret}"
     print("审计只记字段名/用途、不记值: OK")
 
-    print("\n== 7e. 密码交付适配层:工具保险箱优先,全不可用停下由用户填 ==")
+    print("\n== 7e. 密码交付适配层:明文导入包已禁用,全不可用停下由用户填 ==")
     # 字段级授权:账号字段+密码字段+用途+目标站点绑定
     g6 = run("grant", DEMO, "--file", prof_fid, "--tool", "vault-ai",
              "--fields", "email,accounts.demo-platform.password",
@@ -297,24 +305,21 @@ def main():
                         "--dest", DOWNLOADS / "vault-import")
     assert fake_pw not in site_out
     print("站点不符拒绝且不泄露密码: OK")
-    # tool-vault 通道交付成功:模拟适配器写导入包,输出无示例密码,导入包权限600
+    # tool-vault 明文导入包通道已禁用(安全修复):不再把明文密码写进
+    # 调用方自选目录、不回路径;降级停下由用户本人填(退出码3)。
+    # --no-keychain-write 避免演示真写系统钥匙串。
     import_dir = DOWNLOADS / "vault-import"
-    del_out = run("deliver", DEMO, code6, "--tool", "vault-ai",
-                  "--purpose", "登录某平台", "--site", "demo.example.invalid",
-                  "--password-field", "accounts.demo-platform.password",
-                  "--dest", import_dir, "--json")
+    del_out = run_fail("deliver", DEMO, code6, "--tool", "vault-ai",
+                       "--purpose", "登录某平台", "--site", "demo.example.invalid",
+                       "--password-field", "accounts.demo-platform.password",
+                       "--dest", import_dir, "--no-keychain-write", "--json")
     assert fake_pw not in del_out, "deliver 输出泄露密码"
     assert "demo@example.invalid" not in del_out, "deliver 输出泄露账号值"
-    del_data = _json.loads(del_out)
-    assert del_data["status"] == "delivered" and del_data["channel"] == "tool-vault", del_data
-    pkg = Path(del_data["import_path"])
-    assert pkg.is_file() and pkg.parent == import_dir
-    assert_restricted(pkg, 0o600, "导入包")
-    pkg_data = _json.loads(pkg.read_text(encoding="utf-8"))
-    assert pkg_data["site"] == "demo.example.invalid"
-    assert pkg_data["username"] == "demo@example.invalid"
-    assert pkg_data["password"] == fake_pw, "导入包未含凭据(模拟保险箱导入)"
-    print("tool-vault 交付成功: 输出无密码/账号、导入包含凭据且权限已收紧: OK")
+    assert "import_path" not in del_out, "deliver 不得回明文导入包路径"
+    assert not import_dir.exists() or not any(import_dir.iterdir()), \
+        "tool-vault 不得再写明文导入包"
+    assert "tool-vault" in del_out and "禁用" in del_out, del_out
+    print("tool-vault 明文导入包已禁用: 不写文件、不回路径、降级停下: OK")
     # 二次使用同一授权码拒绝(一次性)
     run_fail("deliver", DEMO, code6, "--tool", "vault-ai",
              "--purpose", "登录某平台", "--site", "demo.example.invalid",
@@ -348,7 +353,7 @@ def main():
     log_text4 = (DEMO / ".index" / "audit.log").read_text(encoding="utf-8")
     assert "deliver" in log_text4
     assert "site=demo.example.invalid" in log_text4
-    assert "channel=tool-vault" in log_text4 and "channel=user-fill" in log_text4
+    assert "channel=user-fill" in log_text4
     for secret in (fake_pw, "demo@example.invalid"):
         assert secret not in log_text4, f"审计日志记录了凭据值: {secret}"
     print("审计记站点/通道/结果、不记密码与账号: OK")
@@ -365,7 +370,7 @@ def main():
     print("撤销后下载目录文件:", sorted(p.name for p in DOWNLOADS.iterdir()))
     run("projects", DEMO)
 
-    print("\n演示完成。样例在 demo-workspace/ 与 demo-downloads/,可删除重跑。")
+    print(f"\n演示完成。样例在临时目录 {_DEMO_BASE},可删除重跑。")
 
 
 if __name__ == "__main__":

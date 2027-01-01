@@ -2,7 +2,7 @@
 
 感谢你愿意帮这个项目变好。本项目是一个本地优先的 AI 项目文件管理工具:
 统一工作区按项目分(不按 AI 工具分),文件杂活由本地程序完成、不烧模型
-token/额度,敏感文件进分层保险箱,密码永不进模型上下文。
+token/额度,敏感文件进分层保险箱,密码不经程序输出进模型上下文(同 OS 用户带终端 AI 的边界见 SECURITY.md)。
 
 > **English summary:** Thanks for contributing! This is a local-first file
 > manager for AI projects: one workspace per project (not per AI tool),
@@ -62,12 +62,12 @@ node --check plugins/browser-extension/popup.js
 
 ## 安全红线(违反直接关闭 PR)
 
-1. **密码永不进模型上下文**:任何代码路径都不得把密码、API Key、令牌
+1. **密码不经程序输出进模型上下文**:任何代码路径都不得把密码、API Key、令牌
    输出到 stdout、日志、审计、MCP 返回、插件弹窗或聊天可见文本。
 2. **敏感工作区不可见**:内区文件名/路径/内容不得出现在任何命令输出、
    索引查询、审计日志、测试断言打印中;外区只能凭用户单文件/字段级、
    单工具、单用途、限时、一次性授权取用。
-3. **AI 不能自授权、自批准**:`grant`/`approve`/`reject` 不得做成 MCP 工具
+3. **AI 不能经 MCP 自授权、自批准**:`grant`/`approve` 不得做成 MCP 工具,CLI 批准/授权类命令必须真人终端确认(非交互拒绝);同 OS 用户带终端 AI 属架构级边界,见 SECURITY.md
    或任何 AI 可调用的自动批准路径。
 4. **只移动不删除**:归档逻辑不得删除用户文件;重复文件进「重复文件」区,
    删除只能由用户本人执行。所有移动必须可撤销。

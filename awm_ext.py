@@ -331,7 +331,9 @@ def register_source_data(root: Path, filename="", file_ref="", url="", platform=
         ensure_schema(con)
         platform = _platform_of(url, platform)
         page_title = str(page_title or "")[:300]
-        page_url = str(page_url or "")[:1000]
+        # 来源 URL 只留 scheme+host+path:预签名 query/fragment 不入库不返回
+        url = awm.sanitize_source_url(url)
+        page_url = awm.sanitize_source_url(page_url)
         if file_ref:
             row = awm.find_file(con, file_ref)
             if row is None:
@@ -394,12 +396,21 @@ def sources_data(root: Path, limit=20) -> dict:
         pend = con.execute(
             "SELECT * FROM source_pending WHERE matched_file_id='' ORDER BY created DESC LIMIT ?",
             (max(1, min(limit, 100)),)).fetchall()
-        return {"registered": [dict(r) for r in rows],
+        registered = []
+        for r in rows:  # 存量旧记录返回前再脱敏
+            d = dict(r)
+            d["source_url"] = awm.sanitize_source_url(d.get("source_url"))
+            d["source_page_url"] = awm.sanitize_source_url(
+                d.get("source_page_url"))
+            registered.append(d)
+        return {"registered": registered,
                 "pending": [{"id": r["id"], "filename": r["filename"],
-                             "source_url": r["source_url"], "platform": r["platform"],
+                             "source_url": awm.sanitize_source_url(r["source_url"]),
+                             "platform": r["platform"],
                              "project_hint": r["project_hint"],
                              "page_title": r["page_title"] or "",
-                             "page_url": r["page_url"] or ""} for r in pend],
+                             "page_url": awm.sanitize_source_url(r["page_url"] or "")}
+                            for r in pend],
                 "count": len(rows), "pending_count": len(pend)}
 
 
@@ -1112,13 +1123,33 @@ def _deep_merge(base, extra):
     return extra
 
 
+def _human_gate(root, confirm, action, summary, fn):
+    """--confirm 类 CLI 动作的真人确认门:dry-run/预览不拦,真执行要
+    用户在终端键入「批准」(--confirm 自带不算确认,防 AI 自带开关)。"""
+    if confirm:
+        ok, reason = awm.require_human_confirmation(root, action, summary)
+        if not ok:
+            return {"ok": False, "error": reason,
+                    "hint": "请用户本人在终端运行并键入「批准」后执行。"}
+    return fn()
+
+
 def adapt_apply_data(root: Path, target: str, fragment: str,
                      confirm: bool = False) -> dict:
     """把 adapt 生成的片段合并进工具真实配置:先备份、默认只出方案(dry-run),
     --confirm 才写;JSON 深合并,文本用标记块幂等追加/替换;可 adapt-restore 恢复。"""
     tgt, frag = Path(target).expanduser(), Path(fragment).expanduser()
-    if awm.is_link_path(tgt) or awm.dest_is_protected(root, tgt.parent):
-        return {"ok": False, "error": "目标配置是符号链接或在受保护目录内,拒绝写入"}
+    if awm.is_link_path(tgt):
+        return {"ok": False, "error": "目标配置是符号链接,拒绝写入"}
+    reason = awm.write_target_reason(
+        root, tgt, allowed_suffixes={".json", ".toml", ".yaml", ".yml",
+                                     ".md", ".txt", ".ini", ".cfg"})
+    if reason:
+        return {"ok": False, "error": reason,
+                "hint": "adapt-apply 只合并进工具配置文件(json/toml/yaml/md 等),"
+                        "不写 .ssh/shell 配置/系统目录。"}
+    if awm.is_sensitive(frag) or awm.dest_is_protected(root, frag.parent):
+        return {"ok": False, "error": "片段文件是敏感形态或在敏感工作区内,拒绝合并"}
     if not frag.is_file():
         return {"ok": False, "error": f"片段文件不存在:{frag}",
                 "hint": "先 awm adapt 生成待应用片段,再合并。"}
@@ -1177,6 +1208,9 @@ def adapt_restore_data(root: Path, backup_id: str) -> dict:
                 "hint": "备份在工作区 .index/adapt-backups/ 下,目录名即 backup_id。"}
     meta = json.loads(meta_p.read_text(encoding="utf-8"))
     tgt = Path(meta["target"])
+    reason = awm.write_target_reason(root, tgt)
+    if reason or awm.is_link_path(tgt):
+        return {"ok": False, "error": f"备份记录的目标不安全,拒绝恢复:{reason or '符号链接'}"}
     if meta.get("existed"):
         shutil.copy2(bdir / tgt.name, tgt)
         action = "已恢复合并前配置"
@@ -1342,8 +1376,9 @@ def cold_archive_data(root: Path, file_ref: str, dest_dir: str,
         if src is None:
             return {"ok": False, "error": "文件路径不安全,拒绝冷归档"}
         dest_root = Path(dest_dir).expanduser().resolve()
-        if awm.dest_is_protected(root, dest_root):
-            return {"ok": False, "error": "冷归档目标不能在敏感工作区或索引目录内"}
+        reason = awm.write_target_reason(root, dest_root)
+        if reason:
+            return {"ok": False, "error": reason}
         plan = {"ok": True, "file_id": row["id"], "name": row["name"],
                 "from": row["path"], "to_dir": str(dest_root),
                 "size": row["size"], "size_human": awm.human_size(row["size"] or 0)}
@@ -1353,13 +1388,20 @@ def cold_archive_data(root: Path, file_ref: str, dest_dir: str,
             return plan
         if not src.is_file():
             return {"ok": False, "error": "文件在磁盘上找不到", "hint": "先 sync/doctor。"}
+        if Path(row["name"]).name != row["name"]:
+            return {"ok": False, "error": "文件名不合法,拒绝冷归档"}
         dest_root.mkdir(parents=True, exist_ok=True)
         dest = awm.unique_dest(dest_root / row["name"])
-        shutil.move(str(src), str(dest))
+        # 先复制+校验,再登记落盘,最后删源:崩溃窗口里登记与双份文件都在
+        shutil.copy2(str(src), str(dest))
+        if row["hash"] and awm.file_hash(dest) != row["hash"]:
+            dest.unlink(missing_ok=True)
+            return {"ok": False, "error": "复制后哈希校验失败,源文件未动"}
         con.execute("UPDATE files SET cold_archive=?, status='冷归档', updated=? WHERE id=?",
                     (str(dest), time.time(), row["id"]))
         record_path(con, row["id"], row["path"], str(dest), "冷归档到外部目录")
         con.commit()
+        src.unlink()
         awm.audit(root, "cold-archive", row["name"], tool, f"to={dest_root}")
         plan.update({"applied": True, "cold_archive": str(dest),
                      "note": "已移走并登记;search 仍能查到并标注冷归档地址,取回用 cold-restore"})
@@ -1382,12 +1424,13 @@ def cold_restore_data(root: Path, file_ref: str, tool: str = "user") -> dict:
             return {"ok": False, "error": "原路径不安全,拒绝取回"}
         dest = awm.unique_dest(root / row["path"])
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src), str(dest))
+        shutil.copy2(str(src), str(dest))
         rel = awm.rel_posix(dest, root)
         con.execute("UPDATE files SET cold_archive='', status='已归档', path=?, name=?,"
                     " updated=? WHERE id=?", (rel, dest.name, time.time(), row["id"]))
         record_path(con, row["id"], str(src), rel, "冷归档取回")
         con.commit()
+        src.unlink()
         awm.audit(root, "cold-restore", dest.name, tool, "ok")
         return {"ok": True, "file_id": row["id"], "name": dest.name, "path": rel,
                 "note": "已取回工作区原位置(重名自动改名)"}
@@ -1597,8 +1640,8 @@ def handoff_data(root, project, from_tool="", to_tool="", note="", next_steps=""
         lines=[f"# AI 交接包 · {real}","",f"生成时间:{ts}"+(f" · 从 {from_tool}" if from_tool else "")+(f" → {to_tool}" if to_tool else ""),"",
           "## 先读这几句","- 一个项目只有一个工作区,就在下面这个目录,不要另建。","- 先查索引,不要扫全盘找文件:`awm search <工作区> --project "+real+" --keyword <词>`",
           "- 敏感工作区禁止进入;需要敏感文件必须等用户授权。","- 改文件前先加锁,改完解锁;新版本用 version 登记。",""]
-        if note: lines+=["## 当前状态",note,""]
-        if next_steps: lines+=["## 下一步",next_steps,""]
+        if note: lines+=["## 当前状态",awm.scrub_sensitive_text(note),""]
+        if next_steps: lines+=["## 下一步",awm.scrub_sensitive_text(next_steps),""]
         lines+=["## 项目文件(最近30个,最终版优先看 status)"]
         if files:
             for f in files: lines.append(f"- `{f['path']}` · {f['type'] or '-'} · {f['status']} · {f['size'] or 0} 字节 · ID {f['id']}")
@@ -1612,14 +1655,22 @@ def handoff_data(root, project, from_tool="", to_tool="", note="", next_steps=""
         if _relay is not None:
             lines+=["","## 项目接力(最新记录)",RELAY_UNTRUSTED_NOTE,
               f"- 记录 {_relay['id']} 修订{_relay['revision']} 状态{_relay['status']} 任务{_relay['task_id'] or '-'}",
-              f"- 目标:{_relay['goal'] or '-'}",f"- 进度:{_relay['progress'] or '-'}",
-              f"- 下一步:{_relay['next_steps'] or '-'}",
+              f"- 目标:{awm.scrub_sensitive_text(_relay['goal'] or '-')}",
+              f"- 进度:{awm.scrub_sensitive_text(_relay['progress'] or '-')}",
+              f"- 下一步:{awm.scrub_sensitive_text(_relay['next_steps'] or '-')}",
               "- 完整记录:`awm relay-show <工作区> --project "+real+"`"]
         lines+=["","## 当前锁"]
         lines += [f"- {x['name'] or x['file_id']} 被 {x['tool']} 锁着 {x['note']}" for x in locks] or ["- 无"]
         text="\n".join(lines)+"\n"
         dest=Path(out).expanduser() if out else root/"projects"/real/"AI交接包.md"
         if not dest.is_absolute(): dest=root/dest
+        reason=awm.write_target_reason(root,dest,workspace_only=True,
+                                       allowed_suffixes={".md"})
+        if reason:
+            return {"ok":False,"error":reason,
+                    "hint":"交接包只写工作区内的 .md 文件(默认项目目录 AI交接包.md)。"}
+        if awm.is_link_path(dest):
+            return {"ok":False,"error":"交接包目标是符号链接,拒绝写入"}
         dest.parent.mkdir(parents=True,exist_ok=True); dest.write_text(text,encoding="utf-8")
         # 节省估算:若AI自己扫全部文件清单 chars,交接包只读 text;差值计入账本
         saved=max(0,int(total["chars"] or 0)-len(text))
@@ -1639,12 +1690,12 @@ _RELAY_LIST_CAP = 20
 _RELAY_RETURN_CAP = 8000
 
 def _relay_scrub(text):
-    """敏感字段排除:密钥形态/赋值形态打码,返回(文本, 打码次数)。密码不进记录。"""
+    """敏感字段排除:统一脱敏(身份证/银行卡/中文密码/JWT/密钥形态),
+    返回(文本, 是否打码)。密码不进记录。"""
     t = str(text or "")[:_RELAY_TEXT_CAP]
-    n = 0
-    for _name, pat, _high in awm.SECRET_PATTERNS:
-        t, c = pat.subn("[已排除敏感内容]", t)
-        n += c
+    scrubbed = awm.scrub_sensitive_text(t)
+    n = 1 if scrubbed != t else 0
+    t = scrubbed
     # 敏感文件名形态也不写入(只提形态,不留名称)
     def _sens(m):
         return "[已排除敏感文件名]"
@@ -1777,8 +1828,9 @@ def _relay_resolve_refs(root, con, refs):
 def _relay_row_data(root, con, row):
     data = {"ok": True, "id": row["id"], "project": row["project"],
             "project_id": row["project_id"], "task_id": row["task_id"],
-            "goal": row["goal"], "progress": row["progress"],
-            "next_steps": row["next_steps"],
+            "goal": awm.scrub_sensitive_text(row["goal"] or ""),
+            "progress": awm.scrub_sensitive_text(row["progress"] or ""),
+            "next_steps": awm.scrub_sensitive_text(row["next_steps"] or ""),
             "open_issues": json.loads(row["open_issues"] or "[]"),
             "decisions": json.loads(row["decisions"] or "[]"),
             "checks": json.loads(row["checks"] or "[]"),
@@ -1921,10 +1973,17 @@ def relay_export_data(root, relay_id="", project="", task_id="", out=""):
                              f"当前路径:{f['current_path']}")
         else:
             lines.append(f"- ID {f['file_id']} {f['state']}")
-    text = "\n".join(lines) + "\n"
+    text = awm.scrub_sensitive_text("\n".join(lines)) + "\n"
     dest = Path(out).expanduser() if out else root / "projects" / data["project"] / "项目接力包.md"
     if not dest.is_absolute():
         dest = root / dest
+    reason = awm.write_target_reason(root, dest, workspace_only=True,
+                                     allowed_suffixes={".md"})
+    if reason:
+        return {"ok": False, "error": reason,
+                "hint": "接力包只写工作区内的 .md 文件。"}
+    if awm.is_link_path(dest):
+        return {"ok": False, "error": "接力包目标是符号链接,拒绝写入"}
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(text, encoding="utf-8")
     return {"ok": True, "id": data["id"], "path": str(dest),
@@ -2116,10 +2175,13 @@ def passport_export_data(root, project, out="", tools=None):
     else:
         dest = (root / "projects" / built["project"]
                 / PASSPORT_DIR / PASSPORT_FILE)
-    parts = dest.resolve().parts if dest.parent.exists() else dest.parts
-    if awm.SENSITIVE_DIR in parts or ".index" in parts:
-        return {"ok": False, "error": "护照不能写进敏感工作区或 .index",
-                "hint": "默认写项目目录 .oph/project.json,或指定普通路径。"}
+    reason = awm.write_target_reason(root, dest, allowed_suffixes={".json"})
+    # 默认落点在项目 .oph/ 内是内部目录,write_target_reason 不拦 .oph
+    if reason:
+        return {"ok": False, "error": reason,
+                "hint": "默认写项目目录 .oph/project.json,或指定普通 .json 路径。"}
+    if awm.is_link_path(dest):
+        return {"ok": False, "error": "护照目标是符号链接,拒绝写入"}
     dest.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(passport, ensure_ascii=False, indent=2) + "\n"
     backup = ""
@@ -2864,8 +2926,7 @@ def _storage_apply(root, plan, automatic=False):
                 raise OSError(f"复制后哈希校验失败:{item['name']}")
             os.replace(tmp, dest)
             copied.append(item)
-        for item in copied:
-            Path(item["from"]).unlink(); deleted.append(item)
+        # 先登记落盘再删源:崩溃时登记与双份文件都在,不丢资产位置
         with awm.connect(root) as con:
             ensure_schema(con)
             now = time.time()
@@ -2898,6 +2959,8 @@ def _storage_apply(root, plan, automatic=False):
                             else "移到外接盘" if plan["direction"] == "move"
                             else "自动拉回本机" if automatic else "拉回本机")
             con.commit()
+        for item in copied:
+            Path(item["from"]).unlink(); deleted.append(item)
         exported = passport_export_data(root, plan["project"])
         if not exported.get("ok"):
             raise OSError("护照更新失败:" + str(exported.get("error", "")))
@@ -3299,7 +3362,9 @@ def register(sub):
                    help="转写后端,默认 auto(whisper.cpp 优先,缺失/失败试 faster-whisper)")
 
     p = add("adapt-apply", "合并 adapt 片段进工具真实配置(先备份,默认只出方案)",
-            lambda r, a: adapt_apply_data(r, a.target, a.fragment, a.confirm),
+            lambda r, a: _human_gate(r, a.confirm, "adapt-apply 合并真实配置",
+                                     f"目标:{a.target} 片段:{a.fragment}",
+                                     lambda: adapt_apply_data(r, a.target, a.fragment, a.confirm)),
             lambda d: [f"[{d['mode']}] {d['fragment']} -> {d['target']}"
                        f"({d['old_bytes']}B -> {d['new_bytes']}B)", d["note"]])
     p.add_argument("--target", required=True, help="工具真实配置文件路径")
@@ -3387,7 +3452,9 @@ def register(sub):
     p.add_argument("--cold-days", type=float, default=180, help="冷文件天数,默认 180")
 
     p = add("cold-archive", "冷归档到外部目录并登记(默认只出方案,--confirm 才移)",
-            lambda r, a: cold_archive_data(r, a.file, a.dest_dir, a.confirm, a.tool),
+            lambda r, a: _human_gate(r, a.confirm, "cold-archive 冷归档",
+                                     f"文件:{a.file} 目标目录:{a.dest_dir}",
+                                     lambda: cold_archive_data(r, a.file, a.dest_dir, a.confirm, a.tool)),
             lambda d: [f"[冷归档] {d['name']} {d['size_human']} {d['from']} -> {d['to_dir']}",
                        d["note"]])
     p.add_argument("--file", required=True, help="文件ID/文件名")
@@ -3529,7 +3596,9 @@ def register(sub):
             _passport_preview_text)
     p.add_argument("--file", required=True, help="护照 .oph/project.json 或项目目录")
     p = add("passport-import", "导入项目护照(默认预览,--confirm 才应用,冲突不覆盖)",
-            lambda r, a: passport_import_data(r, a.file, confirm=a.confirm),
+            lambda r, a: _human_gate(r, a.confirm, "passport-import 导入护照",
+                                     f"护照:{a.file}",
+                                     lambda: passport_import_data(r, a.file, confirm=a.confirm)),
             lambda d: (_passport_preview_text(d) if d.get("mode") == "preview"
                        else [f"护照已导入:{d['project']} ID {d['project_id']}",
                              f"资产登记{d['assets_registered']} 缺失登记"
@@ -3571,7 +3640,10 @@ def register(sub):
             ("storage-move", "手动移到外接盘(兜底,默认预览,--confirm 执行)", storage_move_data),
             ("storage-pull", "手动拉回本机(兜底,默认预览,--confirm 执行)", storage_pull_data)):
         p = add(_name, _help,
-                lambda r, a, fn=_fn: fn(r, a.project, a.device, a.file, a.confirm),
+                lambda r, a, fn=_fn, nm=_name: _human_gate(
+                    r, a.confirm, f"{nm} 外接盘移动",
+                    f"项目:{a.project} 设备:{a.device or '默认'}",
+                    lambda: fn(r, a.project, a.device, a.file, a.confirm)),
                 lambda d: (_storage_plan_text(d) if d.get("mode") == "preview"
                            else [f"已{'移到外接盘' if d['direction'] == 'move' else '拉回本机'}"
                                  f"{d['moved']}个 批次{d.get('batch', '')}", d["note"]]))

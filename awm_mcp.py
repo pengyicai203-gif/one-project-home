@@ -56,7 +56,7 @@ def compact_file(r):
 def vault_reminder(con):
     outer, inner = awm.sensitive_counts(con)
     if outer or inner:
-        return (f"[敏感工作区] 内区 {inner} 个(绝密,AI绝对禁止)、外区 {outer} 个"
+        return (f"[敏感工作区] 内区 {inner} 个(绝密,命令/MCP层不返回)、外区 {outer} 个"
                 "(须用户单文件授权才能取用);不显示名称/路径")
     return ""
 

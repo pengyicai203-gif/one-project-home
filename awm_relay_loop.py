@@ -9,6 +9,7 @@ import json
 import time
 from pathlib import Path
 from awm_store import file_sha256, emit, load_json, save_json
+import awm
 
 
 def _store(root):
@@ -17,13 +18,31 @@ def _store(root):
     return d / "approvals.json"
 
 
+def _safe_proj_file(root, project, file_rel):
+    proj = awm.safe_named_project_dir(root, project)
+    if proj is None:
+        return None, None
+    rel = Path(str(file_rel or ""))
+    if rel.is_absolute() or ".." in rel.parts or not str(rel):
+        return None, None
+    f = (proj / rel).resolve()
+    if proj.resolve() not in f.parents and f != proj.resolve():
+        return None, None
+    if awm.is_sensitive(f) or awm.is_blocked_read_name(f.name):
+        return None, None
+    return proj, f
+
+
 def approve(root, project, file_rel, decision="批准"):
+    """数据层批准(哈希绑定)。CLI 入口 approve-version 另有真人确认;
+    quickstart 示例走本函数。"""
     root = Path(root)
-    proj = root / "projects" / project
-    if not proj.is_dir():
-        proj = root / project
-    f = proj / file_rel
-    if not f.is_file():
+    proj, f = _safe_proj_file(root, project, file_rel)
+    if f is None:
+        return {"ok": False, "error": "项目名或文件路径不合法,拒绝批准"}
+    project = awm.validate_project_name(project)
+    file_rel = str(Path(file_rel))
+    if awm.is_link_path(proj / file_rel) or not f.is_file():
         return {"ok": False, "error": "文件不存在"}
     digest = file_sha256(f)
     data = load_json(root, "approvals", {}) or {}
@@ -39,14 +58,19 @@ def approve(root, project, file_rel, decision="批准"):
 def handoff_verify(root, project):
     """交接前校验:批准版还在不在,变了列出来。"""
     root = Path(root)
+    proj = awm.safe_named_project_dir(root, project)
+    if proj is None:
+        return {"ok": False, "project": project, "stale": [],
+                "error": "项目名不合法", "verdict": "拒绝校验"}
+    project = awm.validate_project_name(project)
     data = load_json(root, "approvals", {}) or {}
     approvals = data.get(project, {})
-    proj = root / "projects" / project
-    if not proj.is_dir():
-        proj = root / project
     ok_list, stale = [], []
     for rel, info in approvals.items():
-        f = proj / rel
+        _p, f = _safe_proj_file(root, project, rel)
+        if f is None:
+            stale.append({"file": rel, "reason": "批准记录路径不合法"})
+            continue
         if not f.is_file():
             stale.append({"file": rel, "reason": "批准版已删除"})
         elif file_sha256(f) != info["sha256"]:
@@ -96,9 +120,13 @@ def quickstart(root):
 
 def delivery_receipt(root, project):
     """交付收据:批准版+校验+回滚点,MD+JSON双格式。"""
+    proj = awm.safe_named_project_dir(Path(root), project)
+    if proj is None:
+        return {"ok": False, "error": "项目名不合法,拒绝生成收据"}
+    project = awm.validate_project_name(project)
     v = handoff_verify(root, project)
     receipt = {"project": project, "verify": v, "verdict": v.get("verdict")}
-    out = Path(root) / "projects" / project / ".oph-receipt.json"
+    out = proj / ".oph-receipt.json"
     try:
         from awm_store import save_json_path
         save_json_path(out, receipt)

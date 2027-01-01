@@ -6,6 +6,7 @@ Ollama/OpenAI兼容双协议,统一超时/错误键/出口检查钩子。
 """
 import json
 import urllib.request
+import awm
 
 
 def call(endpoint, model, prompt, timeout=120, temperature=0, want_json=False,
@@ -17,6 +18,10 @@ def call(endpoint, model, prompt, timeout=120, temperature=0, want_json=False,
             return {"ok": False, "reason": gate["reason"], "blocked": gate["blocked"]}
     if not endpoint or not model:
         return {"ok": False, "reason": "未给 endpoint/model"}
+    if not awm.is_loopback_url(endpoint):
+        msg = ("模型端点不是本机 loopback 地址,已拒绝发送:"
+               f"{endpoint}(只允许 localhost/127.0.0.1/::1)")
+        return {"ok": False, "reason": msg, "error": msg}
     base = endpoint.rstrip("/")
     if base.endswith("/v1"):
         url = base + "/chat/completions"
@@ -44,8 +49,15 @@ def call(endpoint, model, prompt, timeout=120, temperature=0, want_json=False,
     req = urllib.request.Request(
         url, data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"})
+
+    class _LoopbackRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if not awm.is_loopback_url(newurl):
+                raise ValueError(f"模型端点试图重定向到非本机地址,已拒绝:{newurl}")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urllib.request.build_opener(_LoopbackRedirect).open(
+                req, timeout=timeout) as r:
             data = json.loads(r.read().decode())
     except Exception as e:
         return {"ok": False, "reason": f"模型调用失败:{e}"}

@@ -10,6 +10,8 @@ import time
 import uuid
 from pathlib import Path
 from awm_store import emit
+import re
+import awm
 
 SENSITIVE_MARKERS = ("敏感工作区",)
 
@@ -22,14 +24,16 @@ def _store(root: Path) -> Path:
 
 def safe_delete(root, target, source="user"):
     root = Path(root).resolve()
-    t = Path(target)
-    if not t.is_absolute():
-        t = root / t
-    t = t.resolve()
+    raw = Path(target)
+    if not raw.is_absolute():
+        raw = root / raw
+    if awm.is_link_path(raw):
+        return {"ok": False, "error": "符号链接不进删除保险(不跟随链接搬目标)"}
+    t = raw.resolve()
     if not t.exists():
         return {"ok": False, "error": f"不存在: {target}"}
-    if root not in t.parents and t != root:
-        return {"ok": False, "error": "只保险工作区内的文件"}
+    if t == root or root not in t.parents:
+        return {"ok": False, "error": "只保险工作区内的文件(工作区根目录本身不行)"}
     if any(m in t.parts for m in SENSITIVE_MARKERS):
         return {"ok": False, "error": "敏感区文件不进删除保险,请用户本人处理"}
     if ".index" in t.parts:
@@ -65,27 +69,51 @@ def trash_list(root):
 
 def trash_restore(root, tid):
     root = Path(root).resolve()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,80}", str(tid or "")):
+        return {"ok": False, "error": "保险记录 ID 不合法"}
     d = _store(root) / tid
     mf = d / "meta.json"
     if not mf.is_file():
         return {"ok": False, "error": f"保险记录不存在: {tid}"}
-    meta = json.loads(mf.read_text(encoding="utf-8"))
-    src = d / meta["name"]
-    dest = root / meta["original"]
-    if dest.exists():
-        return {"ok": False, "error": f"原位置已有文件,不覆盖: {meta['original']}"}
+    try:
+        meta = json.loads(mf.read_text(encoding="utf-8"))
+    except ValueError:
+        return {"ok": False, "error": "保险记录损坏,拒绝恢复"}
+    name = str(meta.get("name") or "")
+    original = str(meta.get("original") or "")
+    if Path(name).name != name or not name:
+        return {"ok": False, "error": "保险记录文件名不合法,拒绝恢复"}
+    if Path(original).is_absolute() or ".." in Path(original).parts:
+        return {"ok": False, "error": "保险记录原路径不合法,拒绝恢复到工作区外"}
+    src = d / name
+    if awm.is_link_path(src) or not src.exists():
+        return {"ok": False, "error": "保险内文件不存在或是符号链接,拒绝恢复"}
+    dest = (root / original).resolve()
+    if root not in dest.parents or awm.dest_is_protected(root, dest.parent):
+        return {"ok": False, "error": "恢复目标不在工作区普通区域,拒绝恢复"}
+    if dest.exists() or awm.is_link_path(root / original):
+        return {"ok": False, "error": f"原位置已有文件,不覆盖: {original}"}
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(src), str(dest))
     shutil.rmtree(d, ignore_errors=True)
     emit(root, "file", "trash_restored", "", tid)
-    return {"ok": True, "restored": meta["original"]}
+    return {"ok": True, "restored": original}
 
 
 def trash_purge(root, days=30):
+    try:
+        days = float(days)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "天数不合法"}
+    if days < 1:
+        return {"ok": False,
+                "error": "清理天数至少 1 天(负数/0 会清空全部删除保险,已拒绝)"}
     cutoff = time.time() - days * 86400
     n = 0
     for d in _store(Path(root)).iterdir():
-        if d.is_dir() and d.stat().st_mtime < cutoff:
+        # 只清合法保险记录目录(有 meta.json),不碰其它目录
+        if d.is_dir() and (d / "meta.json").is_file() \
+                and d.stat().st_mtime < cutoff:
             shutil.rmtree(d, ignore_errors=True)
             n += 1
     return {"ok": True, "purged": n}

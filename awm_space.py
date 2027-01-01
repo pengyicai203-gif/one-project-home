@@ -395,9 +395,17 @@ def register_space(sub, add):
                    help="大文件/重复文件门槛 MB,默认10")
     p.add_argument("--top", type=int, default=DEFAULT_TOP,
                    help="每类最多显示条数,默认30")
+    def _space_trash(r, a):
+        if a.confirm:
+            ok, reason = awm.require_human_confirmation(
+                r, "space-trash",
+                f"把 {len(a.paths)} 项移到废纸篓(可恢复):{a.paths[:5]}")
+            if not ok:
+                return {"ok": False, "error": reason}
+        return space_trash_data(r, a.paths, confirm=a.confirm)
     p = add("space-trash",
-            "把选中文件/缓存移到废纸篓(须 --confirm;可恢复,永不永久删)",
-            lambda r, a: space_trash_data(r, a.paths, confirm=a.confirm),
+            "把选中文件/缓存移到废纸篓(须 --confirm+真人确认;可恢复,永不永久删)",
+            _space_trash,
             lambda d: ([f"预览 {len(d['items'])} 项共 {d['total_human']},未移动;"]
                        + [f"  {i['size_human']}  {i['path']}"
                           + (f"  [拒绝:{i['blocked']}]" if i["blocked"] else "")

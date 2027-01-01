@@ -2,6 +2,7 @@
 """豆包真实环境验证回归:.app/.bundle 整包、敏感降误报、GUI 导入。"""
 from __future__ import annotations
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -15,7 +16,8 @@ import awm_ext  # noqa: E402
 
 def run_json(*args):
     r = subprocess.run([sys.executable, str(HERE / "awm.py"), *map(str, args), "--json"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True,
+                       env={**os.environ, "AWM_TEST_HUMAN_CONFIRM": "1"})
     assert r.returncode == 0, (args, r.stdout, r.stderr)
     return json.loads(r.stdout)
 

@@ -11,6 +11,7 @@ import subprocess
 import time
 from pathlib import Path
 from awm_store import file_sha256, emit
+import awm
 
 KEEP = 20
 SKIP_DIRS = {".git", ".index", "__pycache__", "node_modules", ".venv"}
@@ -28,7 +29,10 @@ def _scan(proj: Path, prev=None):
     for p in sorted(proj.rglob("*")):
         if any(part in SKIP_DIRS for part in p.parts):
             continue
-        if p.is_file() and not p.is_symlink():
+        # 敏感/拦截形态文件不进 checkpoint(不记名不记哈希)
+        if awm.is_sensitive(p) or awm.is_blocked_read_name(p.name):
+            continue
+        if p.is_file() and not p.is_symlink() and not awm.is_link_path(p):
             try:
                 st = p.stat()
                 rel = str(p.relative_to(proj))
@@ -60,11 +64,13 @@ def _git(proj: Path):
 
 def checkpoint_create(root, project, note=""):
     root = Path(root)
-    proj = root / "projects" / project
-    if not proj.is_dir():
-        proj = root / project
+    proj = awm.safe_named_project_dir(root, project)
+    if proj is None:
+        return {"ok": False, "error": "项目名不合法,拒绝存档"}
+    project = awm.validate_project_name(project)
     if not proj.is_dir():
         return {"ok": False, "error": f"项目不存在: {project}"}
+    note = awm.scrub_sensitive_text(note)
     store0 = _store(root)
     prev = {}
     olds0 = sorted(store0.glob(f"{project}-*.json"))
@@ -96,6 +102,10 @@ def checkpoint_create(root, project, note=""):
 
 def checkpoint_list(root, project=""):
     store = _store(Path(root))
+    if project:
+        project = awm.validate_project_name(project)
+        if not project:
+            return {"ok": False, "error": "项目名不合法", "checkpoints": []}
     pat = f"{project}-*.json" if project else "*.json"
     out = []
     for p in sorted(store.glob(pat), reverse=True):
@@ -113,6 +123,11 @@ def handoff_pack(root, project, goal="", progress="", next_step="",
                  blockers=""):
     """一键接力包:最新 checkpoint + 目标/进展/下一步/阻塞 -> MD+JSON。"""
     root = Path(root)
+    if awm.safe_named_project_dir(root, project) is None:
+        return {"ok": False, "error": "项目名不合法,拒绝生成接力包"}
+    project = awm.validate_project_name(project)
+    goal, progress, next_step, blockers = (
+        awm.scrub_sensitive_text(x) for x in (goal, progress, next_step, blockers))
     lst = checkpoint_list(root, project)["checkpoints"]
     if not lst:
         made = checkpoint_create(root, project, note="接力包自动存档")

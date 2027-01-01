@@ -2,10 +2,19 @@
 
 [中文](README.md) · **English**
 
-A local file butler for everyday computers: **deterministic local code does
-the file chores — no model tokens burned; one project gets exactly one
-workspace and every AI tool works inside it; both you and your AI tools can
-actually find your files.**
+**Your AI tools. One home.**
+
+AI tools change fast. Your projects, knowledge, and data should not have to
+move every time you switch.
+
+One Project Home is a local, neutral foundation for the AI tools you already
+use. It connects tools from different ecosystems — AI assistants, knowledge
+bases, MCP servers, and skills — on your own computer, so they share one
+workspace, one memory, and one set of boundaries you control.
+
+Tools are tenants. Your project is the home.
+
+Developed by Hangzhou Jinglin Yiyue Co., Ltd. Open source under Apache-2.0.
 
 ## Core principles
 
@@ -44,7 +53,7 @@ AI-Workspace/                 ← unified workspace root
   重复文件/                    ← duplicate copies (one copy kept in the project)
   敏感工作区/                  ← sensitive vault (layered), mode 700, AI must not enter
     外区/                      ← outer zone: shareable only via user grants
-    内区/                      ← inner zone: never exposed to AI, no names/paths returned
+    内区/                      ← inner zone: not exposed via commands/MCP, no names/paths returned (see boundary below)
   shared/                     ← assets shared across projects
   AGENTS.md                   ← rules for AI tools: stay out of the vault
   .ai-workspace-rules.json    ← same rules, machine-readable
@@ -179,9 +188,18 @@ pending.
   "tokenizer"/"secretary" and system files inside app bundles don't trigger
   false positives. Auto-detected sensitive files go to the **inner zone**
   (safest default). Directory mode 700, file mode 600 where the OS allows.
-  - **Inner zone**: never exposed to AI. No command returns its file names
-    or paths, `grant` refuses inner-zone files, and the audit log records
-    only a placeholder, never a name.
+  - **Inner zone**: not exposed through commands or MCP. No command returns
+    its file names or paths, `grant` refuses inner-zone files, and the audit
+    log records only a placeholder, never a name.
+    **Honest boundary**: this is directory permissions plus a rules layer
+    under the same OS account. It prevents accidental reads and stops
+    MCP-only tools (no terminal, no file access), and approval/grant CLI
+    commands require a human to type APPROVE in a terminal — non-interactive
+    calls are refused. It does **not** stop an AI running with a terminal
+    under the same OS user account from reading files directly or simulating
+    terminal input; pure software cannot provide OS-level isolation. For
+    strong isolation use `vault-encrypt`, the OS keychain, a sandbox, or a
+    separate OS user. See SECURITY.md.
   - **Encryption (`vault-encrypt`/`vault-decrypt`)**: inner/outer files can
     be encrypted with your password. The Python standard library has no AES,
     so this uses the mature optional dependency `cryptography`
@@ -907,7 +925,7 @@ Give each project one workspace folder and point every AI tool at it. One Projec
 Filing, indexing, deduplication and search run as deterministic local code with zero model calls. AI tools query the index through the bundled MCP server (22 read-only tools) and get a handful of compact results instead of dumping directory trees into context.
 
 **Is it safe to let AI tools access my files?**
-Sensitive files go into a layered vault. The outer zone is shared only with explicit, single-file, time-limited user grants; the inner zone is never exposed to AI — no file names or paths are returned. Passwords never enter model context.
+Sensitive files go into a layered vault. The outer zone is shared only with explicit, single-file, time-limited user grants; the inner zone is not exposed through commands or MCP — no file names or paths are returned, and passwords never enter model context through this program's outputs. Honest boundary: an AI with a terminal under the same OS user account is beyond what pure software can block; see SECURITY.md.
 
 **Does it work on Mac and Windows?**
 Yes. v0.2.0 ships separate macOS and Windows packages, Python 3.9+ standard library only. Physical Windows hardware and Mac external-drive unplug/replug are not yet verified; see release notes.

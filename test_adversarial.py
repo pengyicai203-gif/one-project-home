@@ -41,6 +41,7 @@ def check(name, cond, detail=""):
 
 def cli(*args, env=None):
     e = dict(os.environ)
+    e["AWM_TEST_HUMAN_CONFIRM"] = "1"  # 仅临时目录工作区生效
     e.update(env or {})
     return subprocess.run([sys.executable, str(HERE / "awm.py"), *map(str, args)],
                           capture_output=True, text=True, env=e, timeout=60)
@@ -474,20 +475,25 @@ def main():
                                                 "--site", "example.com")
                                         code_b = grant_code(r.stdout)
                                         # peek 不消耗、不返回值
-                                        resp = nh.handle({"action": "peek", "code": code_b, "site": "example.com"})
+                                        resp = nh.handle({"action": "peek", "code": code_b, "site": "example.com",
+                                         "page_url": "https://example.com/login"})
                                         check("native-peek-no-values",
                                               resp.get("ok") and "FakePass123" not in json.dumps(resp)
                                               and "demo@example.com" not in json.dumps(resp), str(resp))
-                                        resp2 = nh.handle({"action": "peek", "code": code_b, "site": "example.com"})
+                                        resp2 = nh.handle({"action": "peek", "code": code_b, "site": "example.com",
+                                         "page_url": "https://example.com/login"})
                                         check("native-peek-not-consumed", bool(resp2.get("ok")))
                                         # 相似域名/子域名/带凭据 URL 欺骗
                                         for evil_site in ("example.com.evil.com", "sub.example.com", "examp1e.com",
                                                           "https://example.com@evil.com/", "example.com@evil.com"):
-                                            resp = nh.handle({"action": "fill", "code": code_b, "site": evil_site})
+                                            resp = nh.handle({"action": "fill", "code": code_b, "site": evil_site,
+                                                 "page_url": "https://example.com/login"})
                                             check(f"native-site-spoof:{evil_site}", not resp.get("ok"), str(resp))
-                                        resp = nh.handle({"action": "fill", "code": code_b, "site": "example.com"})
+                                        resp = nh.handle({"action": "fill", "code": code_b, "site": "example.com",
+                                         "page_url": "https://example.com/login"})
                                         check("native-fill-legit-once", bool(resp.get("ok")), str(resp)[:200])
-                                        resp = nh.handle({"action": "fill", "code": code_b, "site": "example.com"})
+                                        resp = nh.handle({"action": "fill", "code": code_b, "site": "example.com",
+                                         "page_url": "https://example.com/login"})
                                         check("native-fill-replay-rejected", not resp.get("ok"))
 
                                         # 代填请求:未批准不能填,站点不符不能填,批准后一次性

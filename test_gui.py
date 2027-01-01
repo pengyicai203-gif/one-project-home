@@ -59,7 +59,8 @@ def main():
             {"email": "demo@example.invalid",
              "accounts": {"demo": {"password": "demo-pass-value"}}}))
         subprocess.run([sys.executable, str(HERE / "awm.py"), "vault-put", str(root),
-                        str(prof), "--zone", "outer"], check=True, capture_output=True)
+                        str(prof), "--zone", "outer"], check=True, capture_output=True,
+                       env={**os.environ, "AWM_TEST_HUMAN_CONFIRM": "1"})
         req, err = awm.create_fill_request(
             root, "example.invalid", "email,accounts.demo.password", "登录演示站", "codex")
         assert not err and req["status"] == "pending", (req, err)

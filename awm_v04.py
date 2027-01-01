@@ -4,6 +4,7 @@ import json
 import time
 from pathlib import Path
 from awm_store import load_json, save_json
+import awm
 
 
 def _reg(root):
@@ -14,9 +15,18 @@ def _reg(root):
 
 def register_external(root, name, path):
     """017:原目录登记,不搬动文件,重复登记无重复。"""
-    p = Path(path).expanduser().resolve()
+    name = awm.validate_project_name(name)
+    if not name:
+        return {"ok": False, "error": "外部项目名不合法"}
+    raw = Path(path).expanduser()
+    if awm.is_link_path(raw):
+        return {"ok": False, "error": "外部项目目录是符号链接,拒绝登记"}
+    p = raw.resolve()
     if not p.is_dir():
         return {"ok": False, "error": "目录不存在"}
+    reason = awm.write_target_reason(root, p)
+    if reason:
+        return {"ok": False, "error": f"该目录不能登记为外部项目:{reason}"}
     data = load_json(root, "external_projects", {}) or {}
     if name in data and data[name]["path"] == str(p):
         return {"ok": True, "name": name, "path": str(p), "duplicate": False}
@@ -46,9 +56,12 @@ def context_pack(root, project, goal="", progress="", next_step=""):
     """019:分级上下文,只含身份/任务/决策/下一步/证据引用,可预览。"""
     import awm_reliability
     root = Path(root)
-    proj = root / "projects" / project
-    if not proj.is_dir():
-        proj = root / project
+    proj = awm.safe_named_project_dir(root, project)
+    if proj is None:
+        return {"ok": False, "error": "项目名不合法,拒绝生成上下文包"}
+    project = awm.validate_project_name(project)
+    goal, progress, next_step = (awm.scrub_sensitive_text(x)
+                                 for x in (goal, progress, next_step))
     ident = awm_reliability.project_identity(proj) if proj.is_dir() \
         else {"project_id": "unknown"}
     pack = {"format": 1, "project_id": ident["project_id"],

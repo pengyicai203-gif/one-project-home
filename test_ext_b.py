@@ -23,6 +23,7 @@ sys.path.insert(0, str(HERE))
 
 def run(*args, expect=0, env=None):
     e = dict(os.environ)
+    e["AWM_TEST_HUMAN_CONFIRM"] = "1"  # 仅临时目录工作区生效
     e.update(env or {})
     r = subprocess.run(AWM + [str(a) for a in args], capture_output=True,
                        text=True, env=e)

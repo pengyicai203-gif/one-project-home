@@ -348,6 +348,16 @@ p{margin:0 0 10px;color:var(--muted)}p:last-child{margin-bottom:0}
 <script>
 const token=new URLSearchParams(location.search).get('token')||'';
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// 动态按钮一律 data-action/data-arg + 事件委托:标签名/ID 等用户数据
+// 只作为属性值经 dataset 读取,不会被当 JS 代码解析(防存储型 XSS)。
+const ACTIONS={snapDiff:id=>snapDiff(id),snapRollback:id=>snapRollback(id),
+ tagQuick:zh=>tagQuick(zh),assign:id=>assign(id),
+ decide:(id,v)=>decide(id,v==='true'),
+ decideGrant:(id,v)=>decideGrant(id,v==='true'),
+ revokeStanding:id=>revokeStanding(id)};
+document.addEventListener('click',e=>{
+ const b=e.target.closest('[data-action]');if(!b)return;
+ const fn=ACTIONS[b.dataset.action];if(fn)fn(b.dataset.arg||'',b.dataset.value||'');});
 const size=n=>n>=1073741824?(n/1073741824).toFixed(1)+' GB':n>=1048576?(n/1048576).toFixed(1)+' MB':n>=1024?(n/1024).toFixed(1)+' KB':n+' B';
 async function api(path,opts={}){
   let r;
@@ -435,9 +445,9 @@ async function snapList(){const pr=snapProject();if(!pr)return;
     el.innerHTML='<p class="muted">共 '+d.count+' 个快照,内容存储 '+esc(d.objects_human)
       +'。'+esc(d.note)+'</p><table>'+(d.snapshots.map(x=>'<tr><td>'+esc(x.created_text)
       +'</td><td>'+esc(x.label)+'<br><span class="muted">'+esc(x.id)+'</span></td><td>'
-      +x.file_count+' 文件</td><td><button class="plain" onclick="snapDiff(\''+esc(x.id)
-      +'\')">预览差异</button> <button class="plain" onclick="snapRollback(\''+esc(x.id)
-      +'\')">回滚到此</button></td></tr>').join('')||'<tr><td>暂无快照</td></tr>')+'</table>';
+      +x.file_count+' 文件</td><td><button class="plain" data-action="snapDiff" data-arg="'+esc(x.id)
+      +'">预览差异</button> <button class="plain" data-action="snapRollback" data-arg="'+esc(x.id)
+      +'">回滚到此</button></td></tr>').join('')||'<tr><td>暂无快照</td></tr>')+'</table>';
   }catch(e){el.textContent='读取失败:'+e.message;}}
 async function snapDiff(id){const pr=snapProject();if(!pr)return;
   const el=document.getElementById('snapshot-result');el.textContent='比对中…';
@@ -620,7 +630,7 @@ async function loadTags(){
   document.getElementById('tags-list').innerHTML=
     `<p>收藏 ${d.favorites} 个 · 标签 ${d.tags.length} 种</p>`+
     (d.tags.length?'<p>'+d.tags.slice(0,40).map(t=>
-      `<button class="plain" onclick="tagQuick('${esc(t.zh)}')">${esc(t.zh)}${t.en&&t.en!==t.zh?' / '+esc(t.en):''} (${t.files})</button>`).join(' ')+'</p>'
+      `<button class="plain" data-action="tagQuick" data-arg="${esc(t.zh)}">${esc(t.zh)}${t.en&&t.en!==t.zh?' / '+esc(t.en):''} (${t.files})</button>`).join(' ')+'</p>'
       :'<p class="muted">还没标签,点「刷新自动标签」按类型用途项目生成。</p>');
 }
 function tagQuick(zh){document.getElementById('tag-q').value=zh;tagSearch();}
@@ -672,7 +682,7 @@ async function loadPending(){
    d.files.map(f=>`<tr><td>${esc(f.name)}<br><span class="muted">${esc(f.path)}</span></td>
     <td>${esc(f.type)}</td><td>${size(f.size)}</td>
     <td><select id="sel-${esc(f.id)}">${projectNames.map(n=>`<option>${esc(n)}</option>`).join('')}</select></td>
-    <td><button onclick="assign('${esc(f.id)}')">确认归属</button></td></tr>`).join('')+'</table>';
+    <td><button data-action="assign" data-arg="${esc(f.id)}">确认归属</button></td></tr>`).join('')+'</table>';
 }
 async function assign(id){
   const project=document.getElementById('sel-'+id).value;
@@ -706,8 +716,8 @@ async function loadRequests(){
    d.requests.map(r=>`<tr><td>${esc(r.site)}</td><td>${esc(r.fields.join('、'))}</td><td>${esc(r.purpose)}</td>
     <td>${esc(r.tool)}</td><td>${esc(r.status)}</td>
     <td>${r.status==='pending'
-      ?`<button onclick="decide('${esc(r.request_id)}',true)">批准</button>
-        <button class="danger" onclick="decide('${esc(r.request_id)}',false)">拒绝</button>`
+      ?`<button data-action="decide" data-arg="${esc(r.request_id)}" data-value="true">批准</button>
+        <button class="danger" data-action="decide" data-arg="${esc(r.request_id)}" data-value="false">拒绝</button>`
       :'<span class="muted">已批准,等插件填充</span>'}</td></tr>`).join('')+'</table>';
 }
 async function decide(id,approve){
@@ -724,8 +734,8 @@ async function loadGrantRequests(){
     <td>${esc(r.fields.map(f=>f+'('+r.field_tiers[f]+')').join('、')||'-')}</td>
     <td>${esc(r.site||r.provider||'-')}</td><td>${esc(r.status)}</td>
     <td>${r.status==='pending'
-      ?`<button onclick="decideGrant('${esc(r.request_id)}',true)">批准</button>
-        <button class="danger" onclick="decideGrant('${esc(r.request_id)}',false)">拒绝</button>`
+      ?`<button data-action="decideGrant" data-arg="${esc(r.request_id)}" data-value="true">批准</button>
+        <button class="danger" data-action="decideGrant" data-arg="${esc(r.request_id)}" data-value="false">拒绝</button>`
       :'<span class="muted">已批准,等 AI 领取</span>'}</td></tr>`).join('')+'</table>';
 }
 async function decideGrant(id,approve){
@@ -742,7 +752,7 @@ async function loadStanding(){
     <td>${esc(r.fields.map(f=>f+'('+r.field_tiers[f]+')').join('、'))}</td>
     <td>${esc(r.purpose)}</td><td>${esc(r.uses)}/${esc(r.max_uses)}</td><td>${esc(r.status)}</td>
     <td>${r.status==='active'
-      ?`<button class="danger" onclick="revokeStanding('${esc(r.id)}')">撤销</button>`:'-'}</td></tr>`).join('')+'</table>';
+      ?`<button class="danger" data-action="revokeStanding" data-arg="${esc(r.id)}">撤销</button>`:'-'}</td></tr>`).join('')+'</table>';
 }
 async function revokeStanding(id){
   try{await api('/api/standing/revoke',{method:'POST',body:JSON.stringify({grant_id:id})});

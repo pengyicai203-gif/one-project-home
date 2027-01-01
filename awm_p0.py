@@ -13,6 +13,24 @@ def _emit(data):
     return 0 if data.get("ok") else 1
 
 
+def _gated(root, action, summary, fn):
+    """批准/删除/登记外部目录类 CLI:真人交互确认后才执行。"""
+    import awm
+    ok, reason = awm.require_human_confirmation(root, action, summary)
+    if not ok:
+        return _emit({"ok": False, "error": reason})
+    return _emit(fn())
+
+
+def _outside(root, path):
+    r = Path(root).expanduser().resolve()
+    q = Path(path).expanduser()
+    if not q.is_absolute():
+        q = r / q
+    q = q.resolve()
+    return q != r and r not in q.parents
+
+
 def register(sub):
     import awm_checkpoint as ck
     import awm_trash as tr
@@ -52,10 +70,13 @@ def register(sub):
     p.add_argument("--root", default=".")
     p.set_defaults(fn=lambda a: _emit(tr.trash_list(Path(a.root))))
 
-    p = sub.add_parser("trash-purge", help="清理保险箱过期文件")
+    p = sub.add_parser("trash-purge", help="清理保险箱过期文件(需真人确认)")
     p.add_argument("--root", default=".")
     p.add_argument("--days", type=int, default=30)
-    p.set_defaults(fn=lambda a: _emit(tr.trash_purge(Path(a.root), a.days)))
+    p.set_defaults(fn=lambda a: _gated(
+        Path(a.root), "trash-purge",
+        f"永久清理删除保险中超过 {a.days} 天的记录(不可恢复)",
+        lambda: tr.trash_purge(Path(a.root), a.days)))
     p = sub.add_parser("events", help="看增量事件(AI只读增量省token)")
     p.add_argument("--root", default=".")
     p.add_argument("--since", type=int, default=0)
@@ -76,7 +97,14 @@ def register_knowledge(sub):
     p = sub.add_parser("kb-add", help="登记知识库(Obsidian/Notion导出/Markdown目录)")
     p.add_argument("name"); p.add_argument("path")
     p.add_argument("--root", default="."); p.add_argument("--kind", default="obsidian")
-    p.set_defaults(fn=lambda a: _emit(kb.kb_add(Path(a.root), a.name, a.path, a.kind)))
+    def _kb_add(a):
+        if _outside(a.root, a.path):
+            return _gated(Path(a.root), "kb-add",
+                          f"登记工作区外目录为知识库:{a.name} -> {a.path}"
+                          "(之后 AI 可经知识库搜索读取其中 Markdown)",
+                          lambda: kb.kb_add(Path(a.root), a.name, a.path, a.kind))
+        return _emit(kb.kb_add(Path(a.root), a.name, a.path, a.kind))
+    p.set_defaults(fn=_kb_add)
     p = sub.add_parser("kb-list", help="知识库区清单")
     p.add_argument("--root", default=".")
     p.set_defaults(fn=lambda a: _emit(kb.kb_list(Path(a.root))))
@@ -158,7 +186,13 @@ def register_v04(sub):
     import awm_v04 as v
     p = sub.add_parser("register-external", help="原目录登记外部项目")
     p.add_argument("name"); p.add_argument("path"); p.add_argument("--root", default=".")
-    p.set_defaults(fn=lambda a: _emit(v.register_external(Path(a.root), a.name, a.path)))
+    def _reg_ext(a):
+        if _outside(a.root, a.path):
+            return _gated(Path(a.root), "register-external",
+                          f"登记工作区外目录为外部项目:{a.name} -> {a.path}",
+                          lambda: v.register_external(Path(a.root), a.name, a.path))
+        return _emit(v.register_external(Path(a.root), a.name, a.path))
+    p.set_defaults(fn=_reg_ext)
     p = sub.add_parser("context-pack", help="生成接力上下文包(可预览)")
     p.add_argument("project"); p.add_argument("--root", default=".")
     p.add_argument("--goal", default=""); p.add_argument("--progress", default="")
@@ -207,10 +241,13 @@ def register_planner(sub):
 
 def register_relay_loop(sub):
     import awm_relay_loop as rl
-    p = sub.add_parser("approve-version", help="批准文件版本(哈希绑定)")
+    p = sub.add_parser("approve-version", help="批准文件版本(哈希绑定,需真人确认)")
     p.add_argument("project"); p.add_argument("file")
     p.add_argument("--root", default="."); p.add_argument("--decision", default="批准")
-    p.set_defaults(fn=lambda a: _emit(rl.approve(Path(a.root), a.project, a.file, a.decision)))
+    p.set_defaults(fn=lambda a: _gated(
+        Path(a.root), "approve-version",
+        f"批准 {a.project}/{a.file} 为验收版本({a.decision})",
+        lambda: rl.approve(Path(a.root), a.project, a.file, a.decision)))
     p = sub.add_parser("handoff-verify", help="交接前校验批准版")
     p.add_argument("project"); p.add_argument("--root", default=".")
     p.set_defaults(fn=lambda a: _emit(rl.handoff_verify(Path(a.root), a.project)))

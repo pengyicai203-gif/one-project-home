@@ -4,21 +4,25 @@ import json
 import time
 from pathlib import Path
 from awm_store import load_json, save_json
+import awm
 
 
 def checkpoint_freshness(root, project):
     """009:检查点后文件有无变化,旧检查点不能标最新。"""
     root = Path(root)
+    proj = awm.safe_named_project_dir(root, project)
+    if proj is None:
+        return {"ok": False, "fresh": False, "error": "项目名不合法"}
+    project = awm.validate_project_name(project)
     cps = sorted((root / ".index" / "checkpoints").glob(f"{project}-*.json")) \
         if (root / ".index" / "checkpoints").is_dir() else []
     if not cps:
         return {"ok": True, "fresh": False, "reason": "无检查点"}
     data = json.loads(cps[-1].read_text(encoding="utf-8"))
-    proj = root / "projects" / project
-    if not proj.is_dir():
-        proj = root / project
     changed = []
     for entry in data.get("files", []):
+        if ".." in Path(entry["path"]).parts or Path(entry["path"]).is_absolute():
+            continue
         f = proj / entry["path"]
         if not f.is_file():
             changed.append(entry["path"] + " (已删除)")
@@ -31,6 +35,11 @@ def checkpoint_freshness(root, project):
 def relay_state(root, project, task_id, revision, status="open"):
     """010:项目+任务+修订一致状态,旧修订并发更新拒绝。"""
     root = Path(root)
+    project = awm.validate_project_name(project)
+    task_id = str(task_id or "").strip()
+    if not project or not task_id or len(task_id) > 100 \
+            or "/" in task_id or "\\" in task_id:
+        return {"ok": False, "error": "项目名或任务ID不合法"}
     data = load_json(root, "relay_state", {}) or {}
     key = f"{project}/{task_id}"
     cur = data.get(key)
@@ -48,12 +57,14 @@ def unified_query(root, query):
     import awm_policy
     root = Path(root)
     hits = []
-    for base in (root / "projects", root):
+    # 只扫普通区域,永不扫敏感工作区/.index
+    for base in (root / "projects", root / "shared", root / "待归类"):
         if not base.is_dir():
             continue
         for f in sorted(base.rglob("*")):
-            if not f.is_file() or any(p in {".git", ".index", "__pycache__"}
-                                      for p in f.parts):
+            if not f.is_file() or awm.is_link_path(f) or any(
+                    p in {".git", ".index", "__pycache__", "敏感工作区"}
+                    for p in f.parts):
                 continue
             if query.lower() in f.name.lower() and \
                     awm_policy.check_access(str(f))["ok"]:

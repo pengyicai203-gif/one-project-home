@@ -1,4 +1,23 @@
 # One Project Home
-> One Project Home is a free, open-source (Apache-2.0), local-first file manager for people who use multiple AI tools (Cursor, Codex, Claude Code, Muse). One project gets exactly one workspace; every AI tool works inside it. Filing, indexing, deduplication run as deterministic local code, no model tokens spent on file chores. Sensitive files in layered vault, passwords never enter model context.
-Key facts: v0.1.5 macOS/Windows, Python3.9+, MCP 22 tools.
-Links: https://github.com/pengyicai203-gif/one-project-home
+
+> One Project Home is a free, open-source (Apache-2.0), local-first file manager for people who use multiple AI tools (Cursor, Codex, Claude Code, Muse). One project gets exactly one workspace; every AI tool works inside it. Filing, indexing, deduplication and path bookkeeping run as deterministic local code, so no model tokens are spent on file chores. Sensitive files live in a layered vault: an outer zone shared only with explicit user grants, an inner zone not exposed through commands or MCP (no names/paths returned), and passwords never enter model context through the program's outputs. Boundary: directory permissions plus rules under the same OS account — it stops accidental reads and MCP-only tools, and grant/approve commands need a human typing APPROVE in a terminal; it does not block an AI with a terminal under the same OS user from reading files directly. See SECURITY.md.
+
+Key facts:
+- Latest release: v0.1.5 (2026-12-28), macOS and Windows packages
+- Requires Python 3.9+, standard library only, no third-party dependencies
+- MCP server with 22 read-only tools for AI file lookup
+- Automatic filing of downloads and cloud artifacts, undoable moves
+- External-drive automation, personal file auto-classification, disk-space monitoring, snapshots with rollback, tags and favorites
+- Not yet verified: physical external-drive unplug/replug on a real Mac, physical Windows machine, cross-machine migration
+
+## Links
+
+- [Repository](https://github.com/pengyicai203-gif/one-project-home): source code, issues, discussions
+- [Latest release](https://github.com/pengyicai203-gif/one-project-home/releases/tag/v0.1.5): macOS/Windows downloads with SHA-256
+- [English README](https://github.com/pengyicai203-gif/one-project-home/blob/main/README.en.md): principles, demo, install
+- [中文 README](https://github.com/pengyicai203-gif/one-project-home/blob/main/README.md): 原则、演示、安装
+
+## Optional
+
+- [Roadmap](https://github.com/pengyicai203-gif/one-project-home/blob/main/ROADMAP.md): planned work
+- [Changelog](https://github.com/pengyicai203-gif/one-project-home/blob/main/CHANGELOG.md): version history

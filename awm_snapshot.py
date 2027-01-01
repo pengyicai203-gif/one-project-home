@@ -443,10 +443,17 @@ def register_snapshot(sub, add):
     p.add_argument("--project", required=True)
     p.add_argument("--snapshot", required=True, help="快照 ID")
 
+    def _rollback(r, a):
+        if a.confirm:
+            ok, reason = awm.require_human_confirmation(
+                r, "snapshot-rollback",
+                f"回滚项目 {a.project} 到快照 {a.snapshot}(执行前自动备份)")
+            if not ok:
+                return {"ok": False, "error": reason}
+        return snapshot_rollback_data(r, a.project, a.snapshot, a.confirm)
     p = add("snapshot-rollback", "项目快照:回滚到某快照(默认预览,"
-            "--confirm 执行,执行前自动备份)",
-            lambda r, a: snapshot_rollback_data(r, a.project, a.snapshot,
-                                                a.confirm),
+            "--confirm+真人确认执行,执行前自动备份)",
+            _rollback,
             lambda d: lines_diff(d) if d.get("preview_only") else
             [f"已回滚到 {d['rolled_back_to']}:恢复 {d['restored_files']}"
              f" 移入隔离区 {d['moved_extra_files']}"
@@ -492,10 +499,19 @@ def register_snapshot(sub, add):
     p.add_argument("--keep-days", type=float, default=0,
                    help="同时保留最近几天内的")
 
+    def _prune(r, a):
+        if a.confirm:
+            ok, reason = awm.require_human_confirmation(
+                r, "snapshot-prune",
+                f"按保留策略删除快照建议项(项目={a.project or '全部'} "
+                f"keep={a.keep} keep_days={a.keep_days})")
+            if not ok:
+                return {"ok": False, "error": reason}
+        return snapshot_prune_data(r, a.project, a.keep, a.keep_days,
+                                   a.confirm)
     p = add("snapshot-prune", "项目快照:按保留策略清理(默认预览,"
-            "--confirm 才删建议项)",
-            lambda r, a: snapshot_prune_data(r, a.project, a.keep,
-                                             a.keep_days, a.confirm),
+            "--confirm+真人确认才删建议项)",
+            _prune,
             lambda d: lines_ret(d) if d.get("preview_only") else
             [f"已删快照 {d['deleted_snapshots']} 个,"
              f"回收 {d['freed_human']}", d["note"]])
