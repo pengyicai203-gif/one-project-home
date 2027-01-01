@@ -236,6 +236,27 @@ def validate(root, code, site_raw, purpose, consume):
         return (values, g, r, "")
 
 
+def check_page_url(msg):
+    """代填只允许 https 页面:插件必须带当前页面 URL(origin+路径),
+    本地程序独立校验 scheme 与域名,不只信插件传的 site 字符串。
+    缺失/非 https/域名与 site 不符一律拒绝(不跳过核对)。"""
+    from urllib.parse import urlparse
+    raw = str(msg.get("page_url") or "").strip()
+    if not raw:
+        return "缺少当前页面地址,拒绝代填(请更新浏览器插件)"
+    try:
+        u = urlparse(raw)
+    except ValueError:
+        return "当前页面地址不合法,拒绝代填"
+    if u.scheme != "https":
+        return "当前页面不是 https,拒绝代填(明文 http 不填密码)"
+    host = AWM.normalize_site(u.hostname or "")
+    site = AWM.normalize_site(msg.get("site"))
+    if not host or not site or host != site:
+        return "当前页面域名与请求站点不符,拒绝代填"
+    return ""
+
+
 def handle(msg):
     if AWM is None:
         return {"ok": False, "error": "找不到 awm.py(设置环境变量 AWM_PY 或把本脚本放在项目目录内)"}
@@ -257,8 +278,11 @@ def handle(msg):
                 "note": "仅站点/字段名/用途/发起工具,无值;用户点确认才批准填充"}
     if action in ("approve_request", "reject_request"):
         # 只能由用户在 popup 点击触发;AI 无此入口,不能批准自己的请求
-        # 批准前先核对当前站点与请求绑定一致,避免在错误站点批准
-        if action == "approve_request" and msg.get("site"):
+        # 批准前必须核对当前 https 页面与请求绑定一致,缺失不跳过
+        if action == "approve_request":
+            err = check_page_url(msg)
+            if err:
+                return {"ok": False, "error": err}
             _site = AWM.normalize_site(msg.get("site"))
             _reqs = AWM.list_fill_requests(root)["requests"]
             _match = next((x for x in _reqs
@@ -271,6 +295,9 @@ def handle(msg):
             return {"ok": False, "error": err}
         return {"ok": True, "action": action, **data}
     if action == "fill_request":
+        err = check_page_url(msg)
+        if err:
+            return {"ok": False, "error": err}
         data, err = AWM.consume_fill_request(
             root, msg.get("request_id"), msg.get("site"))
         if err:
@@ -299,6 +326,9 @@ def handle(msg):
             log_error(action, RuntimeError(data.get("error", "登记被拒绝")))
         return {"action": "register_source", **data}
     if action == "peek":
+        err = check_page_url(msg)
+        if err:
+            return {"ok": False, "error": err}
         fields, g, _r, err = validate(root, msg.get("code"), msg.get("site"),
                                        msg.get("purpose"), consume=False)
         if err:
@@ -308,6 +338,9 @@ def handle(msg):
                 "expires_at": g["expires"],
                 "note": "仅字段名,无值;用户确认后才填充,授权一次性"}
     if action == "fill":
+        err = check_page_url(msg)
+        if err:
+            return {"ok": False, "error": err}
         values, g, _r, err = validate(root, msg.get("code"), msg.get("site"),
                                        msg.get("purpose"), consume=True)
         if err:
