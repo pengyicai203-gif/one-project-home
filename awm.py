@@ -963,12 +963,26 @@ def write_text_secure(dest: Path, text: str):
 # 自授权失效;不宣称能防带终端的同用户 AI(见 SECURITY.md)。
 
 def _root_in_temp(root) -> bool:
+    # 固定白名单,不用 tempfile.gettempdir()(它读 TMPDIR 环境变量,
+    # 调用方可设 TMPDIR=/ 把真实工作区伪装成临时目录绕过真人确认)
     try:
         r = Path(root).expanduser().resolve()
-        t = Path(tempfile.gettempdir()).resolve()
     except (OSError, RuntimeError):
         return False
-    return r != t and t in r.parents
+    bases = [Path("/tmp"), Path("/private/tmp"), Path("/var/folders"),
+             Path("/private/var/folders"), Path("/dev/shm")]
+    try:
+        bases.append(Path.home() / "AppData" / "Local" / "Temp")
+    except (OSError, RuntimeError):
+        pass
+    for b in bases:
+        try:
+            br = b.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if r != br and br in r.parents:
+            return True
+    return False
 
 
 def require_human_confirmation(root, action: str, summary: str = ""):
@@ -7856,7 +7870,7 @@ def main(argv=None):
     p.add_argument("--password-field", default="password",
                    help="密码字段名(须在授权字段内),默认 password,如 accounts.demo.password")
     p.add_argument("--dest", default="",
-                   help="tool-vault 通道:保险箱导入包写出的目录(不写则该通道不可用并降级)")
+                   help="已禁用:tool-vault 明文导入包通道已关闭,此参数忽略并降级")
     p.add_argument("--channels", default="",
                    help="通道优先级,逗号分隔,默认 tool-vault,keychain,browser-fill,user-fill")
     p.add_argument("--no-keychain-write", action="store_true",

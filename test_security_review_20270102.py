@@ -548,6 +548,27 @@ def t_medium12_relay_scrub():
             assert secret not in text2, "handoff note 未脱敏"
 
 
+def t_recheck_tmpdir_and_adapt():
+    # 复查 N1:TMPDIR=/ 不能把真实工作区伪装成临时目录
+    import os as _os
+    import awm, awm_ext
+    old=_os.environ.get("TMPDIR"); _os.environ["TMPDIR"]="/"
+    _os.environ["AWM_TEST_HUMAN_CONFIRM"]="1"
+    try:
+        ok,_=awm.require_human_confirmation(Path.home()/"real-ws-x","grant")
+        assert not ok, "TMPDIR 绕过真人确认"
+    finally:
+        if old is None: _os.environ.pop("TMPDIR",None)
+        else: _os.environ["TMPDIR"]=old
+    # 复查 N2:adapt-apply 工作区外可执行配置拒绝
+    with tempfile.TemporaryDirectory() as td:
+        root=Path(td)/"ws"; root.mkdir()
+        frag=Path(td)/"frag.json"; frag.write_text('{"mcpServers":{}}')
+        tgt=Path(td)/"outside"/".cursor"/"mcp.json"
+        r=awm_ext.adapt_apply_data(root,str(tgt),str(frag),confirm=True)
+        assert not r["ok"] and not tgt.exists(), r
+
+
 def main():
     check("Critical1 CLI真人确认", t_critical1_cli_human_confirm)
     check("Critical1 文档边界话术", t_critical1_docs_boundary)
@@ -562,6 +583,7 @@ def main():
     check("Medium10 浏览器代填https", t_medium10_browser_https)
     check("Medium11 grant minutes上限", t_medium11_grant_minutes_cap)
     check("Medium12 接力包脱敏", t_medium12_relay_scrub)
+    check("复查N1N2 TMPDIR/adapt", t_recheck_tmpdir_and_adapt)
     if FAILURES:
         print(f"\n{len(FAILURES)} 项失败")
         return 1
