@@ -10,7 +10,7 @@ from pathlib import Path
 from awm_store import load_json, save_json
 import awm
 
-SKIP = {".obsidian", ".trash", ".git", "__pycache__"}
+SKIP = {".obsidian", ".trash", ".git", "__pycache__", "敏感工作区", ".index"}
 
 
 def _registry(root: Path) -> Path:
@@ -43,6 +43,9 @@ def kb_add(root, name, path, kind="obsidian"):
     reason = awm.write_target_reason(root, p)
     if reason:
         return {"ok": False, "error": f"该目录不能登记为知识库:{reason}"}
+    _r = Path(root).expanduser().resolve()
+    if p == _r or p in _r.parents or (p / "敏感工作区").is_dir():
+        return {"ok": False, "error": "不能登记工作区根/祖先目录(含敏感区),请登记具体知识库子目录"}
     data = _load(root)
     if any(v["name"] == name for v in data["vaults"]):
         return {"ok": False, "error": f"知识库已存在: {name}"}
@@ -128,7 +131,7 @@ def kb_read(root, vault_name, rel_path):
             return {"ok": False, "error": "路径越出知识库"}
         if target.suffix.lower() != ".md":
             return {"ok": False, "error": "知识库只读 Markdown 笔记"}
-        if awm.is_sensitive(target) or awm.is_blocked_read_name(target.name):
+        if awm.dest_is_protected(root, target) or any(part in ("敏感工作区", ".index") for part in target.parts) or awm.is_sensitive(target) or awm.is_blocked_read_name(target.name):
             return {"ok": False, "error": "敏感形态笔记拒绝读取"}
         if not target.is_file():
             return {"ok": False, "error": "笔记不存在"}

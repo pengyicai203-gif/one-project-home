@@ -1150,8 +1150,7 @@ def adapt_apply_data(root: Path, target: str, fragment: str,
                         "不写 .ssh/shell 配置/系统目录。"}
     # 可执行配置(MCP 命令/settings)工作区外不直写:防植入 MCP 命令;
     # 用户本人把片段手动合并,或先写工作区内暂存再自行复制
-    if tgt.name.lower() in {"mcp.json", ".claude.json", "settings.json",
-                            "claude_desktop_config.json"} and not awm.is_within(tgt.resolve(), root):
+    if tgt.suffix.lower() not in {".md", ".txt"} and not awm.is_within(tgt.resolve(), root):
         return {"ok": False, "error": "目标是可执行工具配置(mcp/settings),工作区外拒绝直写",
                 "hint": "片段已生成在工作区,请本人核对后手动合并进该配置。"}
     if awm.is_sensitive(frag) or awm.dest_is_protected(root, frag.parent):

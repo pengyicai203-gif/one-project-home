@@ -28,7 +28,7 @@ def _outside(root, path):
     if not q.is_absolute():
         q = r / q
     q = q.resolve()
-    return q != r and r not in q.parents
+    return not (r in q.parents)  # 根/祖先/工作区外都要真人确认
 
 
 def register(sub):
