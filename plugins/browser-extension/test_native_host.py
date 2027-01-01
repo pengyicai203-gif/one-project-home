@@ -24,10 +24,12 @@ INSTALL = HERE / "native-host" / "install_native_host.py"
 FAKE_EMAIL = "demo-user@example.invalid"
 FAKE_PWD = "FAKE-PASSWORD-DO-NOT-USE"
 SITE = "demo.example.invalid"
+PAGE = f"https://{SITE}/login"  # 代填只允许 https 页面
 
 
 def run(*args):
-    r = subprocess.run(AWM + [str(a) for a in args], capture_output=True, text=True)
+    r = subprocess.run(AWM + [str(a) for a in args], capture_output=True, text=True,
+                       env={**os.environ, "AWM_TEST_HUMAN_CONFIRM": "1"})
     assert r.returncode == 0, f"命令失败 {args}:\n{r.stdout}\n{r.stderr}"
     return r.stdout
 
@@ -74,7 +76,7 @@ def main():
 
         code = grant(root, fid)
         # peek:只回字段名,不回值,不消耗授权
-        resp = host_call(root, {"action": "peek", "code": code, "site": SITE})
+        resp = host_call(root, {"action": "peek", "code": code, "site": SITE, "page_url": PAGE})
         assert resp["ok"], resp
         names = [f["field"] for f in resp["fields"]]
         assert names == ["email", "phone", "accounts.demo.password"], names
@@ -82,16 +84,25 @@ def main():
         assert kinds["accounts.demo.password"] == "password", kinds
         assert FAKE_PWD not in json.dumps(resp) and FAKE_EMAIL not in json.dumps(resp), "peek 泄露值"
         print("peek 只回字段名、无值、不消耗授权 ok")
+        # http 明文页拒绝代填,且不消耗授权
+        resp = host_call(root, {"action": "fill", "code": code, "site": SITE,
+                                "page_url": f"http://{SITE}/login",
+                                "purpose": "登录演示站"})
+        assert not resp["ok"] and "https" in resp["error"], resp
+        assert FAKE_PWD not in json.dumps(resp)
+        print("http 明文页拒绝代填 ok")
 
         # 站点不符:拒绝且不消耗授权
         resp = host_call(root, {"action": "fill", "code": code,
-                                "site": "evil.example.invalid", "purpose": "登录演示站"})
+                                "site": "evil.example.invalid",
+                                "page_url": "https://evil.example.invalid/login",
+                                "purpose": "登录演示站"})
         assert not resp["ok"] and "不符" in resp["error"], resp
         assert FAKE_PWD not in json.dumps(resp)
         print("站点不符拒绝 ok")
 
         # fill:凭授权取字段,密码只经本地通道返回给插件
-        resp = host_call(root, {"action": "fill", "code": code, "site": SITE,
+        resp = host_call(root, {"action": "fill", "code": code, "site": SITE, "page_url": PAGE,
                                 "purpose": "登录演示站"})
         assert resp["ok"], resp
         vals = {v["field"]: v["value"] for v in resp["values"]}
@@ -100,7 +111,7 @@ def main():
         print("fill 凭授权取字段 ok(未授权字段不回)")
 
         # 二次使用:拒绝
-        resp = host_call(root, {"action": "fill", "code": code, "site": SITE,
+        resp = host_call(root, {"action": "fill", "code": code, "site": SITE, "page_url": PAGE,
                                 "purpose": "登录演示站"})
         assert not resp["ok"], resp
         print("二次使用拒绝 ok")
@@ -129,20 +140,22 @@ def main():
         print("list_requests 只回字段名、无值 ok")
         # 未批准取字段:拒绝,不返回值
         resp = host_call(root, {"action": "fill_request",
-                                "request_id": rid, "site": SITE})
+                                "request_id": rid, "site": SITE, "page_url": PAGE})
         assert not resp["ok"] and "尚未批准" in resp["error"], resp
         assert FAKE_PWD not in json.dumps(resp)
         print("未批准 fill_request 拒绝 ok")
         # popup 用户点确认批准(approve_request),再取字段成功
-        resp = host_call(root, {"action": "approve_request", "request_id": rid})
+        resp = host_call(root, {"action": "approve_request", "request_id": rid,
+                                "site": SITE, "page_url": PAGE})
         assert resp["ok"] and resp["status"] == "approved", resp
         # 站点不符:拒绝且不消耗
         resp = host_call(root, {"action": "fill_request", "request_id": rid,
-                                "site": "evil.example.invalid"})
+                                "site": "evil.example.invalid",
+                                "page_url": "https://evil.example.invalid/login"})
         assert not resp["ok"] and "不符" in resp["error"], resp
         assert FAKE_PWD not in json.dumps(resp)
         resp = host_call(root, {"action": "fill_request",
-                                "request_id": rid, "site": SITE})
+                                "request_id": rid, "site": SITE, "page_url": PAGE})
         assert resp["ok"], resp
         vals = {v["field"]: v["value"] for v in resp["values"]}
         assert vals["email"] == FAKE_EMAIL and vals["accounts.demo.password"] == FAKE_PWD
@@ -151,7 +164,7 @@ def main():
         print("批准后 fill_request 取字段 ok(站点不符先拒绝且不消耗)")
         # 二次使用:拒绝
         resp = host_call(root, {"action": "fill_request",
-                                "request_id": rid, "site": SITE})
+                                "request_id": rid, "site": SITE, "page_url": PAGE})
         assert not resp["ok"], resp
         # 状态查询只回状态/字段名/已填字段名
         st, err = awm_mod.fill_request_status(root, rid)
@@ -166,7 +179,7 @@ def main():
         out = run("approve", root, req2["request_id"])
         assert "已批准" in out and FAKE_EMAIL not in out
         resp = host_call(root, {"action": "fill_request",
-                                "request_id": req2["request_id"], "site": SITE})
+                                "request_id": req2["request_id"], "site": SITE, "page_url": PAGE})
         assert resp["ok"] and resp["values"][0]["value"] == FAKE_EMAIL, resp
         print("CLI approve 后 fill_request ok")
         # 审计:请求全程只记字段名/站点/用途/批准来源,不记值

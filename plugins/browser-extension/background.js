@@ -37,31 +37,40 @@ async function activeTab() {
   return tabs && tabs[0];
 }
 
-function siteOf(tab) {
+function pageOf(tab) {
+  // 代填只允许 https:明文 http 页面上填密码会被同网窃听/篡改。
+  // pageUrl 只含 origin+pathname(不带 query/fragment,避免把令牌带进日志)。
   try {
     const u = new URL(tab.url);
-    if (u.protocol !== "https:" && u.protocol !== "http:") return "";
-    return u.hostname;
+    if (u.protocol !== "https:") return { site: "", pageUrl: "" };
+    return { site: u.hostname, pageUrl: u.origin + u.pathname };
   } catch (_) {
-    return "";
+    return { site: "", pageUrl: "" };
   }
+}
+
+function siteOf(tab) {
+  return pageOf(tab).site;
 }
 
 async function handlePeek(msg) {
   const tab = await activeTab();
-  const site = tab && siteOf(tab);
-  if (!site) return { ok: false, error: "当前页面不是普通网页,无法填充" };
-  const resp = await nativeCall({ action: "peek", code: msg.code, site });
-  return Object.assign({ site }, resp);
+  const { site, pageUrl } = tab ? pageOf(tab) : { site: "", pageUrl: "" };
+  if (!site) return { ok: false, error: "当前页面不是 https 网页,拒绝填充(明文 http 不代填密码)" };
+  const resp = await nativeCall({
+    action: "peek", code: msg.code, site, page_url: pageUrl,
+  });
+  return Object.assign({ site, page_url: pageUrl }, resp);
 }
 
 async function handleFill(msg) {
   const tab = await activeTab();
-  const site = tab && siteOf(tab);
-  if (!site) return { ok: false, error: "当前页面不是普通网页,无法填充" };
+  const { site, pageUrl } = tab ? pageOf(tab) : { site: "", pageUrl: "" };
+  if (!site) return { ok: false, error: "当前页面不是 https 网页,拒绝填充(明文 http 不代填密码)" };
   // 填充前再次以当前标签页域名为准:换了页面/站点,本地程序会拒绝
   const resp = await nativeCall({
-    action: "fill", code: msg.code, site, purpose: msg.purpose || "",
+    action: "fill", code: msg.code, site, page_url: pageUrl,
+    purpose: msg.purpose || "",
   });
   if (!resp.ok) return Object.assign({ site }, resp);
   let values = resp.values || [];
@@ -100,23 +109,25 @@ async function injectFill(tab, site, values) {
 
 async function handleListRequests() {
   const tab = await activeTab();
-  const site = tab && siteOf(tab);
+  const { site, pageUrl } = tab ? pageOf(tab) : { site: "", pageUrl: "" };
   const resp = await nativeCall({ action: "list_requests" });
-  return Object.assign({ site: site || "" }, resp);
+  return Object.assign({ site: site || "", page_url: pageUrl || "" }, resp);
 }
 
 async function handleApproveFill(msg) {
   // 用户在 popup 点「确认填充」才走到这里:先批准,再凭请求取字段填当前页。
   // 站点以当前标签页域名为准,与请求绑定不一致时本地程序拒绝且不消耗。
   const tab = await activeTab();
-  const site = tab && siteOf(tab);
-  if (!site) return { ok: false, error: "当前页面不是普通网页,无法填充" };
+  const { site, pageUrl } = tab ? pageOf(tab) : { site: "", pageUrl: "" };
+  if (!site) return { ok: false, error: "当前页面不是 https 网页,拒绝填充(明文 http 不代填密码)" };
   const approved = await nativeCall({
     action: "approve_request", request_id: msg.requestId, site,
+    page_url: pageUrl,
   });
   if (!approved.ok) return Object.assign({ site }, approved);
   const resp = await nativeCall({
     action: "fill_request", request_id: msg.requestId, site,
+    page_url: pageUrl,
   });
   if (!resp.ok) return Object.assign({ site }, resp);
   let values = resp.values || [];

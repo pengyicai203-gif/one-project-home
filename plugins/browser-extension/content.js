@@ -142,8 +142,9 @@
 
   api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || msg.type !== "awm-fill") return false;
-    // 站点二次核对:域名与授权绑定不一致,拒绝填充
-    if (!msg.site || location.hostname.toLowerCase() !== String(msg.site).toLowerCase()) {
+    // 站点二次核对:只填 https 页面,且域名与授权绑定一致,否则拒绝
+    if (location.protocol !== "https:" ||
+        !msg.site || location.hostname.toLowerCase() !== String(msg.site).toLowerCase()) {
       sendResponse({ filled: [], notFound: (msg.values || []).map((v) => v.field),
                      error: "当前站点与授权绑定不一致,拒绝填充" });
       return false;

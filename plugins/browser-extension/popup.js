@@ -28,11 +28,21 @@ function send(msg) {
 }
 
 async function showSite() {
+  // 显示完整 https://域名/路径(不带参数),让用户核对是不是真登录页,
+  // 防同域假表单/钓鱼路径蒙混;http 明文页明确标不能代填。
   try {
     const tabs = await api.tabs.query({ active: true, currentWindow: true });
     const tab = tabs && tabs[0];
-    const host = tab && tab.url ? new URL(tab.url).hostname : "";
-    $("site").textContent = host || "(不是普通网页)";
+    if (!tab || !tab.url) { $("site").textContent = "(不是普通网页)"; return; }
+    const u = new URL(tab.url);
+    if (u.protocol === "https:") {
+      $("site").textContent = u.origin + u.pathname;
+    } else if (u.protocol === "http:") {
+      $("site").textContent = "http://" + u.host + u.pathname +
+        " (明文 http,不能代填,请打开 https 页面)";
+    } else {
+      $("site").textContent = "(不是普通网页)";
+    }
   } catch (_) {
     $("site").textContent = "(读取失败)";
   }
@@ -46,7 +56,7 @@ $("peekBtn").addEventListener("click", async () => {
   if (!code) { setStatus("先粘贴授权码。授权码由你本人运行 awm grant 生成。", "error"); return; }
   setStatus("正在向本地程序校验授权…");
   const resp = await send({ type: "awm-peek", code });
-  if (resp.site) $("site").textContent = resp.site;
+  if (resp.page_url) $("site").textContent = resp.page_url;
   if (!resp.ok) { setStatus("拒绝:" + resp.error, "error"); return; }
   peeked = resp;
   const ul = $("fields");
@@ -113,7 +123,7 @@ async function loadRequests() {
   const box = $("requests");
   const resp = await send({ type: "awm-list-requests" });
   const currentSite = resp.site || "";
-  if (currentSite) $("site").textContent = currentSite;
+  if (resp.page_url) $("site").textContent = resp.page_url;
   box.innerHTML = "";
   if (!resp.ok) {
     const p = document.createElement("p");
