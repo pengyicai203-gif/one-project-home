@@ -619,7 +619,7 @@ def personal_run_data(root, source=""):
         roots, err = _check_roots(cfg, source)
         if err:
             return {"ok": False, "error": err}
-        if not cfg["auto"] and not source:
+        if not cfg["auto"]:
             prev = personal_preview_data(root)
             prev["note"] = ("自动规则未开,本次只预览。personal-config --auto on "
                             "设一次后自动执行。")
@@ -723,17 +723,22 @@ def personal_undo_data(root, batch=""):
                 else "没有可撤销批次。"}
 
 
+def _personal_config_gated(r, a):
+    if a.auto == "on" or a.authorize_disk:
+        ok, reason = awm.require_human_confirmation(r, "personal-config", f"自动={a.auto} 整盘授权={a.authorize_disk} 范围={a.scopes}")
+        if not ok:
+            return {"ok": False, "error": reason}
+    return personal_config_data(r, a.language, a.source,
+        True if a.auto == "on" else False if a.auto == "off" else None,
+        scopes=[s for s in a.scopes.split(",") if s] if a.scopes else None,
+        sources=a.sources or None, max_depth=a.max_depth, max_files=a.max_files,
+        authorize_disk=True if a.authorize_disk else None)
+
+
 def register_personal(sub, add):
     p = add("personal-config",
             "个人文件分类规则(语言/范围/来源/自动开关,设一次)",
-            lambda r, a: personal_config_data(
-                r, a.language, a.source,
-                True if a.auto == "on" else False if a.auto == "off" else None,
-                scopes=[s for s in a.scopes.split(",") if s]
-                if a.scopes else None,
-                sources=a.sources or None,
-                max_depth=a.max_depth, max_files=a.max_files,
-                authorize_disk=True if a.authorize_disk else None),
+            lambda r, a: _personal_config_gated(r, a),
             lambda d: [f"语言={d['config']['language']}(生效 {d['effective_language']}) "
                        f"范围={','.join(d['config']['scopes']) or '未设'} "
                        f"来源={d['config']['source'] or '未设'} "

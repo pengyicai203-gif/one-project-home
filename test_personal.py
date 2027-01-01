@@ -15,7 +15,8 @@ import awm_personal as ap  # noqa: E402
 
 def cli(root, *args):
     r = subprocess.run([sys.executable, str(HERE / "awm.py")] + list(args),
-                       capture_output=True, text=True)
+                       capture_output=True, text=True,
+                       env={**os.environ, "AWM_TEST_HUMAN_CONFIRM": "1"})
     assert r.returncode == 0, r.stdout + r.stderr
     return r.stdout
 

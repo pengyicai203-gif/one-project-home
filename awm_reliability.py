@@ -25,7 +25,7 @@ def version_info():
 
 def _protected_path(p):
     parts = {x.lower() for x in Path(p).expanduser().resolve().parts}
-    return bool(parts & {".ssh", ".gnupg", ".aws", ".kube", "敏感工作区", "launchagents"}) or Path(p).name.lower() in {"cookies", "login data", "keychain-db"}
+    return bool(parts & {".ssh", ".gnupg", ".aws", ".kube", "敏感工作区", "launchagents", "google", "chrome", "firefox", "mozilla", "brave-browser", "microsoft edge"}) or Path(p).name.lower() in {"cookies", "login data", "keychain-db", "history", "web data"}
 
 
 def sqlite_backup(db_path, dest_path):

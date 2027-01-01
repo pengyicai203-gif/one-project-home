@@ -1425,6 +1425,8 @@ def cold_restore_data(root: Path, file_ref: str, tool: str = "user") -> dict:
             return {"ok": False, "error": "该文件没有冷归档登记",
                     "hint": "storage-report/cold-archive 先登记,或 search 查文件ID。"}
         src = Path(row["cold_archive"])
+        if any(part in ("敏感工作区", ".ssh", ".aws", ".gnupg") for part in src.resolve().parts):
+            return {"ok": False, "error": "冷归档登记路径受保护,拒绝取回删除"}
         if awm.is_link_path(src) or not src.is_file():
             return {"ok": False, "error": f"冷归档文件不在登记地址:{src}",
                     "hint": "接上移动硬盘,或确认文件没被手动改名。"}
@@ -2184,8 +2186,9 @@ def passport_export_data(root, project, out="", tools=None):
     else:
         dest = (root / "projects" / built["project"]
                 / PASSPORT_DIR / PASSPORT_FILE)
+    if not awm.is_within(dest.resolve(), root):
+        return {"ok": False, "error": "护照只能导出到工作区内,不覆盖工作区外工具配置"}
     reason = awm.write_target_reason(root, dest, allowed_suffixes={".json"})
-    # 默认落点在项目 .oph/ 内是内部目录,write_target_reason 不拦 .oph
     if reason:
         return {"ok": False, "error": reason,
                 "hint": "默认写项目目录 .oph/project.json,或指定普通 .json 路径。"}
@@ -3381,7 +3384,7 @@ def register(sub):
     p.add_argument("--confirm", action="store_true", help="确认执行合并(不加只出方案)")
 
     p = add("adapt-restore", "恢复 adapt-apply 合并前的配置备份",
-            lambda r, a: adapt_restore_data(r, a.backup),
+            lambda r, a: _human_gate(r, True, "adapt-restore 恢复配置", f"备份:{a.backup}", lambda: adapt_restore_data(r, a.backup)),
             lambda d: [d["note"] + f":{d['target']}"])
     p.add_argument("--backup", required=True, help="adapt-apply 输出的 backup_id")
 
@@ -3472,7 +3475,7 @@ def register(sub):
     p.add_argument("--tool", default="user", help="操作工具名,默认 user")
 
     p = add("cold-restore", "把冷归档文件取回工作区",
-            lambda r, a: cold_restore_data(r, a.file, a.tool),
+            lambda r, a: _human_gate(r, True, "cold-restore 取回冷归档", f"文件:{a.file}", lambda: cold_restore_data(r, a.file, a.tool)),
             lambda d: [f"[取回] {d['name']} -> {d['path']}", d["note"]])
     p.add_argument("--file", required=True, help="文件ID/文件名")
     p.add_argument("--tool", default="user", help="操作工具名,默认 user")
@@ -3619,7 +3622,7 @@ def register(sub):
                    help="确认应用导入(不加只预览;应用前备份索引)")
     # 单外接盘:自动规则优先,手动命令兜底
     p = add("storage-register", "登记一块外接盘(卷标+挂载路径,写设备标记认盘)",
-            lambda r, a: storage_register_data(r, a.label, a.path, a.device_id),
+            lambda r, a: _human_gate(r, True, "storage-register 登记外接盘", f"卷标:{a.label} 路径:{a.path}", lambda: storage_register_data(r, a.label, a.path, a.device_id)),
             lambda d: [f"外接盘已登记:{d['device']['label']} ID {d['device']['device_id']} "
                        f"{'在线' if d['device']['online'] else '离线'} {d['device']['mount_path']}",
                        d["note"]])
@@ -3662,7 +3665,7 @@ def register(sub):
                        help="只移指定文件ID/文件名,可重复")
         p.add_argument("--confirm", action="store_true", help="确认执行(不加只预览)")
     p = add("storage-auto-config", "一次设定单外接盘自动规则(之后自动移动/拉回)",
-            lambda r, a: storage_auto_config_data(
+            lambda r, a: _human_gate(r, not a.disable, "storage-auto-config 自动规则", f"设备:{a.device}", lambda: storage_auto_config_data(
                 r, device=a.device, idle_days=a.idle_days,
                 min_size_mb=a.min_size_mb,
                 projects=[x.strip() for x in a.projects.split(",") if x.strip()] if a.projects else None,
@@ -3671,7 +3674,7 @@ def register(sub):
                 pull_idle_days=a.pull_idle_days,
                 pull_max_size_mb=a.pull_max_size_mb,
                 max_batch_files=a.max_batch_files, max_batch_gb=a.max_batch_gb,
-                enable=not a.disable),
+                enable=not a.disable)),
             lambda d: [f"自动规则已保存:设备{d['device']['label']} "
                        f"{d['rule']['idle_days']}天不用且>={d['rule']['min_size_mb']}MB自动去外接盘",
                        d["note"]])

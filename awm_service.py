@@ -1069,6 +1069,10 @@ def register(sub):
                    help="文件大小稳定多少秒后归档,默认 3")
 
     def do_uninstall(args):
+        import awm as _awm
+        _ok, _reason = _awm.require_human_confirmation(args.root, "service-uninstall", "卸载登录自启守护")
+        if not _ok:
+            raise SystemExit(_reason)
         data = uninstall_service(args.root)
         return data, [data["note"],
                       "工作区数据还在:%s" % data["root"]]

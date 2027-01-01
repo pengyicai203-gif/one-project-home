@@ -2387,6 +2387,8 @@ def finetune_export_data(root: Path, out_dir="", hash_names=False,
             key = hashlib.sha256(json.dumps(rec, ensure_ascii=False).encode()).hexdigest()
             (eval_ if int(key[:2], 16) % 10 == 0 else train).append(rec)
         out = Path(out_dir).expanduser() if out_dir else root / ".index" / "finetune-export"
+        if not is_within(out.resolve(), root):
+            return {"ok": False, "error": "微调导出只能写工作区内"}
         if out_dir:
             reason = write_target_reason(root, out)
             if reason:

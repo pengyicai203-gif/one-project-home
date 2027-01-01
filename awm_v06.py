@@ -29,7 +29,7 @@ def replica_sync(root, asset, source, dest_dir):
     src = Path(source)
     import awm as _awm
     _root = Path(root).expanduser().resolve()
-    if _awm.dest_is_protected(_root, src) or any(part in ("敏感工作区", ".index") for part in src.resolve().parts) or _awm.is_sensitive(src):
+    if _awm.dest_is_protected(_root, src) or any(part in ("敏感工作区", ".index", ".ssh", ".aws", ".gnupg", ".kube") for part in src.resolve().parts) or _awm.is_sensitive(src):
         return {"ok": False, "error": "源文件在敏感区/受保护目录,拒绝复制"}
     _dest_dir = Path(dest_dir).expanduser().resolve()
     if not _awm.is_within(_dest_dir, _root) or any(part in ("敏感工作区", ".index") for part in _dest_dir.parts):
