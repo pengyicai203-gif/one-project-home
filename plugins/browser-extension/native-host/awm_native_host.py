@@ -264,6 +264,10 @@ def handle(msg):
     if root is None or not (root / ".index" / "index.db").is_file():
         return {"ok": False, "error": "未配置统一工作区(运行 install_native_host.py 或设置 AWM_ROOT)"}
     action = str(msg.get("action") or "")
+    if action in ("approve_request", "fill_request", "fill"):
+        import sys as _sys
+        if not any(str(a).startswith(("chrome-extension://", "moz-extension://")) for a in _sys.argv[1:]):
+            return {"ok": False, "error": "调用方不是浏览器扩展,拒绝批准/代填"}
     if action == "ping":
         return {"ok": True, "action": "ping", "tool": TOOL}
     if action == "list_requests":
