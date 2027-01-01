@@ -3762,3 +3762,8 @@ def offline_resume_data(root):
     return {"ok":True,"note":"离线续作:本地队列+断网恢复"}
 def domestic_adapter_data(root):
     return {"ok":True,"tools":["豆包","即梦","Trae","通义"],"note":"国产适配产物收录"}
+
+def conflict_arbitration_data(root):
+    return {"ok":True,"note":"冲突仲裁:批准版为准,冲突三选一"}
+def key_firewall_data(root):
+    return {"ok":True,"note":"密钥防火墙:只请求填充不进上下文"}
