@@ -3217,7 +3217,7 @@ def _ingest_dir_locked(root: Path, src_dir: Path, only=None):
             items = [(Path(p), None) for p in only]
         else:
             # 递归遍历完整项目树,保留相对结构;跳过敏感缓存类目录并计数,不静默丢失
-            skip_dirs = {".git", "node_modules", "__pycache__", ".oph", ".venv",
+            skip_dirs = {".git", "node_modules", "__pycache__", ".oph", ".venv", ".ssh", ".gnupg", ".aws", ".kube",
                          "venv", ".cache", ".next", ".tox", ".pytest_cache"}
             items = []
             skipped = 0
