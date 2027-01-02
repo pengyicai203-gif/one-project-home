@@ -160,7 +160,7 @@ def main():
             "demoai": {"api_key": fake_key, "model": "demo-1"}}}), encoding="utf-8")
         put = cli("vault-put", root, profile, "--zone", "outer")
         pfid = re.search(r"文件ID=([0-9a-f]+)", put).group(1)
-        grant = cli("grant", root, "--file", pfid, "--tool", "test-ai")
+        grant = cli("grant", root, "--file", pfid, "--tool", "test-ai", "--kind", "configure")
         code = re.search(r"授权码\(只显示一次\): (\S+)", grant).group(1)
         res = mcp.call("configure_tool", {"code": code, "tool": "test-ai",
                                           "provider": "demoai", "project": "阿福"})
