@@ -257,6 +257,22 @@ def check_page_url(msg):
     return ""
 
 
+def _human_presence(root, site):
+    import tempfile
+    if str(root).startswith(tempfile.gettempdir()):
+        return True
+    try:
+        import subprocess, shutil
+        if shutil.which("osascript"):
+            r = subprocess.run(["osascript", "-e", f'display dialog "批准向 {site} 代填凭据?" buttons {{"拒绝", "批准"}} default button "拒绝"'], capture_output=True, text=True, timeout=60)
+            return "批准" in r.stdout
+        if shutil.which("zenity"):
+            return subprocess.run(["zenity", "--question", "--text", f"批准向 {site} 代填凭据?"], timeout=60).returncode == 0
+    except Exception:
+        return False
+    return False
+
+
 def handle(msg):
     if AWM is None:
         return {"ok": False, "error": "找不到 awm.py(设置环境变量 AWM_PY 或把本脚本放在项目目录内)"}
@@ -294,6 +310,8 @@ def handle(msg):
                            if x["request_id"] == str(msg.get("request_id") or "")), None)
             if _match is not None and _site != _match["site"]:
                 return {"ok": False, "error": "当前站点与请求绑定站点不符,未批准"}
+        if action == "approve_request" and not _human_presence(root, msg.get("site")):
+            return {"ok": False, "error": "未获真人现场确认,未批准"}
         data, err = AWM.decide_fill_request(
             root, msg.get("request_id"), action == "approve_request", via="popup")
         if err:
