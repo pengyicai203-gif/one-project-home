@@ -569,6 +569,8 @@ def changes_data(con, since=0, limit=20, project=""):
     params.append(limit)
     rows = con.execute(sql, params).fetchall()
     latest = con.execute("SELECT COALESCE(MAX(seq),0) m FROM changes").fetchone()["m"]
+    _sens = {x["id"] for x in con.execute("SELECT id FROM files WHERE vault_zone IS NOT NULL AND vault_zone != ''").fetchall()}
+    rows = [r for r in rows if r["file_id"] not in _sens]
     out = [{"seq": r["seq"], "kind": r["kind"], "file_id": r["file_id"],
             "name": r["name"], "project": r["project"], "path": r["path"],
             "detail": r["detail"],
@@ -1601,7 +1603,7 @@ def _model_post(cfg: dict, role: str, payload: dict) -> dict:
                 raise ModelUnavailable(
                     f"本地模型端点试图重定向到非本机地址,已拒绝:{newurl}")
             return super().redirect_request(req, fp, code, msg, headers, newurl)
-    opener = urllib.request.build_opener(_LoopbackRedirect)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _LoopbackRedirect)
     try:
         with opener.open(req, timeout=float(cfg.get("timeout") or 120)) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -2191,7 +2193,7 @@ def _probe_endpoint(ep: dict, timeout=1.5) -> dict:
         return out
     req = urllib.request.Request(ep["base"].rstrip("/") + ep["probe"], method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, OSError, ValueError) as e:
         out["error"] = f"未响应({type(e).__name__})"
@@ -4311,6 +4313,8 @@ def profile_data(root: Path, code: str, tool: str, purpose: str, requested=None)
         label = r["name"] if (r and r["vault_zone"] == VAULT_OUTER) else "<内区文件>"
         if r is None or r["vault_zone"] != VAULT_OUTER or r["status"] == "丢失":
             return deny("个人信息档案不在外区", label)
+        if (g["kind"] or "") not in ("", "profile"):
+            return deny("授权类型不符(此码不是个人信息字段授权)", label)
         granted = parse_fields(g["fields"] or "")
         if not granted:
             return deny("授权未指定字段(整文件授权不能取个人信息字段,请用户字段级授权)", label)
@@ -4835,6 +4839,8 @@ def deliver_data(root: Path, code: str, tool: str, purpose: str, site: str,
         label = r["name"] if (r and r["vault_zone"] == VAULT_OUTER) else "<内区文件>"
         if r is None or r["vault_zone"] != VAULT_OUTER or r["status"] == "丢失":
             return deny("个人信息档案不在外区", label)
+        if (g["kind"] or "") not in ("", "deliver"):
+            return deny("授权类型不符(此码不是凭据交付授权)", label)
         granted = parse_fields(g["fields"] or "")
         if not granted:
             return deny("授权未指定字段(密码交付须字段级授权:账号字段+密码字段)", label)

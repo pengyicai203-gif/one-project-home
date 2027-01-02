@@ -56,7 +56,7 @@ def call(endpoint, model, prompt, timeout=120, temperature=0, want_json=False,
                 raise ValueError(f"模型端点试图重定向到非本机地址,已拒绝:{newurl}")
             return super().redirect_request(req, fp, code, msg, headers, newurl)
     try:
-        with urllib.request.build_opener(_LoopbackRedirect).open(
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}), _LoopbackRedirect).open(
                 req, timeout=timeout) as r:
             data = json.loads(r.read().decode())
     except Exception as e:

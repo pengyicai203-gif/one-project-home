@@ -62,7 +62,7 @@ def _scan(proj_dir: Path):
             if awm.is_link_path(p):
                 skipped_links += 1
                 continue
-            if awm.is_sensitive(p):
+            if awm.is_sensitive(p) or awm.is_blocked_read_name(p.name):
                 skipped_sensitive += 1
                 continue
             if len(files) >= MAX_FILES:
@@ -143,7 +143,7 @@ def snapshot_create_data(root, project, label="", trigger="manual",
         "id": snap_id, "project": name, "created": now,
         "created_text": time.strftime("%Y-%m-%d %H:%M:%S",
                                       time.localtime(now)),
-        "label": label or ("自动快照" if trigger == "auto" else "手动快照"),
+        "label": awm.scrub_sensitive_text(label or "") or ("自动快照" if trigger == "auto" else "手动快照"),
         "trigger": trigger, "parent": prev["id"] if prev else "",
         "files": files, "file_count": len(files),
         "total_bytes": sum(m["size"] for m in files.values()),
