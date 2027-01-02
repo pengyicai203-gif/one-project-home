@@ -3875,7 +3875,7 @@ def cmd_vault_put(args):
                     "检查路径是否写对;文件在下载目录的话写完整路径,如 ~/Downloads/文件名。")
     ok, reason = require_human_confirmation(
         root, "vault-put 移入敏感工作区",
-        f"把一个文件移入敏感工作区{'外区(可授权)' if zone == VAULT_OUTER else '内区(绝密)'};"
+        f"把 {src} 移入敏感工作区{'外区(可授权)' if zone == VAULT_OUTER else '内区(绝密)'};"
         "移动后原位置不再保留。")
     if not ok:
         return fail(reason, "请用户本人在终端运行 vault-put 并键入「批准」。", code=2)
@@ -3979,7 +3979,8 @@ def cmd_grant(args):
             return fail(reason, "请用户本人在终端运行 grant 并键入「批准」;"
                                 "AI 不能自授权。", code=2)
         code, expires = _create_grant(con, root, r, args.tool, minutes,
-                                      fields=fields, purpose=purpose, site=site, via="cli")
+                                      fields=fields, purpose=purpose, site=site, via="cli",
+                                      kind=(getattr(args, "kind", "") or ("deliver" if site else "profile" if fields else "fetch")))
         if fields:
             print(f"已字段级授权: {r['name']} 字段 {','.join(fields)} -> 工具 {args.tool}"
                   f"(用途:{purpose}" + (f";目标站点:{site}" if site else "")
@@ -7010,7 +7011,7 @@ def cmd_link_project(args):
 
 
 def cmd_watch_tools(args):
-    _ok,_reason=require_human_confirmation(args.root, "watch-tools", "盯工具目录/自动迁移桥接")
+    _ok,_reason=require_human_confirmation(args.root, "watch-tools", f"盯工具目录/自动迁移桥接 {args}")
     if not _ok:
         print(_reason); return 2
     import awm_tools
@@ -7849,6 +7850,8 @@ def main(argv=None):
     p.add_argument("--site", default="",
                    help="密码交付目标站点域名,如 example.com(授权含密码字段且要 deliver 时必填,"
                         "凭据只能交付给这个站点)")
+    p.add_argument("--kind", default="", choices=["", "fetch", "configure", "profile", "deliver"],
+                   help="授权用途类型(整文件须选 fetch 或 configure,默认 fetch)")
     p.set_defaults(fn=cmd_grant)
 
     p = sub.add_parser("fetch", help="AI凭授权码取用被授权的外区文件(一次性)",

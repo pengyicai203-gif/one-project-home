@@ -222,14 +222,14 @@ def main():
                         real_profile.write_bytes(saved); os.chmod(real_profile, 0o600)
 
                         # configure 目标穿越:project 参数 ../ 与 filename 子目录链接
-                        r = cli("grant", root, "--file", "providers.json", "--tool", "codex")
+                        r = cli("grant", root, "--file", "providers.json", "--tool", "codex", "--kind", "configure")
                         code_c = grant_code(r.stdout)
                         r2 = cli("configure", root, code_c, "--tool", "codex", "--provider", "openai",
                                  "--project", "../../evil3")
                         check("configure-project-traversal-rejected",
                               r2.returncode != 0 and not (tmp / "evil3").exists(), r2.stdout + r2.stderr)
                         # configure 写进敏感区必须拒绝
-                        r = cli("grant", root, "--file", "providers.json", "--tool", "codex")
+                        r = cli("grant", root, "--file", "providers.json", "--tool", "codex", "--kind", "configure")
                         code_c2 = grant_code(r.stdout)
                         r2 = cli("configure", root, code_c2, "--tool", "codex", "--provider", "openai",
                                  "--dest", inner)

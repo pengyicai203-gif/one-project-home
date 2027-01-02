@@ -183,7 +183,7 @@ def main():
                     return line.split(":")[-1].strip()
             raise AssertionError(o)
         # openai-env 模板:字段名映射
-        code = grant_code("providers.json")
+        code = grant_code("providers.json", extra=("--kind", "configure"))
         out = run("configure", root, code, "--tool", "codex", "--provider", "openai",
                   "--project", "阿福", "--template", "openai-env")
         assert "sk-proj-" not in out
@@ -191,19 +191,19 @@ def main():
         assert "OPENAI_API_KEY=sk-proj-" in env_text
         assert "OPENAI_BASE_URL=https://api.example.com" in env_text
         # claude-code-json 模板:env 包裹 + 合并已有 settings
-        code = grant_code("providers.json")
+        code = grant_code("providers.json", extra=("--kind", "configure"))
         run("configure", root, code, "--tool", "codex", "--provider", "anthropic",
             "--project", "阿福", "--template", "claude-code-json")
         settings = json.loads((proj / ".claude" / "settings.json").read_text())
         assert settings["env"]["ANTHROPIC_API_KEY"].startswith("sk-ant-")
         # toml 格式
-        code = grant_code("providers.json")
+        code = grant_code("providers.json", extra=("--kind", "configure"))
         run("configure", root, code, "--tool", "codex", "--provider", "openai",
             "--project", "阿福", "--format", "toml")
         toml_text = (proj / "tool-config.toml").read_text(encoding="utf-8")
         assert "[openai]" in toml_text and 'model = "demo-model"' in toml_text
         # 模板必填字段缺失在消耗授权前拒绝
-        code = grant_code("providers.json")
+        code = grant_code("providers.json", extra=("--kind", "configure"))
         out = run("configure", root, code, "--tool", "codex", "--provider", "openai",
                   "--project", "阿福", "--template", "n8n-env", expect=0)
         # 读取拦截:search/MCP 不返回注入配置;sync 不登记它们
@@ -317,7 +317,7 @@ def main():
             assert "加密档案" in out
             run("vault-decrypt", root, "providers.json.awmenc",
                 env={"AWM_VAULT_PASSWORD": PW})
-            code = grant_code("providers.json")
+            code = grant_code("providers.json", extra=("--kind", "configure"))
             assert code
             # 大文件分块往返 + 篡改检测(直接调函数)
             big = td / "big.bin"

@@ -212,7 +212,7 @@ def t_high3_write_targets():
         put_outer(root, td, "providers.json",
                   {"providers": {"openai": {"api_key": FAKE_KEY}}})
         # configure 写 ~/.ssh/config:拒绝且原文件不变,授权不被消耗
-        code = grant_code(root, "--file", "providers.json", "--tool", "cursor")
+        code = grant_code(root, "--file", "providers.json", "--tool", "cursor", "--kind", "configure")
         cli("configure", root, code, "--tool", "cursor", "--provider",
             "openai", "--dest", fake_home / ".ssh", "--filename", "config",
             expect_ok=False)
@@ -221,7 +221,7 @@ def t_high3_write_targets():
         cli("configure", root, code, "--tool", "cursor", "--provider",
             "openai", "--project", "demo", expect_ok=True)
         # configure 文件名 .zshrc:拒绝
-        code = grant_code(root, "--file", "providers.json", "--tool", "cursor")
+        code = grant_code(root, "--file", "providers.json", "--tool", "cursor", "--kind", "configure")
         cli("configure", root, code, "--tool", "cursor", "--provider",
             "openai", "--project", "demo", "--filename", ".zshrc",
             expect_ok=False)

@@ -1036,7 +1036,7 @@ def register(sub):
 
     def do_install(args):
         import awm as _awm
-        _ok, _reason = _awm.require_human_confirmation(args.root, "service-install", "安装登录自启守护")
+        _ok, _reason = _awm.require_human_confirmation(args.root, "service-install", f"安装登录自启守护 监听:{args.download_dir or chr(126)+chr(47)+chr(68)+chr(111)+chr(119)+chr(110)+chr(108)+chr(111)+chr(97)+chr(100)+chr(115)}")
         if not _ok:
             raise SystemExit(_reason)
         data = install_service(args.root, args.download_dir, args.with_gui,

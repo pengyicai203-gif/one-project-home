@@ -728,8 +728,8 @@ def personal_undo_data(root, batch=""):
 
 
 def _personal_config_gated(r, a):
-    if a.auto == "on" or a.authorize_disk:
-        ok, reason = awm.require_human_confirmation(r, "personal-config", f"自动={a.auto} 整盘授权={a.authorize_disk} 范围={a.scopes}")
+    if a.auto == "on" or a.authorize_disk or a.source or a.sources or a.scopes:
+        ok, reason = awm.require_human_confirmation(r, "personal-config", f"自动={a.auto} 整盘授权={a.authorize_disk} 范围={a.scopes} 来源={a.source} {a.sources}")
         if not ok:
             return {"ok": False, "error": reason}
     return personal_config_data(r, a.language, a.source,

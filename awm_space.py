@@ -399,7 +399,7 @@ def register_space(sub, add):
         if a.confirm:
             ok, reason = awm.require_human_confirmation(
                 r, "space-trash",
-                f"把 {len(a.paths)} 项移到废纸篓(可恢复):{a.paths[:5]}")
+                f"把 {len(a.paths)} 项移到废纸篓(可恢复):{a.paths}")
             if not ok:
                 return {"ok": False, "error": reason}
         return space_trash_data(r, a.paths, confirm=a.confirm)
