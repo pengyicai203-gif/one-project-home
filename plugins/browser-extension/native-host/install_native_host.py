@@ -75,7 +75,7 @@ def main():
     host_dir.mkdir(parents=True, exist_ok=True)
     awm_home = (HERE / ".." / ".." / "..").resolve()  # awm.py/awm_ext.py 所在目录
     cfg = host_dir / "awm_native_host.config.json"
-    cfg.write_text(json.dumps({"root": str(root), "awm_home": str(awm_home)},
+    cfg.write_text(json.dumps({"root": str(root), "awm_home": str(awm_home), "extension_id": args.extension_id},
                               ensure_ascii=False, indent=2) + "\n",
                    encoding="utf-8")
 

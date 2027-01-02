@@ -266,7 +266,8 @@ def handle(msg):
     action = str(msg.get("action") or "")
     if action in ("approve_request", "fill_request", "fill"):
         import sys as _sys
-        if not any(str(a).startswith(("chrome-extension://", "moz-extension://")) for a in _sys.argv[1:]):
+        _eid = str(host_config().get("extension_id") or "")
+        if not _eid or not any(str(a) in (f"chrome-extension://{_eid}/", f"moz-extension://{_eid}/", _eid) for a in _sys.argv[1:]):
             return {"ok": False, "error": "调用方不是浏览器扩展,拒绝批准/代填"}
     if action == "ping":
         return {"ok": True, "action": "ping", "tool": TOOL}
