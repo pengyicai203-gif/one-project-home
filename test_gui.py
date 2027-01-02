@@ -120,7 +120,7 @@ def main():
         proc = subprocess.Popen(
             [sys.executable, str(HERE / "gui.py"), str(root),
              "--port", "0", "--no-open"],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env={**os.environ, "AWM_TEST_HUMAN_CONFIRM": "1"})
         try:
             line = proc.stdout.readline()
             assert "图形界面已启动" in line, line
