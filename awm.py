@@ -3371,6 +3371,8 @@ def cmd_ingest(args):
     if not src_dir.is_dir():
         return fail(f"下载目录不存在:{src_dir}",
                     "检查路径是否写对;浏览器默认下载目录一般是 ~/Downloads。")
+    if any(part in (".ssh", ".gnupg", ".aws", ".kube") for part in src_dir.parts):
+        return fail("源目录是凭据目录,拒绝归档/监听", "凭据目录不进统一工作区。", code=2)
     if source_overlaps_workspace(root, src_dir):
         return fail("源目录与统一工作区重叠,拒绝归档",
                     "下载目录不能是工作区本身、保险箱或工作区的上级目录;"
@@ -3388,6 +3390,8 @@ def cmd_watch(args):
     if not src_dir.is_dir():
         return fail(f"下载目录不存在:{src_dir}",
                     "检查路径是否写对;浏览器默认下载目录一般是 ~/Downloads。")
+    if any(part in (".ssh", ".gnupg", ".aws", ".kube") for part in src_dir.parts):
+        return fail("源目录是凭据目录,拒绝归档/监听", "凭据目录不进统一工作区。", code=2)
     if source_overlaps_workspace(root, src_dir):
         return fail("监听目录与统一工作区重叠,拒绝监听",
                     "监听目录不能是工作区本身、保险箱或工作区的上级目录。", code=2)
@@ -5696,7 +5700,7 @@ def _vault_row_for_path(con, root: Path, p: Path):
 
 
 def cmd_vault_encrypt(args):
-    _ok,_reason=require_human_confirmation(args.root, "vault_encrypt", "高风险迁移/加密删除原件")
+    _ok,_reason=require_human_confirmation(args.root, "vault_encrypt", f"加密保险 {args}")
     if not _ok:
         print(_reason); return 2
     """用户本人把档案加密进内区/外区(AES-256-GCM+scrypt,密码交互输入)。
@@ -6984,7 +6988,7 @@ def cmd_adapt(args):
 
 
 def cmd_link_project(args):
-    _ok,_reason=require_human_confirmation(args.root, "link_project", "高风险迁移/加密删除原件")
+    _ok,_reason=require_human_confirmation(args.root, "link_project", f"链接项目 {getattr(args, chr(39)+chr(39), chr(39)+chr(39))} {args}")
     if not _ok:
         print(_reason); return 2
     import awm_tools
