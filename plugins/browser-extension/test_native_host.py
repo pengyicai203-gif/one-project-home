@@ -37,7 +37,9 @@ def run(*args):
 def host_call(root, msg):
     """按 Native Messaging 协议(4字节小端长度+JSON)调一次本地程序。"""
     body = json.dumps(msg).encode("utf-8")
-    env = dict(os.environ, AWM_ROOT=str(root))
+    cfg = Path(root) / "host-config.json"
+    cfg.write_text(json.dumps({"root": str(root), "extension_id": "test"}), encoding="utf-8")
+    env = dict(os.environ, AWM_ROOT=str(root), AWM_HOST_CONFIG=str(cfg))
     p = subprocess.run([sys.executable, str(HOST), "chrome-extension://test/"],
                        input=struct.pack("<I", len(body)) + body,
                        capture_output=True, env=env)
