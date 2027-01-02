@@ -152,7 +152,7 @@ def main(argv=None):
         import webview
     except ImportError:
         import webbrowser
-        print("%s 已启动:%s" % (APP_NAME, url), flush=True)
+        print("%s 已启动(浏览器打开中)" % APP_NAME, flush=True)
         webbrowser.open(url)
         try:
             threading.Event().wait()

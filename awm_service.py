@@ -1120,8 +1120,12 @@ def register(sub):
                          % (name, info["state"], info["pid"],
                             info["restarts"]))
         if data["with_gui"]:
-            url = gui_url_with_token(root)
-            lines.append("图形界面地址(带令牌,不要发给别人):%s" % url)
+            import sys as _sys
+            if _sys.stdout.isatty():
+                url = gui_url_with_token(root)
+                lines.append("图形界面地址(带令牌,不要发给别人):%s" % url)
+            else:
+                lines.append("图形界面已启用(令牌地址只在真人终端显示)")
         lines += ["日志:%s" % data["log_dir"],
                   "下一步:%s" % data["next_step"]]
         return data, lines

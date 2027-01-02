@@ -469,6 +469,7 @@ def main():
                                             HERE / "plugins/browser-extension/native-host/awm_native_host.py")
                                         nh = importlib.util.module_from_spec(spec)
                                         os.environ["AWM_ROOT"] = str(root)
+                                        _cfg = Path(root) / "host-config.json"; _cfg.write_text(json.dumps({"root": str(root), "extension_id": "test"}), encoding="utf-8"); os.environ["AWM_HOST_CONFIG"] = str(_cfg)
                                         spec.loader.exec_module(nh)
                                         sys.argv.append("chrome-extension://test/")
                                         r = cli("grant", root, "--file", "profile.json", "--tool", "browser-extension",

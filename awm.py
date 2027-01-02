@@ -705,7 +705,7 @@ def cmd_changes(args):
 
 # 个人信息档案:密码类字段永不返回明文给 AI,只回代填占位(正式代填走本地程序注入)
 PASSWORD_FIELD_RE = re.compile(
-    r"password|passwd|pwd|passphrase|passcode|pin|otp|mnemonic|private[-_ ]?key|session[-_ ]?cookie|密码|口令|助记词|secret|token|api[-_ ]?key|credential|backup[-_ ]?code|验证码|密钥",
+    r"password|passwd|pwd|passphrase|passcode|pin|otp|pass|access[-_ ]?key|auth|bearer|cookie|private|key|mnemonic|private[-_ ]?key|session[-_ ]?cookie|密码|口令|助记词|secret|token|api[-_ ]?key|credential|backup[-_ ]?code|验证码|密钥",
     re.I)
 PASSWORD_PLACEHOLDER = "[密码已由本地程序代填/可用,不返回明文]"
 
@@ -6074,6 +6074,8 @@ def _grant_request_public(r) -> dict:
             "purpose": r["purpose"] or "", "fields": fields,
             "field_tiers": {f: FIELD_TIER_LABEL[field_tier(f)] for f in fields},
             "site": r["site"] or "", "provider": r["provider"] or "",
+            "minutes": r["minutes"], "file_id": r["file_id"],
+            "warning": "整文件授权:批准后对方可取走整个文件" if r["kind"] in ("fetch", "configure") else "",
             "status": r["status"], "created_at": r["created"],
             "expires_at": r["expires"]}
 
@@ -6996,6 +6998,9 @@ def cmd_link_project(args):
 
 
 def cmd_watch_tools(args):
+    _ok,_reason=require_human_confirmation(args.root, "watch-tools", "盯工具目录/自动迁移桥接")
+    if not _ok:
+        print(_reason); return 2
     import awm_tools
     root = require_workspace(args.root)
     if root is None:
@@ -8203,7 +8208,10 @@ def main(argv=None):
     p.add_argument("--no-open", action="store_true", help="不自动打开浏览器")
     def _gui(a):
         import os as _os
-        ok, reason = (True, "") if _os.environ.get("AWM_GUI_TOKEN") else require_human_confirmation(a.root, "gui", "打开图形界面(含批准接口)")
+        _tok = _os.environ.get("AWM_GUI_TOKEN", "")
+        _tf = Path(a.root).expanduser() / ".index" / "gui-token"
+        _persisted = _tf.read_text(encoding="utf-8").strip() if _tf.is_file() and not is_link_path(_tf) else ""
+        ok, reason = (True, "") if _tok and _persisted and _tok == _persisted else require_human_confirmation(a.root, "gui", "打开图形界面(含批准接口)")
         if not ok:
             print(reason); return 2
         return __import__("gui").serve(a.root, a.port, open_browser=not a.no_open)
