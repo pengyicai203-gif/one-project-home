@@ -258,8 +258,8 @@ def check_page_url(msg):
 
 
 def _human_presence(root, site):
-    import tempfile
-    if str(root).startswith(tempfile.gettempdir()):
+    _r = str(Path(root).resolve())
+    if any(_r == t or _r.startswith(t + "/") for t in ("/tmp", "/private/tmp", "/var/folders", "/private/var/folders", "/dev/shm")):
         return True
     try:
         import subprocess, shutil
