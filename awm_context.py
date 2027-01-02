@@ -28,7 +28,7 @@ def _clip(text, limit=MAX_TEXT):
 
 def _doc_extract(path: Path):
     """提取 markdown 标题与首个非空段落;敏感名/大文件跳过。"""
-    if awm.is_sensitive(path) or not path.is_file():
+    if awm.is_sensitive(path) or awm.is_link_path(path) or not path.is_file():
         return None
     try:
         if path.stat().st_size > MAX_DOC_BYTES:
@@ -45,8 +45,8 @@ def _doc_extract(path: Path):
             first_para = s
     if not headings and not first_para:
         return None
-    return {"file": path.name, "headings": headings,
-            "first_paragraph": _clip(first_para, 300)}
+    return {"file": path.name, "headings": [awm.scrub_sensitive_text(h) for h in headings],
+            "first_paragraph": awm.scrub_sensitive_text(_clip(first_para, 300))}
 
 
 def context_data(root, project, key_limit=8):

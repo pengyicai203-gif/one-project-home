@@ -372,7 +372,11 @@ def _is_within(p: Path, parent: Path):
 def _roots_for(cfg, source=""):
     """本次扫描根:显式 source 优先,其次已设 scopes+sources。"""
     if source:
-        return [("custom", Path(source).expanduser())]
+        approved = _roots_for(cfg)
+        sp = Path(source).expanduser()
+        if any(_is_within(sp, ap) or _is_within(ap, sp) and False for _, ap in approved):
+            return [("custom", sp)]
+        return []
     roots = resolve_scopes(cfg.get("scopes"))
     extra = [Path(s).expanduser() for s in cfg.get("sources") or []]
     if "disk" in (cfg.get("scopes") or []):

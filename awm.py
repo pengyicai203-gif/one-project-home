@@ -1014,6 +1014,8 @@ def require_human_confirmation(root, action: str, summary: str = ""):
         return False, ("需要真人交互确认:批准/授权类命令只能由用户本人在"
                        "终端里运行并键入「批准」;非交互调用已拒绝。"
                        "AI 请发起请求后停下等用户确认,不要自行批准。")
+    action = re.sub(r"[\x00-\x1f\x7f]", " ", str(action))
+    summary = re.sub(r"[\x00-\x1f\x7f]", " ", str(summary or ""))
     print(f"\n[真人确认] {action}", file=sys.stderr)
     if summary:
         print(summary, file=sys.stderr)
