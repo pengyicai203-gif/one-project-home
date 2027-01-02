@@ -998,7 +998,9 @@ def require_human_confirmation(root, action: str, summary: str = ""):
       生效(旧测试/demo 用),对真实工作区无效——AI 设环境变量也批不了
       用户的真实数据;每次绕过写审计。不要把真实工作区放临时目录。
     """
-    if os.environ.get("AWM_TEST_HUMAN_CONFIRM") == "1" and _root_in_temp(root) and not any(is_link_path(Path(root) / c) for c in (".index", "敏感工作区", "projects")):
+    _deep = (".index", ".index/index.db", "敏感工作区", "敏感工作区/外区", "敏感工作区/内区", "projects")
+    _summary_outside = any(not is_within(Path(x).resolve(), Path(root).expanduser().resolve()) for x in re.findall(r"(/(?:[^\s:'\"]+/)+[^\s:'\"]*)", summary or ""))
+    if os.environ.get("AWM_TEST_HUMAN_CONFIRM") == "1" and _root_in_temp(root) and not _summary_outside and not any(is_link_path(Path(root) / c) for c in _deep):
         try:
             audit(Path(root), "human-confirm", action, "test",
                   "test-confirm-bypass-temp-workspace")
@@ -5155,11 +5157,11 @@ SECRET_PATTERNS = [
         r"(?:登录密码|支付密码|银行卡密码|密码|口令)\s*(?:是|为|:|：|=)\s*"
         r"([^\s，。；、]{6,})"), True),
     ("generic-assignment", re.compile(
-        r"(?i)(?:password|passwd|pwd)\s*[:=]\s*['\"]?([^\s'\"]{8,})"), True),
+        r"(?i)(?:password|passwd|pwd)[\"\']?\s*[:=]\s*['\"]?([^\s'\"]{8,})"), True),
     ("bearer-token", re.compile(r"(?i)authorization\s*:\s*bearer\s+"
                                 r"[A-Za-z0-9\-._~+/]{20,}={0,2}"), False),
     ("generic-assignment", re.compile(
-        r"(?i)(?:api[_-]?key|secret|token)\s*[:=]\s*['\"]?([^\s'\"]{12,})"), False),
+        r"(?i)(?:api[_-]?key|secret|token)[\"\']?\s*[:=]\s*['\"]?([^\s'\"]{12,})"), False),
 ]
 
 

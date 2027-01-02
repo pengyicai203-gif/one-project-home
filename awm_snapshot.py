@@ -226,6 +226,10 @@ def snapshot_rollback_data(root, project, snap_id, confirm=False):
         diff["note"] += " 未确认只预览,加 --confirm 才回滚。"
         return diff
     m = _get_manifest(root, name, snap_id)
+    for rel in m["files"]:
+        _dest = (proj_dir / rel).resolve()
+        if not awm.is_within(_dest, proj_dir.resolve()) or ".." in Path(rel).parts or Path(rel).is_absolute():
+            return {"ok": False, "error": f"快照清单路径不安全,拒绝回滚:{rel}"}
     # 先校验全部 blob 齐全,缺一整批拒绝不半回滚
     missing_blobs = [rel for rel, meta in m["files"].items()
                      if not _blob_path(root, meta["hash"]).is_file()]

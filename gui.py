@@ -1322,6 +1322,9 @@ def main(argv=None) -> int:
     ap.add_argument("--port", type=int, default=8765, help="本机端口,默认 8765")
     ap.add_argument("--no-open", action="store_true", help="不自动打开浏览器")
     args = ap.parse_args(argv)
+    ok, reason = awm.require_human_confirmation(args.root, "gui", "打开图形界面(含批准接口)")
+    if not ok:
+        print(reason); return 2
     return serve(args.root, args.port, open_browser=not args.no_open)
 
 

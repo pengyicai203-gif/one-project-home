@@ -62,6 +62,13 @@ def _git(proj: Path):
     return None
 
 
+def _ckpt_project(p):
+    try:
+        return json.loads(p.read_text(encoding="utf-8")).get("project", "")
+    except Exception:
+        return ""
+
+
 def checkpoint_create(root, project, note=""):
     root = Path(root)
     proj = awm.safe_named_project_dir(root, project)
@@ -91,7 +98,7 @@ def checkpoint_create(root, project, note=""):
     path = store / f"{project}-{ts}.json"
     __import__("awm_store").save_json_path(path, data)
     # 只保留最近 KEEP 份
-    olds = sorted(store.glob(f"{project}-*.json"))
+    olds = sorted([x for x in store.glob("*.json") if _ckpt_project(x) == project])
     for old in olds[:-KEEP]:
         old.unlink(missing_ok=True)
     emit(root, "memory", "checkpoint_created", project, path.name)
@@ -106,9 +113,10 @@ def checkpoint_list(root, project=""):
         project = awm.validate_project_name(project)
         if not project:
             return {"ok": False, "error": "项目名不合法", "checkpoints": []}
-    pat = f"{project}-*.json" if project else "*.json"
     out = []
-    for p in sorted(store.glob(pat), reverse=True):
+    for p in sorted(store.glob("*.json"), reverse=True):
+        if project and _ckpt_project(p) != project:
+            continue
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
             out.append({"checkpoint": p.name, "project": d["project"],
