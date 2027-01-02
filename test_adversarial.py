@@ -470,6 +470,7 @@ def main():
                                         nh = importlib.util.module_from_spec(spec)
                                         os.environ["AWM_ROOT"] = str(root)
                                         spec.loader.exec_module(nh)
+                                        sys.argv.append("chrome-extension://test/")
                                         r = cli("grant", root, "--file", "profile.json", "--tool", "browser-extension",
                                                 "--fields", "email,accounts.demo.password", "--purpose", "登录",
                                                 "--site", "example.com")
