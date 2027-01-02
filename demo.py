@@ -205,7 +205,7 @@ def main():
     put2 = run("vault-put", DEMO, profile_src, "--zone", "outer")
     assert (vault / "外区" / "providers.json").is_file()
     pfid = re.search(r"文件ID=([0-9a-f]+)", put2).group(1)
-    g2 = run("grant", DEMO, "--file", pfid, "--tool", "new-ai-tool")
+    g2 = run("grant", DEMO, "--file", pfid, "--tool", "new-ai-tool", "--kind", "configure")
     code2 = re.search(r"授权码\(只显示一次\): (\S+)", g2).group(1)
     assert fake_key not in g2, "grant 输出泄露密钥"
     # 无授权/错码拒绝
