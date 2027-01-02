@@ -2346,6 +2346,7 @@ def passport_validate_obj(obj):
     if secret_keys:
         errors.append("护照含秘密类字段名:" + ",".join(secret_keys[:5]))
     blob = json.dumps(passport, ensure_ascii=False)
+    blob = re.sub(r'"(?:sha256|assets_sha256|file_id|project_id|exported_at|created_at|updated_at)":\s*"[^"]*"', '""', blob)
     high = [h for h in awm.scan_text_secrets(blob) if h["high"]]
     if high:
         errors.append("护照文本含高置信密钥形态:" +
