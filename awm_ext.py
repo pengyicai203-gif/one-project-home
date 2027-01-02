@@ -2310,6 +2310,9 @@ def passport_validate_obj(obj):
             errors.append(f"assets[{i}] 路径指向敏感区/.index/.oph:{path}")
         if awm.is_sensitive(p) or awm.is_blocked_read_name(p.name):
             errors.append(f"assets[{i}] 是敏感形态文件,护照不得包含:{p.name}")
+        _an = str(a.get("name") or "")
+        if _an and (Path(_an).name != _an or "/" in _an or "\\" in _an):
+            errors.append(f"assets[{i}] name 必须是纯文件名:{_an!r}")
         if path in seen_paths:
             errors.append(f"assets 路径重复:{path}")
         seen_paths.add(path)
